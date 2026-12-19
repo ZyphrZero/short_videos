@@ -18,9 +18,23 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/registry"
 )
 
-// NewDefaultRegistry constructs a Registry pre-populated with all 13 platform parsers and common aliases.
+// RegistryOptions configures optional stateful capabilities (such as Xiaohongshu Web QR login
+// and local session persistence) for built-in platform parsers.
+type RegistryOptions struct {
+	EnableXHSBrowserAuth bool
+	XHSSessionDir        string
+	XHSBrowserBin        string
+	XHSBrowserProxy      string
+}
+
+// NewDefaultRegistry constructs a hermetic Registry pre-populated with all 13 platform parsers and common aliases.
 // Note: douyinhome is registered before douyin so its Matcher captures user profile URLs first.
 func NewDefaultRegistry(client *httpx.Client) *registry.Registry {
+	return NewDefaultRegistryWithOptions(client, RegistryOptions{})
+}
+
+// NewDefaultRegistryWithOptions constructs a Registry pre-populated with all 13 platform parsers and custom options.
+func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *registry.Registry {
 	if client == nil {
 		client = httpx.NewDefaultClient()
 	}
@@ -30,7 +44,13 @@ func NewDefaultRegistry(client *httpx.Client) *registry.Registry {
 		douyinhome.New(client),
 		douyin.New(client),
 		kuaishou.New(client),
-		xiaohongshu.New(client),
+		xiaohongshu.NewWithOptions(xiaohongshu.Options{
+			Client:            client,
+			EnableBrowserAuth: opts.EnableXHSBrowserAuth,
+			SessionDir:        opts.XHSSessionDir,
+			BrowserBin:        opts.XHSBrowserBin,
+			BrowserProxy:      opts.XHSBrowserProxy,
+		}),
 		bilibili.New(client),
 		weibo.New(client),
 		toutiao.New(client),

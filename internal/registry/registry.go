@@ -4,7 +4,9 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -629,6 +631,29 @@ func cloneRequest(req *ParseRequest) *ParseRequest {
 		}
 	}
 	return &cp
+}
+
+// Close releases resources held by any registered Parser implementing io.Closer.
+func (reg *Registry) Close() error {
+	if reg == nil {
+		return nil
+	}
+	reg.mu.RLock()
+	closers := make([]io.Closer, 0, len(reg.order))
+	for _, name := range reg.order {
+		if c, ok := reg.parsers[name].(io.Closer); ok && c != nil {
+			closers = append(closers, c)
+		}
+	}
+	reg.mu.RUnlock()
+
+	var errs []error
+	for _, c := range closers {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func normalizeKey(s string) string {

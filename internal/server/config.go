@@ -22,6 +22,8 @@ type Config struct {
 	APIKey string
 	// ParseTimeout bounds single-request platform parsing time (env: PARSE_TIMEOUT_SEC, default 25s).
 	ParseTimeout time.Duration
+	// AuthTimeout bounds single QR-code creation or status polling time (env: AUTH_TIMEOUT_SEC, default 30s).
+	AuthTimeout time.Duration
 	// ProxyTimeout bounds single-request media streaming time (env: PROXY_TIMEOUT_SEC, default 300s).
 	ProxyTimeout time.Duration
 	// MaxParseBodyBytes caps POST body size on parse endpoints (env: MAX_PARSE_BODY_BYTES, default 1 MiB).
@@ -36,6 +38,12 @@ type Config struct {
 	ProxyWhitelistFile string
 	// ProxyAllowedSuffixes optionally specifies comma-separated domain suffixes allowed by the proxy (env: PROXY_ALLOWED_SUFFIXES).
 	ProxyAllowedSuffixes []string
+	// XHSSessionDir overrides the restricted local directory for persisted Xiaohongshu Web sessions (env: XHS_SESSION_DIR).
+	XHSSessionDir string
+	// XHSBrowserBin overrides the local Chrome/Chromium/Edge binary path for Xiaohongshu Web QR login (env: XHS_BROWSER_BIN).
+	XHSBrowserBin string
+	// XHSBrowserProxy controls headless Chrome proxy mode: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: XHS_BROWSER_PROXY).
+	XHSBrowserProxy string
 }
 
 // ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
@@ -57,6 +65,7 @@ func ConfigFromEnv() Config {
 	}
 
 	parseTimeout := envDurationSeconds("PARSE_TIMEOUT_SEC", 25*time.Second)
+	authTimeout := envDurationSeconds("AUTH_TIMEOUT_SEC", 30*time.Second)
 	proxyTimeout := envDurationSeconds("PROXY_TIMEOUT_SEC", 300*time.Second)
 	maxParseBody := envInt64("MAX_PARSE_BODY_BYTES", DefaultMaxParseBodyBytes)
 	if maxParseBody <= 0 {
@@ -79,6 +88,7 @@ func ConfigFromEnv() Config {
 		Addr:                 addr,
 		APIKey:               strings.TrimSpace(os.Getenv("API_KEY")),
 		ParseTimeout:         parseTimeout,
+		AuthTimeout:          authTimeout,
 		ProxyTimeout:         proxyTimeout,
 		MaxParseBodyBytes:    maxParseBody,
 		RateLimitRPS:         rps,
@@ -86,6 +96,9 @@ func ConfigFromEnv() Config {
 		TrustProxyHeaders:    trustProxy,
 		ProxyWhitelistFile:   strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
 		ProxyAllowedSuffixes: suffixes,
+		XHSSessionDir:        strings.TrimSpace(os.Getenv("XHS_SESSION_DIR")),
+		XHSBrowserBin:        strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
+		XHSBrowserProxy:      strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
 	}
 }
 

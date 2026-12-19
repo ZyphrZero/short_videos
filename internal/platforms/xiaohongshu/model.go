@@ -153,10 +153,11 @@ func (s flexString) trim() string {
 	return strings.TrimSpace(string(s))
 }
 
-// xhsLivePhotoField handles `livePhoto` regardless of whether upstream encodes it as a boolean,
-// integer (0/1), or a nested object carrying embedded stream/video fields.
+// xhsLivePhotoField handles `livePhoto` / `live_photo` regardless of whether upstream encodes it as
+// a boolean, integer (0/1), stream map (`{h264:[...], EF4:[...]}`), or nested `{image, video, stream}` object.
 type xhsLivePhotoField struct {
 	Active   bool
+	Image    *xhsImageItem
 	Stream   *xhsStreamMap
 	VideoURL string
 }
@@ -169,22 +170,68 @@ func (lp *xhsLivePhotoField) UnmarshalJSON(data []byte) error {
 	}
 	if trimmed[0] == '{' {
 		var nested struct {
+			Image  *xhsImageItem `json:"image"`
 			Stream *xhsStreamMap `json:"stream"`
 			Media  *struct {
 				Stream *xhsStreamMap `json:"stream"`
 			} `json:"media"`
-			URL       flexString `json:"url"`
-			MasterURL flexString `json:"masterUrl"`
+			Video *struct {
+				URL        flexString    `json:"url"`
+				MasterURL  flexString    `json:"masterUrl"`
+				MasterURL2 flexString    `json:"master_url"`
+				VideoURL   flexString    `json:"videoUrl"`
+				VideoURL2  flexString    `json:"video_url"`
+				Stream     *xhsStreamMap `json:"stream"`
+				Media      *struct {
+					Stream *xhsStreamMap `json:"stream"`
+				} `json:"media"`
+			} `json:"video"`
+			URL        flexString `json:"url"`
+			MasterURL  flexString `json:"masterUrl"`
+			MasterURL2 flexString `json:"master_url"`
+			VideoURL   flexString `json:"videoUrl"`
+			VideoURL2  flexString `json:"video_url"`
 		}
 		if err := json.Unmarshal(trimmed, &nested); err == nil {
 			st := nested.Stream
 			if st == nil && nested.Media != nil {
 				st = nested.Media.Stream
 			}
-			u := firstNonEmpty(nested.MasterURL.trim(), nested.URL.trim())
+			if st == nil && nested.Video != nil {
+				if nested.Video.Stream != nil {
+					st = nested.Video.Stream
+				} else if nested.Video.Media != nil {
+					st = nested.Video.Media.Stream
+				}
+			}
+			if st == nil {
+				var directMap xhsStreamMap
+				if json.Unmarshal(trimmed, &directMap) == nil && directMap.hasAny() {
+					st = &directMap
+				}
+			}
+			var vidURL string
+			if nested.Video != nil {
+				vidURL = firstNonEmpty(
+					nested.Video.MasterURL.trim(),
+					nested.Video.MasterURL2.trim(),
+					nested.Video.VideoURL.trim(),
+					nested.Video.VideoURL2.trim(),
+					nested.Video.URL.trim(),
+				)
+			}
+			u := firstNonEmpty(
+				nested.MasterURL.trim(),
+				nested.MasterURL2.trim(),
+				nested.VideoURL.trim(),
+				nested.VideoURL2.trim(),
+				nested.URL.trim(),
+				vidURL,
+			)
 			var rawMap map[string]json.RawMessage
 			_ = json.Unmarshal(trimmed, &rawMap)
 			lp.Active = len(rawMap) > 0
+			lp.Image = nested.Image
 			lp.Stream = st
 			lp.VideoURL = u
 			return nil
@@ -304,23 +351,39 @@ type xhsCover struct {
 }
 
 type xhsImageItem struct {
-	URL        flexString        `json:"url"`
-	URLDefault flexString        `json:"urlDefault"`
-	URLPre     flexString        `json:"urlPre"`
-	TraceID    flexString        `json:"traceId"`
-	FileID     flexString        `json:"fileId"`
-	Width      flexInt64         `json:"width"`
-	Height     flexInt64         `json:"height"`
-	LivePhoto  xhsLivePhotoField `json:"livePhoto"`
-	InfoList   []xhsImageInfo    `json:"infoList"`
-	Stream     *xhsStreamMap     `json:"stream"`
+	URL         flexString        `json:"url"`
+	URLDefault  flexString        `json:"urlDefault"`
+	URLDefault2 flexString        `json:"url_default"`
+	URLPre      flexString        `json:"urlPre"`
+	URLPre2     flexString        `json:"url_pre"`
+	TraceID     flexString        `json:"traceId"`
+	TraceID2    flexString        `json:"trace_id"`
+	FileID      flexString        `json:"fileId"`
+	FileID2     flexString        `json:"file_id"`
+	Width       flexInt64         `json:"width"`
+	Height      flexInt64         `json:"height"`
+	LivePhoto   xhsLivePhotoField `json:"livePhoto"`
+	LivePhoto2  xhsLivePhotoField `json:"live_photo"`
+	InfoList    []xhsImageInfo    `json:"infoList"`
+	InfoList2   []xhsImageInfo    `json:"info_list"`
+	Stream      *xhsStreamMap     `json:"stream"`
+	VideoInfo   json.RawMessage   `json:"videoInfo"`
+	VideoInfo2  json.RawMessage   `json:"video_info"`
+}
+
+func (img xhsImageItem) resolvedInfoList() []xhsImageInfo {
+	if len(img.InfoList) > 0 {
+		return img.InfoList
+	}
+	return img.InfoList2
 }
 
 type xhsImageInfo struct {
-	ImageScene flexString `json:"imageScene"`
-	URL        flexString `json:"url"`
-	Width      flexInt64  `json:"width"`
-	Height     flexInt64  `json:"height"`
+	ImageScene  flexString `json:"imageScene"`
+	ImageScene2 flexString `json:"image_scene"`
+	URL         flexString `json:"url"`
+	Width       flexInt64  `json:"width"`
+	Height      flexInt64  `json:"height"`
 }
 
 type xhsVideo struct {
@@ -347,35 +410,62 @@ type xhsVideo struct {
 }
 
 type xhsStreamMap struct {
-	H265 []xhsStreamItem `json:"h265"`
-	H264 []xhsStreamItem `json:"h264"`
-	AV1  []xhsStreamItem `json:"av1"`
-	H266 []xhsStreamItem `json:"h266"`
+	H265  []xhsStreamItem `json:"h265"`
+	H264  []xhsStreamItem `json:"h264"`
+	EF5   []xhsStreamItem `json:"EF5"`
+	EF5Lo []xhsStreamItem `json:"ef5"`
+	EF4   []xhsStreamItem `json:"EF4"`
+	EF4Lo []xhsStreamItem `json:"ef4"`
+	AV1   []xhsStreamItem `json:"av1"`
+	H266  []xhsStreamItem `json:"h266"`
+}
+
+func (sm *xhsStreamMap) hasAny() bool {
+	if sm == nil {
+		return false
+	}
+	return len(sm.H265) > 0 || len(sm.H264) > 0 ||
+		len(sm.EF5) > 0 || len(sm.EF5Lo) > 0 ||
+		len(sm.EF4) > 0 || len(sm.EF4Lo) > 0 ||
+		len(sm.AV1) > 0 || len(sm.H266) > 0
 }
 
 type xhsStreamItem struct {
-	MasterURL     flexString   `json:"masterUrl"`
-	URL           flexString   `json:"url"`
-	BackupURLs    []flexString `json:"backupUrls"`
-	QualityType   flexString   `json:"qualityType"`
-	StreamDesc    flexString   `json:"streamDesc"`
-	StreamType    flexInt64    `json:"streamType"`
-	AvgBitrate    flexInt64    `json:"avgBitrate"`
-	VideoBitrate  flexInt64    `json:"videoBitrate"`
-	AudioBitrate  flexInt64    `json:"audioBitrate"`
-	Size          flexInt64    `json:"size"`
-	Duration      flexFloat64  `json:"duration"`
-	VideoDuration flexFloat64  `json:"videoDuration"`
-	Width         flexInt64    `json:"width"`
-	Height        flexInt64    `json:"height"`
-	FPS           flexFloat64  `json:"fps"`
-	Rotate        *flexInt64   `json:"rotate"`
-	AudioChannels *flexInt64   `json:"audioChannels"`
-	HDRType       *flexInt64   `json:"hdrType"`
-	Format        flexString   `json:"format"`
-	VideoCodec    flexString   `json:"videoCodec"`
-	AudioCodec    flexString   `json:"audioCodec"`
-	CodecKey      string       `json:"-"`
+	MasterURL      flexString   `json:"masterUrl"`
+	MasterURL2     flexString   `json:"master_url"`
+	URL            flexString   `json:"url"`
+	BackupURLs     []flexString `json:"backupUrls"`
+	BackupURLs2    []flexString `json:"backup_urls"`
+	QualityType    flexString   `json:"qualityType"`
+	QualityType2   flexString   `json:"quality_type"`
+	StreamDesc     flexString   `json:"streamDesc"`
+	StreamDesc2    flexString   `json:"stream_desc"`
+	StreamType     flexInt64    `json:"streamType"`
+	StreamType2    flexInt64    `json:"stream_type"`
+	AvgBitrate     flexInt64    `json:"avgBitrate"`
+	AvgBitrate2    flexInt64    `json:"avg_bitrate"`
+	VideoBitrate   flexInt64    `json:"videoBitrate"`
+	VideoBitrate2  flexInt64    `json:"video_bitrate"`
+	AudioBitrate   flexInt64    `json:"audioBitrate"`
+	AudioBitrate2  flexInt64    `json:"audio_bitrate"`
+	Size           flexInt64    `json:"size"`
+	Duration       flexFloat64  `json:"duration"`
+	VideoDuration  flexFloat64  `json:"videoDuration"`
+	VideoDuration2 flexFloat64  `json:"video_duration"`
+	Width          flexInt64    `json:"width"`
+	Height         flexInt64    `json:"height"`
+	FPS            flexFloat64  `json:"fps"`
+	Rotate         *flexInt64   `json:"rotate"`
+	AudioChannels  *flexInt64   `json:"audioChannels"`
+	AudioChannels2 *flexInt64   `json:"audio_channels"`
+	HDRType        *flexInt64   `json:"hdrType"`
+	HDRType2       *flexInt64   `json:"hdr_type"`
+	Format         flexString   `json:"format"`
+	VideoCodec     flexString   `json:"videoCodec"`
+	VideoCodec2    flexString   `json:"video_codec"`
+	AudioCodec     flexString   `json:"audioCodec"`
+	AudioCodec2    flexString   `json:"audio_codec"`
+	CodecKey       string       `json:"-"`
 }
 
 type xhsMusic struct {
@@ -428,7 +518,21 @@ type StreamCandidate struct {
 	Watermarked     bool     `json:"watermarked"`
 }
 
-// CommentMediaMeta carries the comment context for a comment picture (`kind == "comment_image"`).
+// CopywritingInfo carries structured, copy-ready note copywriting extracted from `title`, `desc`, and `tagList`
+// (cleaning Xiaohongshu internal `[话题]#` / `[用户]#` markup so clients can offer one-tap copy even when the App disables copying).
+type CopywritingInfo struct {
+	Title     string   `json:"title"`
+	Desc      string   `json:"desc"`
+	PlainDesc string   `json:"plain_desc"`
+	RawDesc   string   `json:"raw_desc,omitempty"`
+	FullText  string   `json:"full_text"`
+	PlainText string   `json:"plain_text"`
+	Tags      []string `json:"tags,omitempty"`
+	CharCount int      `json:"char_count"`
+}
+
+// CommentMediaMeta carries the comment context for a comment media item
+// (`kind == "comment_image" | "comment_live_photo" | "comment_video"`).
 type CommentMediaMeta struct {
 	CommentID string `json:"comment_id"`
 	UserID    string `json:"user_id,omitempty"`
@@ -436,20 +540,39 @@ type CommentMediaMeta struct {
 	Content   string `json:"content,omitempty"`
 }
 
-// CommentStatus reports comment picture extraction availability so client UIs can warn on unloaded/partial comments.
+// CommentItem represents a structured comment (L1 or expanded sub-comment) under `data.extra.comments`.
+type CommentItem struct {
+	CommentID   string        `json:"comment_id"`
+	UserID      string        `json:"user_id,omitempty"`
+	UserName    string        `json:"user_name,omitempty"`
+	Avatar      string        `json:"avatar,omitempty"`
+	Content     string        `json:"content"`
+	LikeCount   int64         `json:"like_count,omitempty"`
+	CreateTime  int64         `json:"create_time,omitempty"`
+	PublishTime string        `json:"publish_time,omitempty"`
+	IPLocation  string        `json:"ip_location,omitempty"`
+	ReplyToID   string        `json:"reply_to_id,omitempty"`
+	MediaIDs    []string      `json:"media_ids,omitempty"`
+	SubComments []CommentItem `json:"sub_comments,omitempty"`
+}
+
+// CommentStatus reports comment media extraction availability so client UIs can warn on unloaded/partial comments.
 type CommentStatus struct {
-	Requested    bool   `json:"requested"`
-	Loaded       bool   `json:"loaded"`
-	HasMore      bool   `json:"has_more"`
-	PictureCount int    `json:"picture_count"`
-	Source       string `json:"source"`
+	Requested      bool   `json:"requested"`
+	Loaded         bool   `json:"loaded"`
+	HasMore        bool   `json:"has_more"`
+	PictureCount   int    `json:"picture_count"`
+	LivePhotoCount int    `json:"live_photo_count"`
+	VideoCount     int    `json:"video_count,omitempty"`
+	CommentCount   int    `json:"comment_count,omitempty"`
+	Source         string `json:"source"`
 }
 
 // UnifiedMediaItem is the single ordered polymorphic media descriptor under `data.extra.media_items`.
 type UnifiedMediaItem struct {
 	ID              string            `json:"id"`
 	Index           int               `json:"index"`
-	Kind            string            `json:"kind"` // "image" | "live_photo" | "video" | "cover" | "comment_image"
+	Kind            string            `json:"kind"` // "image" | "live_photo" | "video" | "cover" | "comment_image" | "comment_live_photo" | "comment_video"
 	FileID          string            `json:"file_id,omitempty"`
 	Width           int               `json:"width"`
 	Height          int               `json:"height"`
@@ -584,6 +707,10 @@ func hasNoteContent(n *xhsNote) bool {
 		if n.Video.Media != nil && hasStreamMapItems(n.Video.Media.Stream) {
 			return true
 		}
+	}
+	// Support pure-text authored notes that carry copywriting without media attachments.
+	if n.Desc.trim() != "" && (n.User.UserID.trim() != "" || n.User.UserID2.trim() != "") {
+		return true
 	}
 	return false
 }

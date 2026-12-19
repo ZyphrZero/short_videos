@@ -382,6 +382,37 @@ func canonicalWebHostForURL(targetURL string) string {
 	return "www.xiaohongshu.com"
 }
 
+// isMobileDiscoveryURL reports whether rawURL points to a mobile H5 `/discovery/item/` route.
+func isMobileDiscoveryURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(u.Path), "/discovery/item/")
+}
+
+// buildExploreURL constructs the PC Web `/explore/<noteID>` URL on the matching TLD host,
+// preserving paired `xsec_token` and `xsec_source` so logged-in Web sessions receive full PC SSR comments.
+func buildExploreURL(targetURL, noteID string, xsec xsecPair) string {
+	host := canonicalWebHostForURL(targetURL)
+	base := "https://" + host + "/explore/" + url.PathEscape(noteID)
+	q := url.Values{}
+	if xsec.Token != "" {
+		q.Set("xsec_token", xsec.Token)
+		src := strings.TrimSpace(xsec.Source)
+		if src == "" {
+			src = "app_share"
+		}
+		q.Set("xsec_source", src)
+	} else if xsec.Source != "" {
+		q.Set("xsec_source", strings.TrimSpace(xsec.Source))
+	}
+	if len(q) > 0 {
+		return base + "?" + q.Encode()
+	}
+	return base
+}
+
 // buildDiscoveryURL constructs the mobile discovery item fallback URL on the matching TLD host,
 // preserving the original `xsec_source` paired with `xsec_token` instead of unconditionally overwriting it
 // or hardcoding `type=video` onto image/live notes.
@@ -499,7 +530,7 @@ type scopedCookieStore struct {
 	buckets map[string]*scopeCookieBucket
 }
 
-func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTargetURL string, anonShortCookies map[string]string) *scopedCookieStore {
+func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTargetURL string, anonShortCookies map[string]string, sessionStore *SessionStore) *scopedCookieStore {
 	store := &scopedCookieStore{
 		buckets: map[string]*scopeCookieBucket{
 			scopeXiaohongshu: {
@@ -557,8 +588,14 @@ func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTar
 			xhsCred = reqCookie
 		}
 	}
+	if xhsCred == "" && sessionStore != nil {
+		xhsCred = sessionStore.CookieHeaderForScope(scopeXiaohongshu)
+	}
 	if xhsCred == "" {
 		xhsCred = strings.TrimSpace(os.Getenv("XIAOHONGSHU_COOKIE"))
+	}
+	if rednoteCookie == "" && sessionStore != nil {
+		rednoteCookie = sessionStore.CookieHeaderForScope(scopeRedNote)
 	}
 
 	if xhsCred != "" {

@@ -1,6 +1,7 @@
 package xiaohongshu
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 )
@@ -17,15 +19,20 @@ var (
 	reHex32          = regexp.MustCompile(`^[a-fA-F0-9]{32}$`)
 	reDigitsOnly     = regexp.MustCompile(`^\d+$`)
 	reWatermarkToken = regexp.MustCompile(`(?i)(?:^|[_/\-.])(?:wm|watermark)(?:$|[_/\-.])`)
+	reXHSTopicMarkup = regexp.MustCompile(`#([^#\r\n]+?)\[话题\]#`)
+	reXHSUserMarkup  = regexp.MustCompile(`@([^@\r\n]+?)\[用户\]#`)
+	reHashtagOnlyLn  = regexp.MustCompile(`^(?:\s*#[^\s#]+)+\s*$`)
 )
 
 type parseOptions struct {
-	quality         string // "original" (default), "compatibility", "4k", "2k", "1080p", "720p", "480p", "360p"
-	codec           string // "auto" (default), "h264", "h265"
-	imageFormat     string // "jpg" (default), "original", "png", "webp", "avif"
-	includeComments bool
-	resolveRedID    bool
-	probeSize       bool
+	quality            string // "original" (default), "compatibility", "4k", "2k", "1080p", "720p", "480p", "360p"
+	codec              string // "auto" (default), "h264", "h265"
+	imageFormat        string // "jpg" (default), "original", "png", "webp", "avif"
+	includeComments    bool
+	resolveRedID       bool
+	probeSize          bool
+	extraCommentsJSON  json.RawMessage
+	commentSourceLabel string
 }
 
 type resolvedImage struct {
@@ -115,7 +122,14 @@ func formatNoteMedia(
 		media.Extra["last_update_time"] = lastUpd
 		media.Extra["update_time"] = contract.FormatPublishTime(lastUpd)
 	}
-	if tags := extractNoteTags(note.TagList); len(tags) > 0 {
+	tags := extractNoteTags(note.TagList)
+	if cw := buildCopywritingInfo(media.Title, media.Desc, tags); cw != nil {
+		media.Extra["copywriting"] = cw
+		if len(cw.Tags) > 0 {
+			tags = cw.Tags
+		}
+	}
+	if len(tags) > 0 {
 		media.Extra["tags"] = tags
 	}
 	if stats, ok := buildXHSStats(note.InteractInfo); ok {
@@ -300,7 +314,11 @@ func formatNoteMedia(
 		}
 
 		if len(topImages) == 0 && len(topLive) == 0 {
-			return nil
+			if media.Title == "" && media.Desc == "" {
+				return nil
+			}
+			media.Type = contract.MediaTypeImage
+			media.Images = []string{}
 		}
 		if hasAnyLive {
 			media.Type = contract.MediaTypeLive
@@ -320,11 +338,15 @@ func formatNoteMedia(
 		media.Extra["has_watermarked_fallback_only"] = true
 	}
 
-	// Optional SSR comment pictures (`include_comments=1`) strictly converged into `extra.media_items`.
+	// Optional comment images, comment Live Photos, and comment videos (`include_comments=1` or `comments_data`)
+	// strictly converged into `extra.media_items` without polluting top-level `data.images` / `data.live_photo`.
 	if opts.includeComments {
-		cmtItems, cmtStatus := extractCommentMediaItems(commentsRaw, noteID, nextIdx, opts.imageFormat)
+		cmtItems, cmtRecords, cmtStatus := extractCommentMediaAndRecords(commentsRaw, noteID, nextIdx, opts)
 		mediaItems = append(mediaItems, cmtItems...)
 		media.Extra["comment_status"] = cmtStatus
+		if len(cmtRecords) > 0 {
+			media.Extra["comments"] = cmtRecords
+		}
 	}
 
 	if len(mediaItems) > 0 {
@@ -343,10 +365,22 @@ func makeMediaItemID(noteID, kind string, idx int) string {
 // --- Lossless Multi-Directory Image De-Watermarking & Candidate Generation ---
 
 func buildResolvedImage(img xhsImageItem, requestedFormat string) resolvedImage {
+	if img.URL.trim() == "" && img.URLDefault.trim() == "" && img.URLDefault2.trim() == "" &&
+		img.URLPre.trim() == "" && img.URLPre2.trim() == "" &&
+		img.FileID.trim() == "" && img.FileID2.trim() == "" &&
+		img.TraceID.trim() == "" && img.TraceID2.trim() == "" &&
+		len(img.resolvedInfoList()) == 0 {
+		if img.LivePhoto.Image != nil {
+			img = *img.LivePhoto.Image
+		} else if img.LivePhoto2.Image != nil {
+			img = *img.LivePhoto2.Image
+		}
+	}
+
 	var dftSceneURL, prvSceneURL string
 	var sceneW, sceneH int
-	for _, info := range img.InfoList {
-		scene := strings.ToUpper(info.ImageScene.trim())
+	for _, info := range img.resolvedInfoList() {
+		scene := strings.ToUpper(firstNonEmpty(info.ImageScene.trim(), info.ImageScene2.trim()))
 		u := sanitizeGluedURL(info.URL.trim())
 		if u == "" {
 			continue
@@ -359,12 +393,14 @@ func buildResolvedImage(img xhsImageItem, requestedFormat string) resolvedImage 
 		}
 	}
 
-	urlDefault := sanitizeGluedURL(img.URLDefault.trim())
+	urlDefault := sanitizeGluedURL(firstNonEmpty(img.URLDefault.trim(), img.URLDefault2.trim()))
 	urlMain := sanitizeGluedURL(img.URL.trim())
-	urlPre := sanitizeGluedURL(img.URLPre.trim())
+	urlPre := sanitizeGluedURL(firstNonEmpty(img.URLPre.trim(), img.URLPre2.trim()))
+	fileID := firstNonEmpty(img.FileID.trim(), img.FileID2.trim())
+	traceID := firstNonEmpty(img.TraceID.trim(), img.TraceID2.trim())
 
 	signedSource := toHTTPS(firstNonEmpty(urlDefault, dftSceneURL, urlMain, urlPre, prvSceneURL))
-	token := extractXHSImageToken(img.FileID.trim(), img.TraceID.trim(), urlDefault, dftSceneURL, urlMain, urlPre)
+	token := extractXHSImageToken(fileID, traceID, urlDefault, dftSceneURL, urlMain, urlPre)
 
 	w, h := int(img.Width), int(img.Height)
 	if (w <= 0 || h <= 0) && sceneW > 0 && sceneH > 0 {
@@ -681,23 +717,89 @@ func collectLivePhotoStreams(img xhsImageItem, opts parseOptions) []StreamCandid
 	if img.LivePhoto.Stream != nil {
 		maps = append(maps, img.LivePhoto.Stream)
 	}
+	if img.LivePhoto2.Stream != nil {
+		maps = append(maps, img.LivePhoto2.Stream)
+	}
+
+	var directURLs []string
+	for _, rawVI := range []json.RawMessage{img.VideoInfo, img.VideoInfo2} {
+		if sm, viURL := parseEmbeddedVideoInfo(rawVI); sm != nil || viURL != "" {
+			if sm != nil {
+				maps = append(maps, sm)
+			}
+			if viURL != "" {
+				directURLs = append(directURLs, viURL)
+			}
+		}
+	}
+	if img.LivePhoto.VideoURL != "" {
+		directURLs = append(directURLs, img.LivePhoto.VideoURL)
+	}
+	if img.LivePhoto2.VideoURL != "" {
+		directURLs = append(directURLs, img.LivePhoto2.VideoURL)
+	}
 
 	seen := make(map[string]bool)
 	candidates := extractStreamCandidatesFromMaps(maps, 0, seen)
 
-	if directURL := toHTTPS(img.LivePhoto.VideoURL); directURL != "" && !seen[directURL] {
-		seen[directURL] = true
-		candidates = append(candidates, StreamCandidate{
-			URL:         directURL,
-			BackupURLs:  []string{},
-			Codec:       "",
-			Format:      inferStreamFormat("", directURL, true),
-			Watermarked: isWatermarkedStream(0, "", directURL),
-		})
+	for _, rawDirect := range directURLs {
+		if directURL := toHTTPS(rawDirect); directURL != "" && !seen[directURL] {
+			seen[directURL] = true
+			candidates = append(candidates, StreamCandidate{
+				URL:         directURL,
+				BackupURLs:  []string{},
+				Codec:       "",
+				Format:      inferStreamFormat("", directURL, true),
+				Watermarked: isWatermarkedStream(0, "", directURL),
+			})
+		}
 	}
 
 	sortStreamCandidates(candidates, opts, true)
 	return candidates
+}
+
+// parseEmbeddedVideoInfo decodes `videoInfo` / `video_info`, which Xiaohongshu Web/H5 encodes either as a
+// JSON-serialized string (`"{\"stream\":{\"h264\":[...],\"EF4\":[...]}}"`) or an inline JSON object.
+func parseEmbeddedVideoInfo(raw json.RawMessage) (*xhsStreamMap, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, ""
+	}
+	if trimmed[0] == '"' {
+		var inner string
+		if err := json.Unmarshal(trimmed, &inner); err != nil {
+			return nil, ""
+		}
+		trimmed = bytes.TrimSpace([]byte(inner))
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, ""
+	}
+	var holder struct {
+		Stream *xhsStreamMap `json:"stream"`
+		Media  *struct {
+			Stream *xhsStreamMap `json:"stream"`
+		} `json:"media"`
+		URL        flexString `json:"url"`
+		MasterURL  flexString `json:"masterUrl"`
+		MasterURL2 flexString `json:"master_url"`
+	}
+	if err := json.Unmarshal(trimmed, &holder); err != nil {
+		return nil, ""
+	}
+	sm := holder.Stream
+	if sm == nil && holder.Media != nil {
+		sm = holder.Media.Stream
+	}
+	if sm == nil {
+		var directMap xhsStreamMap
+		if json.Unmarshal(trimmed, &directMap) == nil && directMap.hasAny() {
+			sm = &directMap
+		}
+	}
+	u := firstNonEmpty(holder.MasterURL.trim(), holder.MasterURL2.trim(), holder.URL.trim())
+	return sm, u
 }
 
 func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float64, seenPrimary map[string]bool) []StreamCandidate {
@@ -713,20 +815,29 @@ func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float6
 			continue
 		}
 		appendList(sm.H265, "h265")
+		appendList(sm.EF5, "h265")
+		appendList(sm.EF5Lo, "h265")
 		appendList(sm.H264, "h264")
+		appendList(sm.EF4, "h264")
+		appendList(sm.EF4Lo, "h264")
 		appendList(sm.H266, "h266")
 		appendList(sm.AV1, "av1")
 	}
 
 	var out []StreamCandidate
 	for _, st := range rawItems {
-		allURLs := make([]string, 0, 1+len(st.BackupURLs))
-		for _, uRaw := range []string{st.MasterURL.trim(), st.URL.trim()} {
+		allURLs := make([]string, 0, 1+len(st.BackupURLs)+len(st.BackupURLs2))
+		for _, uRaw := range []string{st.MasterURL.trim(), st.MasterURL2.trim(), st.URL.trim()} {
 			if u := toHTTPS(uRaw); u != "" && !slices.Contains(allURLs, u) {
 				allURLs = append(allURLs, u)
 			}
 		}
 		for _, buRaw := range st.BackupURLs {
+			if u := toHTTPS(buRaw.trim()); u != "" && !slices.Contains(allURLs, u) {
+				allURLs = append(allURLs, u)
+			}
+		}
+		for _, buRaw := range st.BackupURLs2 {
 			if u := toHTTPS(buRaw.trim()); u != "" && !slices.Contains(allURLs, u) {
 				allURLs = append(allURLs, u)
 			}
@@ -746,21 +857,25 @@ func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float6
 			backups = append(backups, bu)
 		}
 
-		codec := normalizeStreamCodec(st.VideoCodec.trim(), st.CodecKey)
+		rawVideoCodec := firstNonEmpty(st.VideoCodec.trim(), st.VideoCodec2.trim())
+		codec := normalizeStreamCodec(rawVideoCodec, st.CodecKey)
 		fmtName := inferStreamFormat(st.Format.trim(), primaryURL, true)
 		w, h := int(st.Width), int(st.Height)
-		qLabel := normalizeXHSQuality(st.QualityType.trim(), w, h)
+		rawQualType := firstNonEmpty(st.QualityType.trim(), st.QualityType2.trim())
+		qLabel := normalizeXHSQuality(rawQualType, w, h)
 		qType := contract.InferQualityType(qLabel, w, h)
 
-		br := int64(st.AvgBitrate)
-		if br <= 0 {
-			br = int64(st.VideoBitrate)
-		}
+		br := firstPositiveInt64(int64(st.AvgBitrate), int64(st.AvgBitrate2), int64(st.VideoBitrate), int64(st.VideoBitrate2))
+		audioBR := firstPositiveInt64(int64(st.AudioBitrate), int64(st.AudioBitrate2))
 		sz := int64(st.Size)
 		if sz < 0 {
 			sz = 0
 		}
-		durMS := normalizeStreamDurationMS(float64(st.Duration), float64(st.VideoDuration), refDurationSec, sz, br)
+		vidDur := float64(st.VideoDuration)
+		if vidDur == 0 {
+			vidDur = float64(st.VideoDuration2)
+		}
+		durMS := normalizeStreamDurationMS(float64(st.Duration), vidDur, refDurationSec, sz, br)
 		fps := float64(st.FPS)
 		if fps < 0 || math.IsNaN(fps) || math.IsInf(fps, 0) {
 			fps = 0
@@ -771,7 +886,18 @@ func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float6
 		}
 
 		streamType := int(st.StreamType)
-		streamDesc := st.StreamDesc.trim()
+		if streamType == 0 {
+			streamType = int(st.StreamType2)
+		}
+		streamDesc := firstNonEmpty(st.StreamDesc.trim(), st.StreamDesc2.trim())
+		audioCh := st.AudioChannels
+		if audioCh == nil {
+			audioCh = st.AudioChannels2
+		}
+		hdrTp := st.HDRType
+		if hdrTp == nil {
+			hdrTp = st.HDRType2
+		}
 
 		cand := StreamCandidate{
 			URL:             primaryURL,
@@ -783,15 +909,15 @@ func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float6
 			Width:           w,
 			Height:          h,
 			BitRate:         br,
-			AudioBitRate:    max(0, int64(st.AudioBitrate)),
+			AudioBitRate:    audioBR,
 			Size:            sz,
 			SizeLabel:       contract.FormatSize(sz),
 			DurationMS:      durMS,
 			FPS:             fps,
 			EstimatedFrames: estFrames,
 			Rotate:          flexInt64ToIntPtr(st.Rotate),
-			AudioChannels:   flexInt64ToIntPtr(st.AudioChannels),
-			HDRType:         flexInt64ToIntPtr(st.HDRType),
+			AudioChannels:   flexInt64ToIntPtr(audioCh),
+			HDRType:         flexInt64ToIntPtr(hdrTp),
 			StreamType:      streamType,
 			StreamDesc:      streamDesc,
 			Original:        false,
@@ -800,6 +926,15 @@ func extractStreamCandidatesFromMaps(maps []*xhsStreamMap, refDurationSec float6
 		out = append(out, cand)
 	}
 	return out
+}
+
+func firstPositiveInt64(vals ...int64) int64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func sortStreamCandidates(candidates []StreamCandidate, opts parseOptions, isLivePhoto bool) {
@@ -1227,6 +1362,86 @@ func toHTTPS(raw string) string {
 		return "https://" + raw[7:]
 	}
 	return raw
+}
+
+func buildCopywritingInfo(title, rawDesc string, existingTags []string) *CopywritingInfo {
+	title = strings.TrimSpace(strings.ReplaceAll(title, "\r\n", "\n"))
+	normRaw := strings.TrimSpace(strings.ReplaceAll(rawDesc, "\r\n", "\n"))
+	if title == "" && normRaw == "" {
+		return nil
+	}
+
+	// Merge topic tags from tagList and inline `#话题[话题]#` markup.
+	seenTag := make(map[string]bool, len(existingTags)+4)
+	tags := make([]string, 0, len(existingTags)+4)
+	for _, t := range existingTags {
+		t = strings.TrimSpace(strings.TrimPrefix(t, "#"))
+		if t == "" || seenTag[t] {
+			continue
+		}
+		seenTag[t] = true
+		tags = append(tags, t)
+	}
+	for _, m := range reXHSTopicMarkup.FindAllStringSubmatch(normRaw, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		t := strings.TrimSpace(m[1])
+		if t == "" || seenTag[t] {
+			continue
+		}
+		seenTag[t] = true
+		tags = append(tags, t)
+	}
+
+	cleanDesc := reXHSTopicMarkup.ReplaceAllString(normRaw, "#$1")
+	cleanDesc = reXHSUserMarkup.ReplaceAllString(cleanDesc, "@$1")
+	cleanDesc = strings.TrimSpace(cleanDesc)
+
+	plainDesc := stripTrailingHashtagLines(cleanDesc)
+	fullText := joinTitleAndBody(title, cleanDesc)
+	plainText := joinTitleAndBody(title, plainDesc)
+
+	cw := &CopywritingInfo{
+		Title:     title,
+		Desc:      cleanDesc,
+		PlainDesc: plainDesc,
+		FullText:  fullText,
+		PlainText: plainText,
+		Tags:      tags,
+		CharCount: utf8.RuneCountInString(fullText),
+	}
+	if normRaw != "" && normRaw != cleanDesc {
+		cw.RawDesc = normRaw
+	}
+	return cw
+}
+
+func stripTrailingHashtagLines(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	for len(lines) > 0 {
+		last := strings.TrimSpace(lines[len(lines)-1])
+		if last == "" || reHashtagOnlyLn.MatchString(last) {
+			lines = lines[:len(lines)-1]
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func joinTitleAndBody(title, body string) string {
+	switch {
+	case title == "":
+		return body
+	case body == "" || title == body:
+		return title
+	default:
+		return title + "\n\n" + body
+	}
 }
 
 func firstNonEmpty(values ...string) string {

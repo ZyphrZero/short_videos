@@ -10,3 +10,7 @@
 *.exe
 *.test
 *.out
+
+# 本地登录会话持久化隔离（禁止入库）
+.sessions/
+*web_session*.json

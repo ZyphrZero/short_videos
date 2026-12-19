@@ -85,6 +85,9 @@ func New(deps Dependencies) (*Server, error) {
 	if cfg.ParseTimeout <= 0 {
 		cfg.ParseTimeout = 25 * time.Second
 	}
+	if cfg.AuthTimeout <= 0 {
+		cfg.AuthTimeout = 30 * time.Second
+	}
 	if cfg.ProxyTimeout <= 0 {
 		cfg.ProxyTimeout = 300 * time.Second
 	}
@@ -137,6 +140,14 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// Close releases background resources held by registered platform parsers (such as active QR login browsers).
+func (s *Server) Close() error {
+	if s == nil || s.reg == nil {
+		return nil
+	}
+	return s.reg.Close()
+}
+
 func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
@@ -148,6 +159,13 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("/api/v1/parse", s.handleAutoParse)
 	mux.HandleFunc("/api/v1/parse/batch", s.handleBatchParse)
 	mux.HandleFunc("/api/v1/parse/{platform}", s.handlePlatformParse)
+
+	// Platform Web QR-code authentication & session management endpoints
+	mux.HandleFunc("/api/v1/auth/{platform}/qrcode/create", s.handleAuthQRCodeCreate)
+	mux.HandleFunc("/api/v1/auth/{platform}/qrcode/status", s.handleAuthQRCodeStatus)
+	mux.HandleFunc("/api/v1/auth/{platform}/qrcode/image", s.handleAuthQRCodeImage)
+	mux.HandleFunc("/api/v1/auth/{platform}/session", s.handleAuthSession)
+	mux.HandleFunc("/api/v1/auth/{platform}/logout", s.handleAuthLogout)
 
 	// Modern & legacy streaming anti-hotlink proxy endpoints
 	mux.Handle("/api/v1/proxy", s.proxy)
@@ -169,9 +187,21 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			writeJSON(w, http.StatusOK, contract.OK(map[string]any{
-				"service":   "short_videos",
-				"version":   "3.0-go",
-				"endpoints": []string{"/api/v1/parse", "/api/v1/parse/batch", "/api/v1/parse/{platform}", "/api/v1/proxy", "/api/v1/platforms", "/healthz"},
+				"service": "short_videos",
+				"version": "3.0-go",
+				"endpoints": []string{
+					"/api/v1/parse",
+					"/api/v1/parse/batch",
+					"/api/v1/parse/{platform}",
+					"/api/v1/auth/{platform}/qrcode/create",
+					"/api/v1/auth/{platform}/qrcode/status",
+					"/api/v1/auth/{platform}/qrcode/image",
+					"/api/v1/auth/{platform}/session",
+					"/api/v1/auth/{platform}/logout",
+					"/api/v1/proxy",
+					"/api/v1/platforms",
+					"/healthz",
+				},
 			}, "short_videos Go 服务运行中"))
 			return
 		}
@@ -325,7 +355,7 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 
 		// 2. Universal CORS headers & OPTIONS -> 204 No Content preflight
 		rec.Header().Set("Access-Control-Allow-Origin", "*")
-		rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+		rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 		rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
 		if r.Method == http.MethodOptions {
 			rec.WriteHeader(http.StatusNoContent)
@@ -505,7 +535,7 @@ func decodeJSONParamValue(key string, rawVal json.RawMessage) string {
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return ""
 	}
-	if key == "initial_state" && (trimmed[0] == '{' || trimmed[0] == '[') {
+	if (key == "initial_state" || key == "comments_data") && (trimmed[0] == '{' || trimmed[0] == '[') {
 		var compactBuf bytes.Buffer
 		if err := json.Compact(&compactBuf, trimmed); err == nil {
 			return compactBuf.String()
@@ -1084,8 +1114,8 @@ var knownOuterParamKeys = map[string]bool{
 	"url": true, "text": true, "id": true, "ids": true, "share_id": true, "aweme_id": true, "item_id": true,
 	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
 	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
-	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true,
-	"codec": true, "image_format": true, "include_comments": true, "resolve_red_id": true, "probe_size": true,
+	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true, "comments_data": true,
+	"codec": true, "image_format": true, "include_comments": true, "comment_max_pages": true, "resolve_red_id": true, "probe_size": true,
 	"mode": true, "type": true, "key": true,
 }
 
@@ -1118,7 +1148,7 @@ func recoverUnencodedQueryURL(rawQuery string) string {
 
 	for _, marker := range []string{
 		"&key=", "&quality=", "&level=", "&qn=", "&page=", "&count=", "&cookie=", "&rednote_cookie=",
-		"&mode=", "&codec=", "&image_format=", "&include_comments=", "&resolve_red_id=", "&probe_size=",
+		"&mode=", "&codec=", "&image_format=", "&include_comments=", "&comment_max_pages=", "&resolve_red_id=", "&probe_size=",
 	} {
 		if mIdx := strings.Index(tail, marker); mIdx >= 0 {
 			tail = tail[:mIdx]

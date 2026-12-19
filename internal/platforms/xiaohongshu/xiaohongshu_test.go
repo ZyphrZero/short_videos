@@ -940,3 +940,355 @@ func TestErrorBoundariesAndGluedURL(t *testing.T) {
 		t.Errorf("non-note /about path must trigger 0 outbound requests, got %d", aboutHits.Load())
 	}
 }
+
+func TestCommentLivePhotoCommentVideoMultiPageAndDiscoveryRouting(t *testing.T) {
+	const noteID = "6ac624ab000000001403bb20"
+
+	var (
+		anonDiscoveryHits atomic.Int32
+		anonLoginBounces  atomic.Int32
+		pcExploreHits     atomic.Int32
+	)
+
+	h5TruncatedHTML := `<script>window.__INITIAL_STATE__ = {
+  "noteData": {
+    "data": {
+      "noteData": {
+        "noteId": "` + noteID + `",
+        "type": "normal",
+        "title": "10张极品古风live实况图素材｜拿图留痕",
+        "user": {"userId": "u_author", "nickName": "雨天原创素材"},
+        "imageList": [{
+          "fileId": "notes_pre_post/main_live_0",
+          "width": 1920,
+          "height": 2560,
+          "livePhoto": true,
+          "stream": {"h264": [{"masterUrl": "https://sns-video-v6.xhscdn.com/stream/main_live_0.mp4", "streamDesc": "WEB_LIVEPHOTO_19", "width": 1080, "height": 1440, "duration": 1767}]}
+        }]
+      },
+      "commentData": {
+        "hasMore": true,
+        "comments": [{"id": "c_h5_text_only", "content": "礼拿！"}]
+      }
+    }
+  }
+}</script>`
+
+	pcLoggedInHTML := `<script>window.__INITIAL_STATE__ = {
+  "note": {
+    "noteDetailMap": {
+      "` + noteID + `": {
+        "note": {
+          "noteId": "` + noteID + `",
+          "type": "normal",
+          "title": "10张极品古风live实况图素材｜拿图留痕",
+          "user": {"userId": "u_author", "nickname": "雨天原创素材"},
+          "imageList": [{
+            "fileId": "notes_pre_post/main_live_0",
+            "width": 1920,
+            "height": 2560,
+            "livePhoto": true,
+            "stream": {"h264": [{"masterUrl": "https://sns-video-v6.xhscdn.com/stream/main_live_0.mp4", "streamDesc": "WEB_LIVEPHOTO_19", "width": 1080, "height": 1440, "duration": 1767}]}
+          }]
+        },
+        "comments": {
+          "firstRequestFinish": true,
+          "hasMore": false,
+          "list": [
+            {
+              "id": "c_pinia_live",
+              "noteId": "` + noteID + `",
+              "content": "评论区交作业实况图",
+              "userInfo": {"userId": "u_c1", "nickname": "评论实况用户"},
+              "subCommentHasMore": true,
+              "expended": true,
+              "hasMore": false,
+              "pictures": [
+                {
+                  "fileId": "notes_pre_post/cmt_live_pic_1",
+                  "urlPre": "https://sns-webpic-qc.xhscdn.com/20261220/abcdef0123456789abcdef0123456789/notes_pre_post/cmt_live_pic_1!prv",
+                  "width": 1440,
+                  "height": 1920,
+                  "livePhoto": true,
+                  "stream": {
+                    "EF4": [{
+                      "masterUrl": "https://sns-video-v6.xhscdn.com/stream/cmt_live_1_ef4.mp4",
+                      "backupUrls": ["https://sns-bak-v1.xhscdn.com/stream/cmt_live_1_ef4.mp4", "https://evil.example.com/untrusted.mp4"],
+                      "streamDesc": "WEB_LIVEPHOTO_19",
+                      "width": 1080,
+                      "height": 1440,
+                      "duration": 1820
+                    }]
+                  }
+                }
+              ],
+              "subComments": [
+                {
+                  "id": "c_sub_video_live",
+                  "content": "回复里的实况与视频",
+                  "userInfo": {"userId": "u_c2", "nickname": "子评论用户"},
+                  "videos": [
+                    {
+                      "width": 1080,
+                      "height": 1440,
+                      "duration": 1650,
+                      "cover": {"originUrl": "https://ci.xiaohongshu.com/notes_pre_post/cmt_vid_live_cov", "fileId": "notes_pre_post/cmt_vid_live_cov", "width": 1080, "height": 1440},
+                      "videoInfo": "{\"stream\":{\"EF5\":[{\"master_url\":\"https://sns-video-hw.xhscdn.com/stream/cmt_vid_live_h265.mp4\",\"stream_desc\":\"WEB_LIVEPHOTO_19\",\"width\":1080,\"height\":1440}]}}"
+                    },
+                    {
+                      "width": 720,
+                      "height": 1280,
+                      "duration": 8500,
+                      "cover": {"url": "https://ci.xiaohongshu.com/notes_pre_post/cmt_norm_vid_cov", "fileId": "notes_pre_post/cmt_norm_vid_cov"},
+                      "videoInfo": "{\"stream\":{\"h264\":[{\"master_url\":\"https://sns-video-al.xhscdn.com/stream/cmt_norm_vid.mp4\",\"width\":720,\"height\":1280}]}}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "c_invalid_skipped",
+              "invalid": true,
+              "pictures": [{"fileId": "notes_pre_post/should_skip_invalid", "width": 500, "height": 500}]
+            },
+            {
+              "id": "c_other_note_skipped",
+              "noteId": "660000000000000000000000",
+              "pictures": [{"fileId": "notes_pre_post/should_skip_cross_note", "width": 500, "height": 500}]
+            }
+          ]
+        }
+      }
+    }
+  }
+}</script>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		ua := r.Header.Get("User-Agent")
+		ck := r.Header.Get("Cookie")
+
+		switch {
+		case origHost == "xhslink.com" && r.URL.Path == "/o/1yX7SICjLDw":
+			http.Redirect(w, r, "https://www.xiaohongshu.com/discovery/item/"+noteID+"?app_platform=ios&xsec_source=app_share&xsec_token=tok_live_10&author_share=1", http.StatusFound)
+		case origHost == "www.xiaohongshu.com" && r.URL.Path == "/discovery/item/"+noteID:
+			// Simulate real Xiaohongshu behavior: Desktop UA without cookie bounces to /login, Android UA returns 200 H5 HTML.
+			if !strings.Contains(strings.ToLower(ua), "android") && ck == "" {
+				anonLoginBounces.Add(1)
+				http.Redirect(w, r, "/login?redirectPath="+url.QueryEscape(r.URL.String()), http.StatusFound)
+				return
+			}
+			anonDiscoveryHits.Add(1)
+			if r.URL.Query().Get("author_share") != "1" || r.URL.Query().Get("xsec_token") != "tok_live_10" {
+				t.Errorf("expected original discovery query params preserved, got %q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(h5TruncatedHTML))
+		case origHost == "www.xiaohongshu.com" && r.URL.Path == "/explore/"+noteID:
+			if !strings.Contains(ck, "web_session=valid_web_login") {
+				http.Redirect(w, r, "/login?redirectPath="+url.QueryEscape(r.URL.String()), http.StatusFound)
+				return
+			}
+			pcExploreHits.Add(1)
+			if r.URL.Query().Get("xsec_token") != "tok_live_10" || r.URL.Query().Get("xsec_source") != "app_share" {
+				t.Errorf("expected xsec pair preserved on /explore/ promotion, got %q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(pcLoggedInHTML))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. Anonymous short link -> `/discovery/item/` selects Android Mobile UA directly (0 `/login` bounces, query params preserved).
+	resAnon, err := p.Parse(ctx, &registry.ParseRequest{
+		RawText: "10张极品古风live实况图素材｜拿图留痕 https://xhslink.com/o/1yX7SICjLDw 先复制一下！",
+		Params:  map[string]string{"include_comments": "1"},
+	})
+	if err != nil {
+		t.Fatalf("anonymous discovery parse failed: %v", err)
+	}
+	if anonLoginBounces.Load() != 0 || anonDiscoveryHits.Load() != 1 {
+		t.Fatalf("expected direct Android UA hit without Desktop /login bounce, got bounces=%d hits=%d",
+			anonLoginBounces.Load(), anonDiscoveryHits.Load())
+	}
+	anonStatus := resAnon.Media.Extra["comment_status"].(CommentStatus)
+	if !anonStatus.Loaded || !anonStatus.HasMore || anonStatus.PictureCount != 0 || anonStatus.Source != "ssr_initial_state" {
+		t.Fatalf("unexpected anonymous H5 comment_status: %+v", anonStatus)
+	}
+
+	// 2. Logged-in Web Cookie + `include_comments=1` on `xhslink.com` promotes to PC Web `/explore/` and extracts
+	// comment Live Photos (`EF4`/`EF5` streams) + comment videos without polluting top-level `data.images`/`data.live_photo`.
+	resLoggedIn, err := p.Parse(ctx, &registry.ParseRequest{
+		RawText: "10张极品古风live实况图素材｜拿图留痕 https://xhslink.com/o/1yX7SICjLDw",
+		Cookie:  "web_session=valid_web_login; a1=web_a1",
+		Params:  map[string]string{"include_comments": "1"},
+	})
+	if err != nil {
+		t.Fatalf("logged-in parse failed: %v", err)
+	}
+	if pcExploreHits.Load() != 1 {
+		t.Fatalf("expected logged-in comment request to promote to /explore/, got %d", pcExploreHits.Load())
+	}
+	if len(resLoggedIn.Media.Images) != 1 || len(resLoggedIn.Media.LivePhoto) != 1 {
+		t.Fatalf("comment media must never pollute top-level main media, got images=%d live=%d",
+			len(resLoggedIn.Media.Images), len(resLoggedIn.Media.LivePhoto))
+	}
+	pcStatus := resLoggedIn.Media.Extra["comment_status"].(CommentStatus)
+	// Hydrated Pinia `expended: true, hasMore: false` must override stale `subCommentHasMore: true`.
+	if !pcStatus.Loaded || pcStatus.HasMore || pcStatus.PictureCount != 2 || pcStatus.LivePhotoCount != 2 || pcStatus.VideoCount != 1 {
+		t.Fatalf("unexpected logged-in comment_status: %+v", pcStatus)
+	}
+	items := resLoggedIn.Media.Extra["media_items"].([]UnifiedMediaItem)
+	if len(items) != 4 {
+		t.Fatalf("expected 4 unified media_items (1 main live_photo + 2 comment_live_photo + 1 comment_video), got %d: %+v", len(items), items)
+	}
+	if items[1].Kind != "comment_live_photo" || len(items[1].VideoCandidates) != 1 || items[1].VideoCandidates[0].Codec != "h264" {
+		t.Fatalf("expected EF4 comment_live_photo with h264 video candidate, got %+v", items[1])
+	}
+	// Untrusted backup URL (`https://evil.example.com/untrusted.mp4`) must be stripped!
+	if !slices.Equal(items[1].VideoCandidates[0].BackupURLs, []string{"https://sns-bak-v1.xhscdn.com/stream/cmt_live_1_ef4.mp4"}) {
+		t.Fatalf("untrusted comment video backup URL was not stripped: %+v", items[1].VideoCandidates[0].BackupURLs)
+	}
+	if items[2].Kind != "comment_live_photo" || len(items[2].VideoCandidates) != 1 || items[2].VideoCandidates[0].Codec != "h265" {
+		t.Fatalf("expected EF5 videoInfo comment_live_photo with h265 candidate, got %+v", items[2])
+	}
+	if items[3].Kind != "comment_video" || len(items[3].VideoCandidates) != 1 {
+		t.Fatalf("expected standalone comment_video at items[3], got %+v", items[3])
+	}
+
+	// 3. Multi-page snake_case `/api/sns/web/v2/comment/page` + `/sub/page` envelopes via `comments_data` parameter.
+	multiPageComments := `[
+		{
+			"code": 0,
+			"success": true,
+			"data": {
+				"has_more": true,
+				"comments": [
+					{
+						"comment_id": "api_c1",
+						"content": "第1页静态图评论",
+						"user_info": {"user_id": "u_api_1", "nickname": "分页用户1"},
+						"sub_comment_has_more": true,
+						"pictures": [
+							{"file_id": "notes_pre_post/api_static_1", "url_pre": "https://ci.xiaohongshu.com/notes_pre_post/api_static_1?imageView2/2/w/540/format/jpg", "width": 1080, "height": 1080}
+						]
+					}
+				]
+			}
+		},
+		{
+			"code": 0,
+			"success": true,
+			"data": {
+				"has_more": false,
+				"comments": [
+					{
+						"comment_id": "api_c2",
+						"content": "第2页独立live_photo字段评论",
+						"user_info": {"user_id": "u_api_2", "nickname": "分页用户2"},
+						"live_photo": {
+							"image": {"url_default": "https://ci.xiaohongshu.com/notes_pre_post/api_lp_img_2", "file_id": "notes_pre_post/api_lp_img_2", "width": 1080, "height": 1440},
+							"video": {"master_url": "https://sns-video-bd.xhscdn.com/stream/api_lp_vid_2.mov"}
+						}
+					}
+				]
+			}
+		},
+		{
+			"code": 0,
+			"success": true,
+			"root_comment_id": "api_c1",
+			"data": {
+				"has_more": false,
+				"comments": [
+					{
+						"comment_id": "api_sub_1",
+						"content": "展开后的子评论实况图",
+						"user_info": {"user_id": "u_api_3", "nickname": "子评论实况"},
+						"pictures": [
+							{
+								"file_id": "notes_pre_post/api_sub_lp_3",
+								"width": 1080,
+								"height": 1440,
+								"live_photo": {"h264": [{"master_url": "https://sns-video-v6.xhscdn.com/stream/api_sub_lp_3.mp4", "duration": 1500}]}
+							}
+						]
+					}
+				]
+			}
+		}
+	]`
+	resMulti, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.xiaohongshu.com/discovery/item/" + noteID + "?xsec_token=tok_live_10&xsec_source=app_share&author_share=1",
+		Params: map[string]string{"comments_data": multiPageComments},
+	})
+	if err != nil {
+		t.Fatalf("multi-page comments_data parse failed: %v", err)
+	}
+	mpStatus := resMulti.Media.Extra["comment_status"].(CommentStatus)
+	if mpStatus.Source != "comments_data" || !mpStatus.Loaded || mpStatus.HasMore || mpStatus.PictureCount != 3 || mpStatus.LivePhotoCount != 2 {
+		t.Fatalf("unexpected multi-page comments_data status: %+v", mpStatus)
+	}
+	mpItems := resMulti.Media.Extra["media_items"].([]UnifiedMediaItem)
+	if len(mpItems) != 4 || mpItems[1].Kind != "comment_image" || mpItems[2].Kind != "comment_live_photo" || mpItems[3].Kind != "comment_live_photo" {
+		t.Fatalf("unexpected multi-page media_items: %+v", mpItems)
+	}
+	if mpItems[2].VideoCandidates[0].Format != "mov" {
+		t.Fatalf("expected .mov format preserved on comment_live_photo, got %+v", mpItems[2].VideoCandidates[0])
+	}
+}
+
+func TestCopywritingExtractionAndPureTextNote(t *testing.T) {
+	const noteID = "6b24b905000000000f02abc1"
+	initialState := `{
+		"note": {
+			"noteDetailMap": {
+				"` + noteID + `": {
+					"note": {
+						"noteId": "` + noteID + `",
+						"type": "normal",
+						"title": "蹲一个江浙沪嫡长子boyfriend",
+						"desc": "第一行正文\n第二行 @小洲大王[用户]# 测试\n#剑网3[话题]# #抽象[话题]#",
+						"user": {"userId": "5c263b4900000000060042a5", "nickname": "小洲大王"},
+						"tagList": [{"name": "剑网3"}],
+						"imageList": []
+					}
+				}
+			}
+		}
+	}`
+
+	p := New(nil)
+	res, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.xiaohongshu.com/explore/" + noteID,
+		Params: map[string]string{"initial_state": initialState},
+	})
+	if err != nil {
+		t.Fatalf("pure-text note parse failed: %v", err)
+	}
+	cw, ok := res.Media.Extra["copywriting"].(*CopywritingInfo)
+	if !ok || cw == nil {
+		t.Fatalf("missing copywriting in Extra: %+v", res.Media.Extra)
+	}
+	if cw.Desc != "第一行正文\n第二行 @小洲大王 测试\n#剑网3 #抽象" {
+		t.Fatalf("unexpected cleaned desc: %q", cw.Desc)
+	}
+	if cw.PlainDesc != "第一行正文\n第二行 @小洲大王 测试" {
+		t.Fatalf("unexpected plain_desc: %q", cw.PlainDesc)
+	}
+	if !strings.HasPrefix(cw.FullText, "蹲一个江浙沪嫡长子boyfriend\n\n第一行正文") || !strings.HasSuffix(cw.PlainText, "@小洲大王 测试") {
+		t.Fatalf("unexpected full_text/plain_text: %+v", cw)
+	}
+	if cw.RawDesc == "" || !strings.Contains(cw.RawDesc, "[话题]#") {
+		t.Fatalf("expected raw_desc preserved when markup was cleaned, got %q", cw.RawDesc)
+	}
+	if !slices.Equal(cw.Tags, []string{"剑网3", "抽象"}) {
+		t.Fatalf("expected merged tags [剑网3 抽象], got %v", cw.Tags)
+	}
+	if cw.CharCount <= 0 {
+		t.Fatalf("expected positive char_count, got %d", cw.CharCount)
+	}
+}

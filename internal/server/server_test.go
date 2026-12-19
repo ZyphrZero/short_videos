@@ -707,3 +707,183 @@ func TestServerBatchParseExtractOnlyConcurrencyLimitsAndAuth(t *testing.T) {
 		t.Fatalf("expected item[4] to inherit platform cookie, got %s", string(batchEnv.Data.Items[4].Data))
 	}
 }
+
+func TestDecodeParseRequestPreservesCommentsDataJSON(t *testing.T) {
+	body := `{
+		"url": "https://www.xiaohongshu.com/explore/6ac624ab000000001403bb20",
+		"initial_state": {"note": {"noteId": "6ac624ab000000001403bb20"}},
+		"comments_data": [{"data": {"comments": [{"comment_id": "c1"}], "has_more": false}}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/parse/xiaohongshu", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	parsed, err := decodeParseRequest(req)
+	if err != nil {
+		t.Fatalf("decodeParseRequest failed: %v", err)
+	}
+	if got := parsed.Param("comments_data", ""); !strings.HasPrefix(got, "[{") || !strings.Contains(got, `"comment_id":"c1"`) {
+		t.Fatalf("expected JSON array comments_data preserved verbatim, got %q", got)
+	}
+}
+
+type stubQRAuthParser struct {
+	mockPlatform
+	loggedIn atomic.Bool
+	closed   atomic.Bool
+}
+
+func (s *stubQRAuthParser) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func (s *stubQRAuthParser) CreateAuthQRCode(_ context.Context, site string) (any, error) {
+	if site == "" {
+		site = "auto"
+	}
+	return map[string]any{
+		"session_id": "xhs_qr_test123",
+		"site":       site,
+		"status":     "waiting",
+		"image_url":  "/api/v1/auth/xiaohongshu/qrcode/image?session_id=xhs_qr_test123",
+	}, nil
+}
+
+func (s *stubQRAuthParser) GetAuthQRCodeStatus(_ context.Context, sessionID string) (any, error) {
+	if sessionID != "xhs_qr_test123" {
+		return nil, contract.ErrNotFound("会话不存在")
+	}
+	s.loggedIn.Store(true)
+	return map[string]any{
+		"session_id": sessionID,
+		"status":     "confirmed",
+		"logged_in":  true,
+	}, nil
+}
+
+func (s *stubQRAuthParser) GetAuthQRCodeImage(sessionID string) ([]byte, error) {
+	if sessionID != "xhs_qr_test123" {
+		return nil, contract.ErrNotFound("二维码不存在")
+	}
+	return []byte("\x89PNG\r\n\x1a\nmockpng"), nil
+}
+
+func (s *stubQRAuthParser) GetAuthSession() any {
+	return map[string]any{
+		"logged_in":    s.loggedIn.Load(),
+		"cookie_names": []string{"a1", "web_session"},
+	}
+}
+
+func (s *stubQRAuthParser) LogoutAuthSession() error {
+	s.loggedIn.Store(false)
+	return nil
+}
+
+func TestAuthQRCodeRoutesAliasesAndAPIKeyGuard(t *testing.T) {
+	reg := registry.New()
+	xhsAuthStub := &stubQRAuthParser{
+		mockPlatform: mockPlatform{name: "xiaohongshu"},
+	}
+	dyStub := &mockPlatform{name: "douyin"}
+	reg.MustRegister(xhsAuthStub, dyStub)
+	reg.RegisterAlias("xhs", "xiaohongshu")
+	reg.RegisterAlias("rednote", "xiaohongshu")
+
+	srv, err := New(Dependencies{
+		Config: Config{
+			APIKey:       "qr-secret-key",
+			RateLimitRPS: -1,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Missing X-API-Key on auth endpoint -> 401
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/xiaohongshu/qrcode/create", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if !strings.Contains(unauthRec.Body.String(), `"code":401`) {
+		t.Fatalf("expected 401 without X-API-Key on qrcode/create, got %s", unauthRec.Body.String())
+	}
+
+	// 2. Unsupported platform (douyin) -> 400; unknown platform -> 404
+	dyReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/session", nil)
+	dyReq.Header.Set("X-API-Key", "qr-secret-key")
+	dyRec := httptest.NewRecorder()
+	h.ServeHTTP(dyRec, dyReq)
+	if !strings.Contains(dyRec.Body.String(), `"code":400`) {
+		t.Fatalf("expected 400 for platform without QRAuthProvider, got %s", dyRec.Body.String())
+	}
+
+	unkReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/unknownplat/session", nil)
+	unkReq.Header.Set("X-API-Key", "qr-secret-key")
+	unkRec := httptest.NewRecorder()
+	h.ServeHTTP(unkRec, unkReq)
+	if !strings.Contains(unkRec.Body.String(), `"code":404`) {
+		t.Fatalf("expected 404 for unknown platform, got %s", unkRec.Body.String())
+	}
+
+	// 3. Create QR via alias `xhs` + JSON body
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/xhs/qrcode/create", strings.NewReader(`{"site":"rednote"}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("X-API-Key", "qr-secret-key")
+	createRec := httptest.NewRecorder()
+	h.ServeHTTP(createRec, createReq)
+	if !strings.Contains(createRec.Body.String(), `"code":200`) || !strings.Contains(createRec.Body.String(), `"site":"rednote"`) {
+		t.Fatalf("unexpected qrcode/create response: %s", createRec.Body.String())
+	}
+	if !strings.Contains(createRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected Cache-Control: no-store on auth responses, got %q", createRec.Header().Get("Cache-Control"))
+	}
+
+	// 4. Fetch binary PNG via `/qrcode/image` (valid session -> 200 image/png; missing session -> 404 JSON)
+	imgReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/xiaohongshu/qrcode/image?session_id=xhs_qr_test123", nil)
+	imgReq.Header.Set("X-API-Key", "qr-secret-key")
+	imgRec := httptest.NewRecorder()
+	h.ServeHTTP(imgRec, imgReq)
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(imgRec.Body.String(), "\x89PNG\r\n\x1a\n") {
+		t.Fatalf("unexpected qrcode/image response: status=%d ct=%q len=%d", imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Body.Len())
+	}
+
+	img404Req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/xiaohongshu/qrcode/image?session_id=missing", nil)
+	img404Req.Header.Set("X-API-Key", "qr-secret-key")
+	img404Rec := httptest.NewRecorder()
+	h.ServeHTTP(img404Rec, img404Req)
+	if img404Rec.Code != http.StatusNotFound || !strings.Contains(img404Rec.Body.String(), `"code":404`) {
+		t.Fatalf("expected HTTP 404 + 3.0 JSON on missing QR image, got status=%d body=%s", img404Rec.Code, img404Rec.Body.String())
+	}
+
+	// 5. Poll status -> confirmed -> inspect session via `rednote` alias -> DELETE logout -> Close()
+	stReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/xiaohongshu/qrcode/status?session_id=xhs_qr_test123", nil)
+	stReq.Header.Set("X-API-Key", "qr-secret-key")
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if !strings.Contains(stRec.Body.String(), `"status":"confirmed"`) {
+		t.Fatalf("unexpected qrcode/status response: %s", stRec.Body.String())
+	}
+
+	sessReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/rednote/session", nil)
+	sessReq.Header.Set("X-API-Key", "qr-secret-key")
+	sessRec := httptest.NewRecorder()
+	h.ServeHTTP(sessRec, sessReq)
+	if !strings.Contains(sessRec.Body.String(), `"logged_in":true`) {
+		t.Fatalf("expected logged_in=true on session check, got %s", sessRec.Body.String())
+	}
+
+	logoutReq := httptest.NewRequest(http.MethodDelete, "/api/v1/auth/xiaohongshu/logout", nil)
+	logoutReq.Header.Set("X-API-Key", "qr-secret-key")
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if !strings.Contains(logoutRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("expected logged_in=false after DELETE logout, got %s", logoutRec.Body.String())
+	}
+
+	if err := srv.Close(); err != nil || !xhsAuthStub.closed.Load() {
+		t.Fatalf("expected srv.Close() to close registered io.Closer parsers, err=%v closed=%v", err, xhsAuthStub.closed.Load())
+	}
+}

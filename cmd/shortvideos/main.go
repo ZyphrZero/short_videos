@@ -23,7 +23,12 @@ func main() {
 
 	cfg := server.ConfigFromEnv()
 	httpClient := httpx.NewDefaultClient()
-	reg := server.NewDefaultRegistry(httpClient)
+	reg := server.NewDefaultRegistryWithOptions(httpClient, server.RegistryOptions{
+		EnableXHSBrowserAuth: true,
+		XHSSessionDir:        cfg.XHSSessionDir,
+		XHSBrowserBin:        cfg.XHSBrowserBin,
+		XHSBrowserProxy:      cfg.XHSBrowserProxy,
+	})
 
 	srv, err := server.New(server.Dependencies{
 		Config:   cfg,
@@ -34,6 +39,9 @@ func main() {
 		logger.Error("failed to initialize server", slog.Any("error", err))
 		os.Exit(1)
 	}
+	defer func() {
+		_ = srv.Close()
+	}()
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
