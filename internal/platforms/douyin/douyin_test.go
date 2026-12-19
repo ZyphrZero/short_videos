@@ -1,0 +1,574 @@
+package douyin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/jiuhunwl/short_videos/internal/contract"
+	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/registry"
+)
+
+// hostRewriteTransport redirects production upstream hosts to a local httptest.Server
+// while preserving the original Host and URL path/query in a custom header for assertion.
+type hostRewriteTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (t *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("X-Original-Host", req.URL.Host)
+	clone.URL.Scheme = t.target.Scheme
+	clone.URL.Host = t.target.Host
+	return t.base.RoundTrip(clone)
+}
+
+func newMockParser(t *testing.T, handler http.HandlerFunc) (*Parser, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	targetURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	hc := &http.Client{
+		Transport: &hostRewriteTransport{
+			target: targetURL,
+			base:   srv.Client().Transport,
+		},
+	}
+	return New(httpx.NewTestClient(hc)), srv
+}
+
+func TestParseVideo_ShortLinkAndOriginal302(t *testing.T) {
+	const awemeID = "7350000000000000001"
+	const vid = "v0200fg10000cabcde12345"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "v.douyin.com" && r.URL.Path == "/iYabc_1-2/":
+			w.Header().Set("Location", "https://www.douyin.com/video/"+awemeID+"?previous_page=app_code_link")
+			w.WriteHeader(http.StatusFound)
+
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			if got := r.URL.Query().Get("aweme_id"); got != awemeID {
+				t.Errorf("unexpected aweme_id query: %s", got)
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7350000000000000001",
+					"desc": "测试原画视频 #抖音",
+					"create_time": 1735660800,
+					"is_top": 1,
+					"author": {
+						"uid": "998877665544",
+						"nickname": "测试作者",
+						"avatar_thumb": {
+							"url_list": ["http://p3-sign.douyinpic.com/avatar.jpeg"]
+						}
+					},
+					"music": {
+						"title": "原生背景音乐",
+						"author": "音乐人",
+						"play_url": {"url_list": ["http://sf3-cdn-tos.douyinstatic.com/obj/music.mp3"]},
+						"cover_thumb": {"url_list": ["http://p3-sign.douyinpic.com/music_cover.jpeg"]}
+					},
+					"statistics": {
+						"play_count": 50000,
+						"digg_count": 1234,
+						"comment_count": 56,
+						"collect_count": 78,
+						"share_count": 90
+					},
+					"video": {
+						"duration": 15230,
+						"width": 1080,
+						"height": 1920,
+						"origin_cover": {"url_list": ["http://p3-sign.douyinpic.com/origin_cover.jpeg"]},
+						"play_addr": {
+							"uri": "v0200fg10000cabcde12345",
+							"url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0200fg10000cabcde12345"]
+						},
+						"bit_rate": [
+							{
+								"gear_name": "normal_720_0",
+								"bit_rate": 1200000,
+								"is_h265": 0,
+								"format": "mp4",
+								"play_addr": {
+									"width": 720,
+									"height": 1280,
+									"data_size": 5242880,
+									"url_list": ["http://v26-web.douyinvod.com/720p/video.mp4?sign=BBB&ts=1"]
+								}
+							},
+							{
+								"gear_name": "normal_1080_0",
+								"bit_rate": 2500000,
+								"is_bytevc1": 1,
+								"format": "mp4",
+								"play_addr": {
+									"width": 1080,
+									"height": 1920,
+									"data_size": 8388608,
+									"url_list": ["http://v3-web.douyinvod.com/1080p/video.mp4?sign=AAA&ts=1"]
+								}
+							}
+						]
+					}
+				}
+			}`))
+
+		case origHost == "aweme.snssdk.com" && r.URL.Path == "/aweme/v1/play/":
+			if r.URL.Query().Get("video_id") != vid {
+				t.Errorf("unexpected video_id: %s", r.URL.Query().Get("video_id"))
+			}
+			w.Header().Set("Location", "http://v3-default.douyinvod.com/orig/master.mp4?z_sig=Z1&a_sig=A2#frag")
+			w.WriteHeader(http.StatusFound)
+
+		case origHost == "v3-default.douyinvod.com" && r.Method == http.MethodHead:
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Length", "10485760")
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+		}
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		RawText: "7.79 复制打开抖音，看看【测试原画视频】 https://v.douyin.com/iYabc_1-2/，。",
+	})
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	m := res.Media
+	if m == nil {
+		t.Fatal("expected non-nil MediaData")
+	}
+	if m.Type != contract.MediaTypeVideo {
+		t.Fatalf("expected type=video, got %q", m.Type)
+	}
+	if m.Quality != "original" {
+		t.Errorf("expected quality=original, got %q", m.Quality)
+	}
+	wantURL := "https://v3-default.douyinvod.com/orig/master.mp4?z_sig=Z1&a_sig=A2&mime_type=video_mp4#frag"
+	if m.URL != wantURL {
+		t.Errorf("URL mismatch:\ngot:  %s\nwant: %s", m.URL, wantURL)
+	}
+	if m.Size != 10485760 || m.SizeLabel != "10.00MB" {
+		t.Errorf("unexpected size=%d label=%q", m.Size, m.SizeLabel)
+	}
+	if m.Duration == nil || *m.Duration != 15.23 {
+		t.Errorf("unexpected duration: %v", m.Duration)
+	}
+	if m.CreateTime != 1735660800 || m.PublishTime != "2025-01-01 00:00:00" {
+		t.Errorf("unexpected time: %d / %q", m.CreateTime, m.PublishTime)
+	}
+	if m.Author.Name != "测试作者" || m.Author.ID != "998877665544" || m.Author.Avatar != "https://p3-sign.douyinpic.com/avatar.jpeg" {
+		t.Errorf("unexpected author: %+v", m.Author)
+	}
+	if len(m.VideoBackup) != 2 {
+		t.Fatalf("expected 2 structured video_backup items, got %d", len(m.VideoBackup))
+	}
+	if m.VideoBackup[0].Quality != "1080p" || m.VideoBackup[0].Codec != "h265" || m.VideoBackup[0].QualityType != contract.QualityType1080P {
+		t.Errorf("unexpected backup[0]: %+v", m.VideoBackup[0])
+	}
+	if !strings.Contains(m.VideoBackup[1].URL, "v26-luna.douyinvod.com") || m.VideoBackup[1].QualityType != contract.QualityType720P {
+		t.Errorf("unexpected backup[1] (v26 host rewrite): %+v", m.VideoBackup[1])
+	}
+	if m.Extra["aweme_id"] != awemeID || m.Extra["video_id"] != vid {
+		t.Errorf("unexpected extra: %+v", m.Extra)
+	}
+}
+
+func TestParseVideo_Original302FailureFallsBackToBestBitRate(t *testing.T) {
+	// Verifies fix for legacy PHP/Workers bug where failed 302 probe falsely marked quality="original"
+	// and overwrote valid bit_rate CDN stream with unverified play endpoint URL.
+	const awemeID = "7350000000000000002"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "api.amemv.com":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7350000000000000002",
+					"desc": "无302回退测试",
+					"video": {
+						"duration": 8000,
+						"play_addr": {"uri": "vid_no_302"},
+						"bit_rate": [
+							{
+								"gear_name": "normal_1080_0",
+								"bit_rate": 2400000,
+								"play_addr": {
+									"width": 1080,
+									"height": 1920,
+									"data_size": 4194304,
+									"url_list": ["https://v3-web.douyinvod.com/1080p/real_cdn.mp4?token=1"]
+								}
+							}
+						]
+					}
+				}
+			}`))
+		case origHost == "aweme.snssdk.com":
+			// Simulate 403 / non-302 from original play endpoint.
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Fatalf("unexpected request: %s %s", origHost, r.URL.Path)
+		}
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/video/" + awemeID,
+	})
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if res.Media.Quality != "1080p" {
+		t.Errorf("expected quality=1080p (not falsely original), got %q", res.Media.Quality)
+	}
+	if !strings.HasPrefix(res.Media.URL, "https://v3-web.douyinvod.com/1080p/real_cdn.mp4") {
+		t.Errorf("expected bit_rate CDN URL, got %q", res.Media.URL)
+	}
+	if res.Media.Size != 4194304 || res.Media.SizeLabel != "4.00MB" {
+		t.Errorf("expected reused data_size 4194304 / 4.00MB, got %d / %q", res.Media.Size, res.Media.SizeLabel)
+	}
+}
+
+func TestParseImageGallery_And_LivePhoto(t *testing.T) {
+	const galleryID = "7350000000000000003"
+	const liveID = "7350000000000000004"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "api.amemv.com":
+			id := r.URL.Query().Get("aweme_id")
+			w.Header().Set("Content-Type", "application/json")
+			if id == galleryID {
+				// Includes video.duration (BGM duration on gallery) to ensure Normalize clears duration to null.
+				_, _ = w.Write([]byte(`{
+					"status_code": 0,
+					"aweme_detail": {
+						"aweme_id": "7350000000000000003",
+						"desc": "测试图集",
+						"video": {"duration": 18000},
+						"images": [
+							{"url_list": ["http://p3-sign.douyinpic.com/img1.webp"]},
+							{"url_list": ["http://p3-sign.douyinpic.com/img2.webp"]}
+						]
+					}
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7350000000000000004",
+					"desc": "测试实况LivePhoto",
+					"images": [
+						{
+							"url_list": ["https://p3-sign.douyinpic.com/live1.jpg"],
+							"video": {
+								"play_addr": {
+									"uri": "live_vid_1",
+									"url_list": ["http://v3-web.douyinvod.com/playwm/live1_fallback.mp4"]
+								}
+							}
+						},
+						{
+							"url_list": ["https://p3-sign.douyinpic.com/live2.jpg"],
+							"video": {
+								"play_addr": {
+									"uri": "live_vid_2",
+									"url_list": ["http://v26-web.douyinvod.com/playwm/live2_fallback.mp4"]
+								}
+							}
+						}
+					]
+				}
+			}`))
+
+		case origHost == "aweme.snssdk.com":
+			vid := r.URL.Query().Get("video_id")
+			if vid == "live_vid_1" {
+				w.Header().Set("Location", "https://v3-default.douyinvod.com/orig/live1.mp4")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			// live_vid_2 fails 302 and should fall back cleanly to v26-luna rewritten fallbackUrl.
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// 1. Image gallery verification
+	imgRes, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/note/" + galleryID,
+	})
+	if err != nil {
+		t.Fatalf("gallery Parse failed: %v", err)
+	}
+	if imgRes.Media.Type != contract.MediaTypeImage || len(imgRes.Media.Images) != 2 {
+		t.Fatalf("unexpected gallery result: %+v", imgRes.Media)
+	}
+	rawJSON, err := contract.Marshal(imgRes.ToResponse())
+	if err != nil {
+		t.Fatalf("marshal gallery response: %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(rawJSON, &wire); err != nil {
+		t.Fatalf("unmarshal gallery json: %v", err)
+	}
+	dataMap := wire["data"].(map[string]any)
+	if dataMap["url"] != nil || dataMap["duration"] != nil || dataMap["quality"] != "" || dataMap["size"].(float64) != 0 {
+		t.Errorf("3.0 image contract violated: url=%v duration=%v quality=%v size=%v",
+			dataMap["url"], dataMap["duration"], dataMap["quality"], dataMap["size"])
+	}
+
+	// 2. Live Photo verification
+	liveRes, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		ID: liveID,
+	})
+	if err != nil {
+		t.Fatalf("live Parse failed: %v", err)
+	}
+	if liveRes.Media.Type != contract.MediaTypeLive || len(liveRes.Media.LivePhoto) != 2 {
+		t.Fatalf("expected type=live with 2 pairs, got %+v", liveRes.Media)
+	}
+	if liveRes.Media.LivePhoto[0].Video != "https://v3-default.douyinvod.com/orig/live1.mp4?mime_type=video_mp4" {
+		t.Errorf("unexpected live_photo[0].video: %s", liveRes.Media.LivePhoto[0].Video)
+	}
+	if liveRes.Media.LivePhoto[1].Video != "https://v26-luna.douyinvod.com/play/live2_fallback.mp4?mime_type=video_mp4" {
+		t.Errorf("unexpected live_photo[1].video: %s", liveRes.Media.LivePhoto[1].Video)
+	}
+}
+
+func TestParse_SSRFallbackWhenMobileAPIFails(t *testing.T) {
+	const awemeID = "7350000000000000005"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch origHost {
+		case "api.amemv.com":
+			// Simulate mobile API returning empty aweme_detail.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status_code": 0, "aweme_detail": null}`))
+
+		case "www.iesdouyin.com":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><body><script>
+window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"awemeId":"7350000000000000005","desc":"SSR降级成功 {含花括号}","createTime":1735660800,"author":{"nickname":"SSR作者","uniqueId":"ssr_01"},"video":{"duration":10500,"originCover":{"urlList":["https://p3-sign.douyinpic.com/ssr_cover.jpg"]},"bitRateList":[{"gearName":"normal_720_0","bitRate":1500000,"playAddr":[{"src":"https://v3-web.douyinvod.com/ssr/video.mp4","width":720,"height":1280,"dataSize":2097152}]}]}}]}}}};
+</script></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/jingxuan?modal_id=" + awemeID,
+	})
+	if err != nil {
+		t.Fatalf("SSR fallback Parse failed: %v", err)
+	}
+	if res.Media.Title != "SSR降级成功 {含花括号}" || res.Media.Author.ID != "ssr_01" {
+		t.Errorf("unexpected SSR media metadata: %+v", res.Media)
+	}
+	if res.Media.URL != "https://v3-web.douyinvod.com/ssr/video.mp4?mime_type=video_mp4" {
+		t.Errorf("unexpected SSR video url: %s", res.Media.URL)
+	}
+}
+
+func TestParse_ErrorBoundaries(t *testing.T) {
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		if origHost == "v.douyin.com" {
+			w.Header().Set("Location", "https://example.org/not-douyin")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	cases := []struct {
+		name     string
+		req      *registry.ParseRequest
+		wantCode int
+	}{
+		{"nil_req", nil, contract.CodeBadRequest},
+		{"no_url_text", &registry.ParseRequest{RawText: "没有任何链接的纯文字"}, contract.CodeBadRequest},
+		{"invalid_explicit_id", &registry.ParseRequest{ID: "mix_123"}, contract.CodeBadRequest},
+		{"collection_url", &registry.ParseRequest{URL: "https://www.douyin.com/collection/7300000000000000001"}, contract.CodeBadRequest},
+		{"redirect_non_douyin", &registry.ParseRequest{URL: "https://v.douyin.com/non_dy/"}, contract.CodeBadRequest},
+		{"work_not_found", &registry.ParseRequest{URL: "https://www.douyin.com/video/7350000000000000999"}, contract.CodeNotFound},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parser.Parse(context.Background(), tc.req)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) {
+				t.Fatalf("expected *contract.AppError, got %T: %v", err, err)
+			}
+			if appErr.Code != tc.wantCode {
+				t.Errorf("expected code %d, got %d (%s)", tc.wantCode, appErr.Code, appErr.Msg)
+			}
+			respBytes, _ := contract.Marshal(contract.FromError(err))
+			if !strings.Contains(string(respBytes), `"data":[]`) {
+				t.Errorf("expected failure response data:[], got %s", string(respBytes))
+			}
+		})
+	}
+}
+
+func TestDualAID_PlayCountAndGalleryFallback(t *testing.T) {
+	const videoID = "7350000000000000010"
+	const galleryID = "7350000000000000011"
+
+	var seenAIDs []string
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch origHost {
+		case "api.amemv.com":
+			id := r.URL.Query().Get("aweme_id")
+			aid := r.URL.Query().Get("aid")
+			seenAIDs = append(seenAIDs, id+":"+aid)
+			w.Header().Set("Content-Type", "application/json")
+
+			if id == videoID {
+				// aid=392139 returns video with play_count=98765, share_count=0, and omits collect_count
+				_, _ = w.Write([]byte(`{
+					"status_code": 0,
+					"aweme_detail": {
+						"aweme_id": "7350000000000000010",
+						"desc": "双AID视频统计测试",
+						"statistics": {
+							"play_count": 98765,
+							"digg_count": 432,
+							"share_count": 0
+						},
+						"video": {
+							"duration": 6000,
+							"play_addr_h264": {
+								"width": 720,
+								"height": 1280,
+								"url_list": ["https://v3-web.douyinvod.com/h264/v.mp4"]
+							}
+						}
+					}
+				}`))
+				return
+			}
+
+			// Gallery item: 392139 returns images stub + play_count, triggering automatic fallback to 6383
+			if aid == "392139" {
+				_, _ = w.Write([]byte(`{
+					"status_code": 0,
+					"aweme_detail": {
+						"aweme_id": "7350000000000000011",
+						"desc": "双AID图集回退测试",
+						"statistics": {"play_count": 12345, "digg_count": 66},
+						"images": [{"url_list": []}]
+					}
+				}`))
+				return
+			}
+			// aid == 6383 returns full original images (without play_count)
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7350000000000000011",
+					"desc": "双AID图集回退测试",
+					"statistics": {"digg_count": 66, "comment_count": 7},
+					"images": [
+						{"url_list": ["https://p3-sign.douyinpic.com/full_1.webp"]},
+						{"url_list": ["https://p3-sign.douyinpic.com/full_2.webp"]}
+					]
+				}
+			}`))
+
+		case "v3-web.douyinvod.com":
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	// 1. Video uses aid=392139 directly without hitting 6383
+	seenAIDs = nil
+	vRes, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: videoID})
+	if err != nil {
+		t.Fatalf("video parse failed: %v", err)
+	}
+	if len(seenAIDs) != 1 || seenAIDs[0] != videoID+":392139" {
+		t.Errorf("expected single aid=392139 request for video, got %v", seenAIDs)
+	}
+	vBytes, _ := contract.Marshal(vRes.ToResponse())
+	var vWire map[string]any
+	_ = json.Unmarshal(vBytes, &vWire)
+	statsWire := vWire["data"].(map[string]any)["extra"].(map[string]any)["statistics"].(map[string]any)
+	if statsWire["play_count"].(float64) != 98765 {
+		t.Errorf("expected play_count=98765, got %v", statsWire["play_count"])
+	}
+	if v, hasZero := statsWire["share_count"]; !hasZero || v.(float64) != 0 {
+		t.Errorf("explicit 0 share_count must be preserved, got %v", statsWire)
+	}
+	if _, fabricated := statsWire["collect_count"]; fabricated {
+		t.Errorf("omitted collect_count must not be fabricated as 0: %v", statsWire)
+	}
+
+	// 2. Gallery tries 392139 then automatically falls back to 6383 and preserves play_count
+	seenAIDs = nil
+	gRes, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: galleryID})
+	if err != nil {
+		t.Fatalf("gallery parse failed: %v", err)
+	}
+	if len(seenAIDs) != 2 || seenAIDs[0] != galleryID+":392139" || seenAIDs[1] != galleryID+":6383" {
+		t.Errorf("expected 392139 -> 6383 fallback sequence, got %v", seenAIDs)
+	}
+	if gRes.Media.Type != contract.MediaTypeImage || len(gRes.Media.Images) != 2 {
+		t.Errorf("expected 2 gallery images from 6383, got %+v", gRes.Media)
+	}
+	gBytes, _ := contract.Marshal(gRes.ToResponse())
+	var gWire map[string]any
+	_ = json.Unmarshal(gBytes, &gWire)
+	gStats := gWire["data"].(map[string]any)["extra"].(map[string]any)["statistics"].(map[string]any)
+	if gStats["play_count"].(float64) != 12345 || gStats["comment_count"].(float64) != 7 {
+		t.Errorf("expected merged play_count=12345 + comment_count=7, got %v", gStats)
+	}
+}
+
+func TestEnsureVideoMimeType(t *testing.T) {
+	if got := EnsureVideoMimeType("https://cdn.example.com/v.mp4"); got != "https://cdn.example.com/v.mp4?mime_type=video_mp4" {
+		t.Errorf("unexpected: %s", got)
+	}
+	// Preserve exact signed query order and fragment
+	in := "https://cdn.example.com/v.mp4?z=1&a=2%2B3#t=1"
+	want := "https://cdn.example.com/v.mp4?z=1&a=2%2B3&mime_type=video_mp4#t=1"
+	if got := EnsureVideoMimeType(in); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// Do not duplicate existing mime_type
+	already := "https://cdn.example.com/v.mp4?mime_type=video_mp4&sig=abc"
+	if got := EnsureVideoMimeType(already); got != already {
+		t.Errorf("should not modify existing mime_type: %q", got)
+	}
+}

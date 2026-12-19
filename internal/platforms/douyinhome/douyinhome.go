@@ -1,0 +1,573 @@
+// Package douyinhome implements the Douyin user homepage batch works parser.
+package douyinhome
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jiuhunwl/short_videos/internal/contract"
+	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/platforms/douyin"
+	"github.com/jiuhunwl/short_videos/internal/registry"
+)
+
+const (
+	defaultPostEndpoint = "https://www.douyin.com/aweme/v1/web/aweme/post/"
+	defaultCount        = 18
+	maxAllowedCount     = 100
+	pageSizeLimit       = 18
+	maxAllowedPages     = 10
+	defaultPageDelay    = 150 * time.Millisecond
+)
+
+var (
+	userPathPattern = regexp.MustCompile(`/user/([A-Za-z0-9_-]{6,256})`)
+	safeSecUIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{6,256}$`)
+)
+
+// Options configures the Douyin homepage parser.
+type Options struct {
+	Client       *httpx.Client
+	PostEndpoint string
+	PageDelay    *time.Duration
+}
+
+// Parser implements registry.Parser and registry.Matcher for Douyin user homepage batch parsing.
+type Parser struct {
+	client       *httpx.Client
+	postEndpoint string
+	pageDelay    time.Duration
+}
+
+// New constructs a DouyinHome Parser using client (or httpx.NewDefaultClient when nil).
+func New(client *httpx.Client) *Parser {
+	return NewWithOptions(Options{Client: client})
+}
+
+// NewWithOptions constructs a DouyinHome Parser with custom endpoint/delay options.
+func NewWithOptions(opts Options) *Parser {
+	c := opts.Client
+	if c == nil {
+		c = httpx.NewDefaultClient()
+	}
+	ep := strings.TrimSpace(opts.PostEndpoint)
+	if ep == "" {
+		ep = defaultPostEndpoint
+	}
+	delay := defaultPageDelay
+	if opts.PageDelay != nil {
+		delay = *opts.PageDelay
+	}
+	return &Parser{
+		client:       c,
+		postEndpoint: ep,
+		pageDelay:    delay,
+	}
+}
+
+// Info returns platform registration metadata for Douyin homepage batch parsing.
+func (p *Parser) Info() registry.PlatformInfo {
+	return registry.PlatformInfo{
+		Name:           "douyinhome",
+		Label:          "抖音主页",
+		Domains:        []string{"douyin.com/user/", "iesdouyin.com/share/user/"},
+		LegacyPaths:    []string{"/api/douyin-home/home.php"},
+		RequiresCookie: true,
+		SupportedTypes: []string{
+			"batch",
+			contract.MediaTypeVideo,
+			contract.MediaTypeImage,
+			contract.MediaTypeLive,
+		},
+	}
+}
+
+// Match implements registry.Matcher so URLs pointing purely to a Douyin user profile
+// (without single-work modal_id/aweme_id parameters) route to douyinhome before generic douyin.
+func (p *Parser) Match(extractedURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(extractedURL))
+	if err != nil || !douyin.IsDouyinHost(u.Hostname()) {
+		return false
+	}
+	q := u.Query()
+	// If a single-work modal_id/aweme_id/vid is present on a profile URL, let single-work douyin handle it.
+	if q.Get("modal_id") != "" || q.Get("aweme_id") != "" || q.Get("vid") != "" {
+		return false
+	}
+	if userPathPattern.MatchString(u.Path) {
+		return true
+	}
+	return safeSecUIDRegex.MatchString(q.Get("sec_uid")) || safeSecUIDRegex.MatchString(q.Get("sec_user_id"))
+}
+
+// Pagination holds batch cursor metadata returned alongside the parsed works list.
+type Pagination struct {
+	Total     int    `json:"total"`
+	HasMore   bool   `json:"has_more"`
+	MaxCursor int64  `json:"max_cursor"`
+	SecUID    string `json:"sec_uid,omitempty"`
+}
+
+// Parse resolves a Douyin user homepage URL or sec_uid and fetches normalized 3.0 MediaData items.
+func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+	if req == nil {
+		return nil, contract.ErrBadRequest("请提供有效的抖音主页链接(url)或用户ID(id)")
+	}
+
+	cookie := resolveCookie(req)
+	if cookie == "" {
+		return nil, contract.ErrUnauthorized("抖音主页解析需要登录 Cookie，请通过请求头/参数传入或配置 DOUYIN_COOKIE 环境变量")
+	}
+
+	secUID, err := p.resolveSecUID(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	count := resolveCount(req)
+	startCursor := resolveMaxCursor(req)
+
+	items, hasMore, nextCursor, err := p.fetchUserWorks(ctx, secUID, cookie, count, startCursor)
+	if err != nil {
+		return nil, err
+	}
+
+	res := registry.NewCustomResult(items, "解析成功")
+	res.ExtraFields = map[string]any{
+		"pagination": Pagination{
+			Total:     len(items),
+			HasMore:   hasMore,
+			MaxCursor: nextCursor,
+			SecUID:    secUID,
+		},
+	}
+	return res, nil
+}
+
+func resolveCookie(req *registry.ParseRequest) string {
+	if req != nil {
+		if c := strings.TrimSpace(req.Cookie); c != "" {
+			return sanitizeHeaderValue(c)
+		}
+		if c := strings.TrimSpace(req.Param("cookie", "")); c != "" {
+			return sanitizeHeaderValue(c)
+		}
+	}
+	return sanitizeHeaderValue(strings.TrimSpace(os.Getenv("DOUYIN_COOKIE")))
+}
+
+func sanitizeHeaderValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, v)
+}
+
+func resolveCount(req *registry.ParseRequest) int {
+	count := req.Count
+	if count <= 0 {
+		if raw := req.Param("count", ""); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil {
+				count = parsed
+			}
+		}
+	}
+	if count <= 0 {
+		count = defaultCount
+	}
+	if count > maxAllowedCount {
+		count = maxAllowedCount
+	}
+	return count
+}
+
+func resolveMaxCursor(req *registry.ParseRequest) int64 {
+	for _, key := range []string{"max_cursor", "cursor"} {
+		if raw := req.Param(key, ""); raw != "" {
+			if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func (p *Parser) resolveSecUID(ctx context.Context, req *registry.ParseRequest) (string, error) {
+	// 1. Check explicit sec_uid / id parameters.
+	for _, candidate := range []string{
+		strings.TrimSpace(req.ID),
+		req.Param("sec_uid", ""),
+		req.Param("sec_user_id", ""),
+		req.Param("id", ""),
+	} {
+		if candidate == "" {
+			continue
+		}
+		if safeSecUIDRegex.MatchString(candidate) {
+			return candidate, nil
+		}
+		return "", contract.ErrBadRequest("用户 sec_uid 格式不正确")
+	}
+
+	// 2. Check if URL or RawText is a bare sec_uid (e.g. MS4wLjABAAAA...).
+	for _, raw := range []string{strings.TrimSpace(req.URL), strings.TrimSpace(req.RawText)} {
+		if raw != "" && !strings.Contains(raw, "://") && !strings.ContainsAny(raw, " \t\r\n/") && safeSecUIDRegex.MatchString(raw) {
+			return raw, nil
+		}
+	}
+
+	// 3. Extract HTTP(S) URL from URL or RawText.
+	shareURL := strings.TrimSpace(req.URL)
+	if shareURL == "" || (!strings.HasPrefix(strings.ToLower(shareURL), "http://") && !strings.HasPrefix(strings.ToLower(shareURL), "https://")) {
+		shareURL = httpx.ExtractFirstURL(req.RawText)
+	} else if extracted, ok := httpx.ExtractURL(shareURL); ok {
+		shareURL = extracted
+	}
+	shareURL = strings.Trim(strings.TrimSpace(shareURL), "'\"，。；,.;")
+	if shareURL == "" {
+		return "", contract.ErrBadRequest("请提供有效的链接(url)或ID(id)")
+	}
+
+	if uid := ExtractSecUIDFromURL(shareURL); uid != "" {
+		return uid, nil
+	}
+
+	// Follow short-link redirects step-by-step and stop immediately once sec_uid appears in Location,
+	// avoiding an unnecessary HTML fetch (or captcha redirect) on www.douyin.com/user/{sec_uid}.
+	current := shareURL
+	headers := map[string]string{
+		"User-Agent": httpx.DesktopUA,
+	}
+	for hop := 0; hop < 6; hop++ {
+		next, err := p.client.GetRedirectLocation(ctx, current, headers)
+		if err != nil || next == "" || next == current {
+			break
+		}
+		current = next
+		if uid := ExtractSecUIDFromURL(current); uid != "" {
+			return uid, nil
+		}
+	}
+
+	return "", contract.ErrBadRequest("无法从链接中提取有效的用户 sec_uid")
+}
+
+// ExtractSecUIDFromURL extracts a user sec_uid from `/user/{sec_uid}` paths or `sec_uid`/`sec_user_id` query parameters.
+func ExtractSecUIDFromURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !douyin.IsDouyinHost(u.Hostname()) {
+		return ""
+	}
+	if m := userPathPattern.FindStringSubmatch(u.Path); len(m) == 2 && safeSecUIDRegex.MatchString(m[1]) {
+		return m[1]
+	}
+	q := u.Query()
+	for _, key := range []string{"sec_uid", "sec_user_id"} {
+		if val := strings.TrimSpace(q.Get(key)); safeSecUIDRegex.MatchString(val) {
+			return val
+		}
+	}
+	return ""
+}
+
+func (p *Parser) fetchUserWorks(ctx context.Context, secUID, cookie string, targetCount int, startCursor int64) ([]*contract.MediaData, bool, int64, error) {
+	headers := map[string]string{
+		"Accept":             "application/json, text/plain, */*",
+		"Accept-Language":    "zh-CN,zh;q=0.9,en;q=0.8",
+		"Cache-Control":      "no-cache",
+		"Pragma":             "no-cache",
+		"Referer":            "https://www.douyin.com/user/" + secUID,
+		"Sec-Ch-Ua":          `"Not_A Brand";v="8", "Chromium";v="124", "Google Chrome";v="124"`,
+		"Sec-Ch-Ua-Mobile":   "?0",
+		"Sec-Ch-Ua-Platform": `"Windows"`,
+		"Sec-Fetch-Dest":     "empty",
+		"Sec-Fetch-Mode":     "cors",
+		"Sec-Fetch-Site":     "same-origin",
+		"User-Agent":         httpx.DesktopUA,
+		"Cookie":             cookie,
+	}
+
+	var allRawItems []map[string]any
+	maxCursor := startCursor
+	hasMore := true
+
+	maxPages := (targetCount + pageSizeLimit - 1) / pageSizeLimit
+	if maxPages > maxAllowedPages {
+		maxPages = maxAllowedPages
+	}
+	if maxPages < 1 {
+		maxPages = 1
+	}
+
+	webID := generateWebID()
+
+	for page := 0; hasMore && len(allRawItems) < targetCount && page < maxPages; page++ {
+		if page > 0 && p.pageDelay > 0 {
+			select {
+			case <-ctx.Done():
+				if len(allRawItems) > 0 {
+					break
+				}
+				return nil, false, maxCursor, contract.WrapError(contract.CodeGatewayTimeout, "主页解析请求超时", ctx.Err())
+			case <-time.After(p.pageDelay):
+			}
+		}
+
+		pageCount := targetCount - len(allRawItems)
+		if pageCount > pageSizeLimit {
+			pageCount = pageSizeLimit
+		}
+		apiURL := p.buildPostAPIURL(secUID, maxCursor, pageCount, webID)
+
+		body, status, _, err := p.client.GetBytes(ctx, apiURL, headers, 8<<20)
+		if err != nil {
+			if len(allRawItems) > 0 {
+				break
+			}
+			if ctx.Err() == context.DeadlineExceeded {
+				return nil, false, maxCursor, contract.WrapError(contract.CodeGatewayTimeout, "主页接口请求超时", err)
+			}
+			return nil, false, maxCursor, contract.WrapError(contract.CodeInternalError, "主页接口请求失败", err)
+		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrUnauthorized("抖音 Cookie 已失效或受风控拦截，请更新 Cookie")
+			}
+			break
+		}
+		if status == http.StatusTooManyRequests {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrTooManyRequests("请求过于频繁，请稍后重试")
+			}
+			break
+		}
+		if status != http.StatusOK {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrInternal(fmt.Sprintf("主页接口 HTTP %d", status))
+			}
+			break
+		}
+
+		if len(bytes.TrimSpace(body)) == 0 {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrUnauthorized("主页接口返回空响应，可能是 Cookie 无效或触发风控校验")
+			}
+			break
+		}
+
+		data, err := decodeJSONMap(body)
+		if err != nil {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.WrapError(contract.CodeInternalError, "主页接口数据解析失败", err)
+			}
+			break
+		}
+
+		if sc, ok := asInt64(data["status_code"]); ok && sc != 0 {
+			if len(allRawItems) == 0 {
+				statusMsg := strings.TrimSpace(asString(data["status_msg"]))
+				if sc == 8 || strings.Contains(statusMsg, "登录") {
+					return nil, false, maxCursor, contract.ErrUnauthorized("抖音登录态无效: " + firstNonEmpty(statusMsg, fmt.Sprintf("status_code=%d", sc)))
+				}
+				return nil, false, maxCursor, contract.ErrInternal("主页 API 错误: " + firstNonEmpty(statusMsg, fmt.Sprintf("status_code=%d", sc)))
+			}
+			break
+		}
+
+		rawList, hasList := data["aweme_list"]
+		if !hasList || rawList == nil {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrNotFound("未找到该用户的主页作品列表")
+			}
+			hasMore = false
+			break
+		}
+		awemeSlice, ok := rawList.([]any)
+		if !ok {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrInternal("主页作品列表格式异常")
+			}
+			break
+		}
+
+		for _, item := range awemeSlice {
+			if m, ok := item.(map[string]any); ok && len(m) > 0 {
+				allRawItems = append(allRawItems, m)
+			}
+		}
+
+		hmVal, _ := asInt64(data["has_more"])
+		hmBool, _ := data["has_more"].(bool)
+		hasMore = (hmVal == 1 || hmBool) && len(awemeSlice) > 0
+
+		if nextCur, ok := asInt64(data["max_cursor"]); ok && nextCur > 0 {
+			maxCursor = nextCur
+		} else if hasMore {
+			hasMore = false
+		}
+	}
+
+	if len(allRawItems) > targetCount {
+		allRawItems = allRawItems[:targetCount]
+	}
+
+	parsed := make([]*contract.MediaData, 0, len(allRawItems))
+	for idx, aweme := range allRawItems {
+		parsed = append(parsed, formatHomeAwemeItem(ctx, aweme, idx))
+	}
+
+	return parsed, hasMore, maxCursor, nil
+}
+
+func formatHomeAwemeItem(ctx context.Context, aweme map[string]any, idx int) *contract.MediaData {
+	// Format into a full 3.0 MediaData object without triggering N+1 remote 302/HEAD probes per item.
+	media := douyin.FormatAwemeDetailWithResolver(ctx, aweme, "", "", nil)
+
+	awemeID := asString(aweme["aweme_id"])
+	media.Extra["index"] = idx + 1
+	if awemeID != "" {
+		media.Extra["aweme_id"] = awemeID
+		media.Extra["share_url"] = "https://www.douyin.com/video/" + awemeID
+	}
+	if authorMap, ok := aweme["author"].(map[string]any); ok {
+		if sec := asString(authorMap["sec_uid"]); sec != "" {
+			media.Extra["author_sec_uid"] = sec
+		}
+	}
+	if textExtra, ok := aweme["text_extra"].([]any); ok && len(textExtra) > 0 {
+		var hashtags []string
+		for _, rawTag := range textExtra {
+			if tagMap, ok := rawTag.(map[string]any); ok {
+				if name := strings.TrimSpace(asString(tagMap["hashtag_name"])); name != "" {
+					hashtags = append(hashtags, name)
+				}
+			}
+		}
+		if len(hashtags) > 0 {
+			media.Extra["hashtags"] = hashtags
+		}
+	}
+	media.Normalize()
+	return media
+}
+
+func (p *Parser) buildPostAPIURL(secUID string, maxCursor int64, count int, webID string) string {
+	params := url.Values{}
+	params.Set("device_platform", "webapp")
+	params.Set("aid", "6383")
+	params.Set("channel", "channel_pc_web")
+	params.Set("sec_user_id", secUID)
+	params.Set("max_cursor", strconv.FormatInt(maxCursor, 10))
+	params.Set("count", strconv.Itoa(count))
+	params.Set("publish_video_strategy_type", "2")
+	params.Set("pc_client_type", "1")
+	params.Set("version_code", "170400")
+	params.Set("version_name", "17.4.0")
+	params.Set("cookie_enabled", "true")
+	params.Set("screen_width", "1920")
+	params.Set("screen_height", "1080")
+	params.Set("browser_language", "zh-CN")
+	params.Set("browser_platform", "Win32")
+	params.Set("browser_name", "Chrome")
+	params.Set("browser_version", "124.0.0.0")
+	params.Set("browser_online", "true")
+	params.Set("engine_name", "Blink")
+	params.Set("engine_version", "124.0.0.0")
+	params.Set("os_name", "Windows")
+	params.Set("os_version", "10")
+	params.Set("cpu_core_num", "16")
+	params.Set("device_memory", "8")
+	params.Set("platform", "PC")
+	params.Set("downlink", "10")
+	params.Set("effective_type", "4g")
+	params.Set("round_trip_time", "50")
+	params.Set("webid", webID)
+
+	sep := "?"
+	if strings.Contains(p.postEndpoint, "?") {
+		sep = "&"
+	}
+	return p.postEndpoint + sep + params.Encode()
+}
+
+func generateWebID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "verify_0123456789abcdef"
+	}
+	return "verify_" + hex.EncodeToString(b[:])
+}
+
+func decodeJSONMap(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func asString(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return val
+	case json.Number:
+		return val.String()
+	case float64:
+		return strconv.FormatInt(int64(val), 10)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case int:
+		return strconv.Itoa(val)
+	default:
+		return fmt.Sprint(val)
+	}
+}
+
+func asInt64(v any) (int64, bool) {
+	switch val := v.(type) {
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := val.Float64(); err == nil {
+			return int64(f), true
+		}
+	case float64:
+		return int64(val), true
+	case int64:
+		return val, true
+	case int:
+		return int64(val), true
+	case string:
+		if i, err := strconv.ParseInt(strings.TrimSpace(val), 10, 64); err == nil {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

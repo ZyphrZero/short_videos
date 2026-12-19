@@ -1,0 +1,129 @@
+// Package server implements the HTTP service, middleware chain (panic recovery, structured slog,
+// CORS, IP token-bucket rate limiting, optional X-API-Key authentication), modern /api/v1/* routes,
+// and 100% compatible legacy PHP/Python routes.
+package server
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds runtime HTTP server, security, rate-limit, and proxy configuration.
+type Config struct {
+	// Addr is the TCP listen address (env: PORT or LISTEN_ADDR, default ":8080").
+	Addr string
+	// APIKey enables X-API-Key authentication when non-empty (env: API_KEY).
+	APIKey string
+	// ParseTimeout bounds single-request platform parsing time (env: PARSE_TIMEOUT_SEC, default 25s).
+	ParseTimeout time.Duration
+	// ProxyTimeout bounds single-request media streaming time (env: PROXY_TIMEOUT_SEC, default 300s).
+	ProxyTimeout time.Duration
+	// RateLimitRPS sets per-IP token refill rate per second; <= 0 disables rate limiting (env: RATE_LIMIT_RPS, default 30).
+	RateLimitRPS float64
+	// RateLimitBurst sets per-IP maximum token burst (env: RATE_LIMIT_BURST, default 60).
+	RateLimitBurst int
+	// TrustProxyHeaders controls whether X-Forwarded-For / X-Real-IP are trusted for client IP extraction (env: TRUST_PROXY_HEADERS, default false).
+	TrustProxyHeaders bool
+	// ProxyWhitelistFile optionally points to download_whitelist.txt to restrict proxy target domains (env: PROXY_WHITELIST_FILE).
+	ProxyWhitelistFile string
+	// ProxyAllowedSuffixes optionally specifies comma-separated domain suffixes allowed by the proxy (env: PROXY_ALLOWED_SUFFIXES).
+	ProxyAllowedSuffixes []string
+}
+
+// ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
+func ConfigFromEnv() Config {
+	addr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
+	if addr == "" {
+		addr = strings.TrimSpace(os.Getenv("ADDR"))
+	}
+	if addr == "" {
+		port := strings.TrimSpace(os.Getenv("PORT"))
+		if port == "" {
+			port = "8080"
+		}
+		if strings.Contains(port, ":") {
+			addr = port
+		} else {
+			addr = ":" + port
+		}
+	}
+
+	parseTimeout := envDurationSeconds("PARSE_TIMEOUT_SEC", 25*time.Second)
+	proxyTimeout := envDurationSeconds("PROXY_TIMEOUT_SEC", 300*time.Second)
+	rps := envFloat("RATE_LIMIT_RPS", 30.0)
+	burst := envInt("RATE_LIMIT_BURST", 60)
+	trustProxy := envBool("TRUST_PROXY_HEADERS", false)
+
+	var suffixes []string
+	if rawSuffixes := strings.TrimSpace(os.Getenv("PROXY_ALLOWED_SUFFIXES")); rawSuffixes != "" {
+		for _, part := range strings.Split(rawSuffixes, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				suffixes = append(suffixes, s)
+			}
+		}
+	}
+
+	return Config{
+		Addr:                 addr,
+		APIKey:               strings.TrimSpace(os.Getenv("API_KEY")),
+		ParseTimeout:         parseTimeout,
+		ProxyTimeout:         proxyTimeout,
+		RateLimitRPS:         rps,
+		RateLimitBurst:       burst,
+		TrustProxyHeaders:    trustProxy,
+		ProxyWhitelistFile:   strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
+		ProxyAllowedSuffixes: suffixes,
+	}
+}
+
+func envDurationSeconds(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	return fallback
+}
+
+func envFloat(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}

@@ -1,231 +1,236 @@
 <div align="center">
-  <img width="100px" alt="logo" src="img/icon.png"/>
-  <h1>短视频去水印解析接口</h1>
-  <p><em>多平台短视频解析 · 免 Cookie · 无水印直链 · 视频开箱即用</em></p>
-  <div>
-    <a href="https://github.com/jiuhunwl/short_videos/blob/main/LICENSE">
-      <img src="https://img.shields.io/github/license/jiuhunwl/short_videos" alt="许可证" />
-    </a>
-    <a href="https://php.net">
-      <img src="https://img.shields.io/badge/PHP-8.0%2B-777BB4?style=flat&logo=php&logoColor=white" alt="PHP版本" />
-    </a>
-    <a href="https://github.com/jiuhunwl/short_videos">
-      <img src="https://img.shields.io/github/stars/jiuhunwl/short_videos?style=social" alt="GitHub星标" />
-    </a>
-  </div>
-  <br/>
+  <h1>短视频与多媒体去水印解析服务（Go 重构版）</h1>
+  <p><em>纯 Go 1.27 标准库 · 零外部依赖单二进制 · 13 大平台进程内聚合 · 统一 JSON 格式 3.0</em></p>
   <p>
-    <a href="#-项目简介">项目简介</a> •
-    <a href="#-更新说明">更新说明</a> •
+    <a href="./LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
+    </a>
+    <a href="https://go.dev/">
+      <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" />
+    </a>
+    <a href="./go.mod">
+      <img src="https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-brightgreen" alt="Zero Dependencies" />
+    </a>
+    <a href="./docs/视频解析统一JSON格式3.0.md">
+      <img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" />
+    </a>
+  </p>
+  <p>
+    <a href="#-项目简介与核心特性">核心特性</a> •
     <a href="#-重要声明">重要声明</a> •
-    <a href="#-功能特点">功能特点</a> •
-    <a href="#-支持平台">支持平台</a> •
+    <a href="#-支持平台总览">支持平台</a> •
     <a href="#-项目结构">项目结构</a> •
-    <a href="#-安装部署">安装部署</a> •
-    <a href="#-使用说明">使用说明</a> •
-    <a href="#-接口文档">接口文档</a> •
+    <a href="#-编译部署与配置说明">编译与配置</a> •
+    <a href="#-快速调用与-30-响应示例">接口示例</a> •
     <a href="#-生态联动">生态联动</a> •
-    <a href="#-贡献指南">贡献指南</a> •
-    <a href="#-联系方式">联系方式</a>
+    <a href="#-许可证">许可证</a>
   </p>
 </div>
 
-<div align="center">
-  <p><small>赞助 · Sponsored</small></p>
-  <a href="https://www.hncloud.com/" target="_blank" rel="noopener noreferrer">
-    <img src="img/hncloud_ad.jpg" alt="华纳云 - 点击访问官网" width="728" />
-  </a>
-  <p><a href="https://www.hncloud.com/" target="_blank" rel="noopener noreferrer">华纳云 | 点击访问官网 →</a></p>
-</div>
-
 ---
 
-## 🎯 项目简介
+## 🎯 项目简介与核心特性
 
-本工具用于解析各大短视频平台的分享链接，一键获取无水印直链与完整元数据：
+本项目基于上游开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 **纯 Go 1.27 标准库** 全量重构与深度安全加固，将原仓库分散的 PHP 脚本、Cloudflare Workers 脚本及 Python/Flask 异构服务统一收敛为**零第三方依赖的原生单二进制服务**，一键获取各大平台无水印视频、原图图集、实况（Live Photo）、AI 生成原画及高音质音乐直链与元数据。
 
-- **无水印视频/图集/实况直链**（抖音支持原画 `original` 画质解析）
-- 图集**原图**与实况（Live Photo）的图片+视频对
-- 视频封面、作者信息、背景音乐、时长、发布时间等元数据
-- 抖音作品统计：播放量、点赞、评论、分享、收藏（`extra.statistics`）
-- 豆包 AI：对话原图、对话生成视频与视频分享链接的无水印原画（`quality=original`）
-- 全部接口返回结构化 JSON，便于快速集成
+### ✨ 核心架构优势
 
-> 抖音解析采用**免 Cookie 详情接口**，无需登录、无需抓包提取 Cookie，视频 / 图集 / 实况三类内容通吃。
+- **零外部依赖单二进制**：`go.mod` 零第三方库，支持 `CGO_ENABLED=0` 静态编译，单个可执行文件即可跨 Linux / Windows / macOS 或 `scratch` 容器开箱运行，彻底淘汰 PHP-FPM + Python/Flask（`cryptography` C 扩展）异构运行时。
+- **13 大平台进程内统一聚合**：`internal/registry` 在进程内完成分享口令清洗、域名/路径精准识别与接口调用，彻底消除原 `api/sv.php` 自回环 HTTP 转发性能损耗与 `Host` 头 SSRF 面；原生内置 **网易云音乐 `eapi`（MD5 + AES-128-ECB）** 与 **豆包 AI `fplay` + `qAAB`（SHA-512 + AES-128-CBC）** 标准库加解密链路。
+- **抖音原画 + 双 `aid` 真实播放量统计**：免 Cookie 支持抖音视频/图集/实况解析，详情接口按内容类型自适应选择 `aid`（视频优先 `aid=392139` 获取真实 `play_count`，图集/实况自动回退 `aid=6383` 并择优合并统计），通过 `vid` 真实 302 探测无水印 `original` 原画并无损补齐 `mime_type=video_mp4`，输出完整 `extra.statistics`。
+- **豆包 AI 原图与无水印原画统一链路**：支持对话分享链接、`share_id` 及直接视频分享链接，自动按前缀路由 `alice` / `snapshot` / `im` / `collection` / `bookmark` 接口，原图按模板评分择优去重，视频严格仅走 `fplay（force_fids=original）+ qAAB 解密 + 二次水印标记硬拦截`，带水印地址绝不下发。
+- **纵深网络与传输安全**：
+  - 全链路强制 **TLS 1.2+ 严格证书校验**（`InsecureSkipVerify: false`），配合 `io.LimitReader` 响应体上限防御大包 OOM 与 Gzip 解压炸弹；
+  - `internal/ssrf` 基于 `net/netip` 校验 IPv4 / IPv6 / IPv4-mapped IPv6 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及十进制/八进制/十六进制混淆 IP），并在 **`DialContext` 建连阶段逐跳锁定已验证公网 IP**，彻底根除 DNS Rebinding 与 302 重定向 SSRF。
+- **零缓冲 `Range/206` 流式防盗链代理**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配并跨 302 跳保持防盗链 `Referer`、完整支持 `Range` / `206 Partial Content` 视频进度条拖动、`HEAD` 探测与 `dl=1` 下载触发。
+- **严格 3.0 数据契约与 100% 新旧双轨路由**：所有解析响应由 `internal/contract` 强类型保障 [视频解析统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)（固定 16 个基础字段、结构化对象数组 `video_backup`、失败时 `data` 严格输出 `[]`、`Asia/Shanghai` 东八区时间）；同时提供现代 `/api/v1/*` REST 路由与全部原 `/api/*.php`、`/api/wyy.py`、`/Song_V1` 路径兼容别名，存量客户端零改造平滑升级。
 
----
-
-## 🆕 更新说明
-
-### 抖音播放量统计
-
-- 详情接口按作品类型自动选择 `aid`：视频优先 `aid=392139`（可拿到真实 `play_count`），图集/实况回退 `aid=6383`（保证图集原图与实况数据完整）。
-- 解析结果新增 `data.extra.statistics`，包含 `play_count`、`digg_count`、`comment_count`、`share_count`、`collect_count`，按上游可用性返回。
-- PHP 版与 Cloudflare Workers 版已同步。
-
-### 豆包原画解析整合
-
-- 豆包目录整合为单入口 + 单实现：`api/doubao/api.php` + `api/doubao/DoubaoParser.php`，链路说明见 [api/doubao/README.md](api/doubao/README.md)。
-- 支持对话分享链接 / `share_id` / 直接视频分享链接，自动路由 `alice`、`snapshot`、`im` 三个分享接口。
-- 对话原图：提取 `image_ori_raw` 等无水印原图，按模板评分择优去重。
-- 视频原画：只走 `fplay + 参数改写（force_fids=original）+ qAAB 解密` 链路，只接受 `quality=original`，解密后再校验水印标记，带水印地址绝不下发。
-- 对话分享数据自带 `fallback_api` 时直接使用；直接视频分享链接需在 `api.php` 中二选一填写 Cookie 或 `x-tt-token-supplement`。
+> 📘 **延伸文档**：
+> - 对外数据契约规范：[docs/视频解析统一JSON格式3.0.md](./docs/视频解析统一JSON格式3.0.md)（[English](./docs/Unified-Video-Parsing-JSON-Format-3.0.md)）
+> - 完整运维与调用手册：[docs/GO_USAGE.md](./docs/GO_USAGE.md)
+> - 遗留痛点审计与 Go 重构技术报告：[docs/GO_REFACTOR_ANALYSIS.md](./docs/GO_REFACTOR_ANALYSIS.md)
 
 ---
 
 ## 📢 重要声明
 
-本项目为开源软件，遵循 MIT 许可证。任何个人或组织均可在遵守许可证及当地法律法规的前提下使用、修改和分发本项目源代码。
+本项目基于上游开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 语言重构优化，遵循 [MIT 许可证](./LICENSE)。任何个人或组织均可在遵守许可证及当地法律法规的前提下使用、修改和分发本项目源代码。
 
-本项目仅提供技术研究与接口示例，**代码仅用于学习交流与技术测试，不得用于任何非法用途**。
+本项目仅提供技术研究、架构重构示范与接口示例，**代码仅用于学习交流与技术测试，不得用于任何非法用途**。
 
-通过本项目解析出的短视频、图集、音乐及相关素材，其著作权、邻接权及其他合法权益均归原平台及作品权利人（包括但不限于作者）所有。
-
-使用者应自行确保已获得必要授权，并在合法、合规、合理范围内使用相关内容；由使用本项目产生的任何直接或间接后果，均由使用者自行承担。
-
-如权利人认为相关内容存在侵权或不当使用，请及时联系处理，我们将积极配合。
+通过本项目解析出的短视频、图集、实况、音乐及 AI 生成素材，其著作权、邻接权及其他合法权益均归原平台及作品权利人（包括但不限于原作者）所有。使用者应自行确保已获得必要授权，并在合法、合规、合理范围内使用相关内容；由使用本项目产生的任何直接或间接后果，均由使用者自行承担。如权利人认为相关内容存在侵权或不当使用，请及时联系处理。
 
 ---
 
-## ✨ 功能特点
+## 🌐 支持平台总览
 
-- **多平台支持**：抖音 / 快手 / 小红书 / 哔哩哔哩 / 微博 / 今日头条等主流平台
-- **免 Cookie 解析**：抖音视频、图集、实况均无需登录与 Cookie 配置
-- **原画直链**：抖音自动通过 vid 302 解析原画（`quality=original`），多档码率自动降级
-- **作品统计**：抖音视频输出 `extra.statistics`（播放量 / 点赞 / 评论 / 分享 / 收藏），视频用精选 `aid=392139`，图集/实况用 `aid=6383`
-- **豆包原画**：对话原图 + 对话/分享视频无水印原画（`quality=original`），fplay 参数改写 + qAAB 解密，带水印地址不下发
-- **直链规范**：抖音视频直链自动补齐 `mime_type=video_mp4`（已存在则不重复追加），便于播放器与下载器直接识别为 MP4
-- **类型全覆盖**：短视频、图文图集、实况（Live Photo）统一契约输出
-- **双运行时**：PHP 接口 + Cloudflare Workers 版（抖音），按部署环境任选
-- **聚合分发**：`api/sv.php` 单入口聚合，自动识别平台并转发到对应单平台接口
-- **零依赖部署**：纯 PHP 实现，无需 Composer，上传即用
+> 除 **抖音主页批量解析（`douyinhome`）** 因上游 feed 接口强校验登录态需提供 Cookie 外，其余 **12 个平台默认均免登录开箱即用**；所有可选凭证一律通过环境变量或请求头按需注入，源码零硬编码。
 
----
-
-## 🌐 支持平台
-
-> 抖音内容解析仅保留 **PHP 版**与 **Cloudflare Workers 版**两个整合版（视频/图集/实况统一入口）；主页批量解析为独立接口，需登录 Cookie。
-
-| 平台 | 接口文件 | 功能 | 登录要求 | 状态 |
-|------|----------|------|:---:|:---:|
-| **抖音** 视频/图集/实况 | `api/douyin/douyin.php` | 原画直链、图集原图、实况 Live Photo、背景音乐、多档备选直链、作品统计（播放量等） | 免登录 | ✅ 可用 |
-| **抖音** Cloudflare Workers 版 | `api/douyin-cloudflare workers/workers.js` | 原画直链、图集原图、实况 Live Photo、背景音乐、多档备选直链、作品统计（播放量等） | 免登录 | ✅ 可用 |
-| **抖音主页** 批量解析 | `api/douyin-home/home.php` | 主页作品批量列表（feed 接口） | 需登录 Cookie | ✅ 可用 |
-| **快手** | `api/kuaishou/ksjx.php` | 视频直链、图片直链、封面、作者信息 | 免登录 | ✅ 可用 |
-| **小红书** | `api/xiaohongshu/xhsjx.php` | 视频去水印、图集原图、实况 Live Photo | 免登录 | ✅ 可用 |
-| **哔哩哔哩** | `api/bilibili/bilibili.php` | 视频直链、分P 列表、时长、封面 | 免登录 | ✅ 可用 |
-| **微博**（接口版） | `api/weibo.php` | 多画质选择、备选直链、互动数据、封面 | 免登录 | ✅ 可用 |
-| **微博**（爬虫版） | `api/weibo_v.php` | 视频直链、封面 | 免登录 | ✅ 可用 |
-| **今日头条** | `api/toutiao.php` | 视频去水印、背景音乐、封面 | 免登录 | ✅ 可用 |
-| **皮皮搞笑** | `api/pipigx.php` | 视频去水印、封面 | 免登录 | ✅ 可用 |
-| **皮皮虾** | `api/ppxia.php` | 视频去水印、图集图片、封面、作者信息 | 免登录 | ✅ 可用 |
-| **最右** | `api/zuiyou.php` | 视频去水印、封面、作者信息 | 免登录 | ✅ 可用 |
-| **网易云音乐** | `api/wyy.py`（Python/Flask） | 歌曲直链解析 | 免登录 | ✅ 可用 |
-| **豆包 AI** 视频/对话图片 | `api/doubao/api.php` | 对话原图、对话/分享视频无水印原画（`quality=original`）；直接视频分享需二选一填 Cookie 或 `x-tt-token-supplement` | 可选凭证 | ✅ 可用 |
-| **即梦 AI** 视频 | `api/jimengai/index.php` | AI 生成视频无水印直链 | 免登录 | ✅ 可用 |
-
-> 视频直链出现 **403 防盗链**时，可用 `api/svproxyurl.php`（PHP）或 `cf_sv_proxy/worker.js`（Cloudflare Workers）代理转发，后者部署与接口详见 [cf_sv_proxy/README.md](cf_sv_proxy/README.md)。
+| 平台 | 现代 REST 路由 | 100% 兼容旧路径 | 媒体类型与核心能力 | 凭证要求 |
+| --- | --- | --- | --- | :---: |
+| **抖音** | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` | `video` / `image` / `live`：`original` 原画 302 直链、图集原图、实况配对、结构化多码率 `video_backup`、双 `aid` 播放量 `extra.statistics`、SSR 容灾 | 免登录 |
+| **抖音主页** | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` | 主页作品批量分页拉取（去水印最高画质 + 实况识别 + 3.0 标准项 + `pagination`） | 需 `DOUYIN_COOKIE` |
+| **豆包 AI** | `/api/v1/parse/doubao` | `/api/doubao/api.php`<br>`/api/doubao/video/api.php`<br>`/api/doubao/duihua/duihua.php` | `video` / `image`：对话原图模板评分择优、`fplay` + `qAAB` 解密无水印 `original` 原画、二次水印硬拦截、有界流 `vid` 恢复 | 对话免凭证 / 直接视频分享二选一填 `DOUBAO_COOKIE` 或 `DOUBAO_TOKEN_SUPPLEMENT` |
+| **即梦 AI** | `/api/v1/parse/jimeng` | `/api/jimengai/index.php` | `video` / `image`：AI 生成无水印视频直链、多档备选流与 AI 图集原图 | 免登录（可选 `JIMENG_COOKIE`） |
+| **快手** | `/api/v1/parse/kuaishou` | `/api/kuaishou/ksjx.php` | `video` / `image`：重定向链会话自动衔接、词法级状态提取、无水印视频与原图图集 | 免登录（可选 `KUAISHOU_COOKIE`） |
+| **小红书** | `/api/v1/parse/xiaohongshu` | `/api/xiaohongshu/xhsjx.php` | `video` / `image` / `live`：`xsec_token` 保持、无水印 CDN 原图、Live Photo 实况、多编码 `video_backup` | 免登录（可选 `XIAOHONGSHU_COOKIE`） |
+| **哔哩哔哩** | `/api/v1/parse/bilibili` | `/api/bilibili/bilibili.php`<br>`/api/bilibili/index.php` | `video`：`b23.tv`/`BV`/`av` 全兼容、免登录 `buvid3` + `finger/spi` 自愈、按需单分 P 取流（支持 `?p=N`）、分集与合集元数据 | 免登录（可选 `BILIBILI_COOKIE` 解锁高码率） |
+| **微博** | `/api/v1/parse/weibo` | `/api/weibo.php`<br>`/api/weibo_v.php` | `video` / `image` / `live`：组件接口 4K～360P 多画质 `video_backup` + 自动新浪 Visitor 访客握手降级 + 移动端图文/实况 | 免登录（可选 `WEIBO_COOKIE`） |
+| **今日头条** | `/api/v1/parse/toutiao` | `/api/toutiao.php` | `video` / `image`：`RENDER_DATA` Base64 多画质无水印直链与微头条多图 | 免登录（可选 `TOUTIAO_COOKIE`） |
+| **皮皮虾** | `/api/v1/parse/pipixia` | `/api/ppxia.php` | `video` / `image`：优先提取 `origin_video_download` 无水印原片与图集图片 | 免登录 |
+| **皮皮搞笑** | `/api/v1/parse/pipigx` | `/api/pipigx.php` | `video` / `image`：无水印视频直链与纯图文帖原图提取 | 免登录 |
+| **最右** | `/api/v1/parse/zuiyou` | `/api/zuiyou.php` | `video` / `image`：兼容 `izuiyou.com` 与 `xiaochuankeji.cn`，支持多视频、图文与语音元数据 | 免登录 |
+| **网易云音乐** | `/api/v1/parse/netease` | `/api/wyy.py`<br>`/api/wyy`<br>`/api/Song_V1`、`/Song_V1` | 音乐解析（3.0 封装）：纯标准库 `eapi` 加密，支持 `163cn.tv`/`music.163.com`/纯 ID、7 档音质 `level`、3 路并发获取直链/详情/双语歌词 | 免登录（可选 `NETEASE_COOKIE` 解锁无损/母带） |
 
 ---
 
 ## 📦 项目结构
 
-```
+```text
 short_videos/
-├── api/                            # 各平台解析接口
-│   ├── douyin/                     # 抖音解析（免 Cookie，视频/图集/实况）
-│   │   ├── douyin.php              #   解析入口
-│   │   └── DouyinParser.php        #   解析核心（详情接口 + 原画 302）
-│   ├── douyin-cloudflare workers/     # 抖音解析 Cloudflare Workers 版
-│   │   ├── workers.js              #   Worker 脚本
-│   │   └── README.md               #   部署说明
-│   ├── douyin-home/                # 抖音主页批量解析（需登录 Cookie）
-│   │   ├── home.php                #   入口
-│   │   └── DouyinHomeParser.php    #   主页解析核心
-│   ├── kuaishou/                   # 快手解析
-│   ├── xiaohongshu/                # 小红书解析
-│   ├── bilibili/                   # 哔哩哔哩解析
-│   ├── doubao/                     # 豆包 AI（统一入口：对话图片 / 视频原画）
-│   │   ├── api.php                 #   唯一入口（凭证配置）
-│   │   ├── DoubaoParser.php        #   解析核心（分享数据 / fplay / qAAB 解密）
-│   │   └── README.md               #   链路图与说明
-│   ├── jimengai/                   # 即梦 AI 视频解析
-│   ├── weibo.php / weibo_v.php     # 微博解析（接口版 / 爬虫版）
-│   ├── toutiao.php                 # 今日头条解析
-│   ├── pipigx.php / ppxia.php      # 皮皮搞笑 / 皮皮虾解析
-│   ├── zuiyou.php                  # 最右解析
-│   ├── sv.php                      # 聚合解析（自动识别平台，转发单平台接口）
-│   ├── wyy.py                      # 网易云音乐解析（Python/Flask）
-│   └── svproxyurl.php              # 视频直链 403 代理
-├── cf_sv_proxy/                    # 403 代理（Cloudflare Workers 版，含部署文档）
-├── img/                            # 文档图片资源
-├── docs/                           # 规范文档
-│   ├── 视频解析统一JSON格式3.0.md    #   统一 JSON 格式规范（中文）
-│   └── Unified-Video-Parsing-JSON-Format-3.0.md   #   同上（English）
-├── README.md / README_EN.md        # 项目文档
-└── LICENSE                         # MIT 许可证
+├── cmd/
+│   └── shortvideos/
+│       └── main.go                # 单二进制服务入口（装配日志、13 平台注册表、HTTP 服务与优雅停机）
+├── internal/
+│   ├── contract/                  # 统一 JSON 格式 3.0 强类型契约、状态码归一化、东八区时间与大小格式化
+│   ├── ssrf/                      # net/netip 公网地址判定、混淆 IP 拦截、白名单加载与防重绑定 DialContext
+│   ├── httpx/                     # Keep-Alive 连接池、TLS 1.2+ 严格校验、LimitReader、302 提取与口令 URL 提取
+│   ├── registry/                  # 统一 Parser / Matcher 接口与进程内自动平台分发器
+│   ├── proxy/                     # 零缓冲 403 防盗链流式代理（Range/206、HEAD 探测、多平台 auto Referer）
+│   ├── server/                    # 中间件链（Panic 恢复/slog/CORS/IP 限流/API Key）及新旧双轨路由挂载
+│   └── platforms/                 # 13 个独立平台解析实现与离线 httptest 回归单测
+│       ├── bilibili/
+│       ├── doubao/                #   含 qaab.go（纯标准库 SHA-512 + AES-128-CBC qAAB 原画解密）
+│       ├── douyin/
+│       ├── douyinhome/
+│       ├── jimeng/
+│       ├── kuaishou/
+│       ├── netease/               #   含 crypto.go（纯标准库 MD5 + AES-128-ECB eapi 协议加密）
+│       ├── pipigx/
+│       ├── pipixia/
+│       ├── toutiao/
+│       ├── weibo/
+│       ├── xiaohongshu/
+│       └── zuiyou/
+├── docs/
+│   ├── 视频解析统一JSON格式3.0.md    # 对外 API 数据契约规范（中文）
+│   ├── Unified-Video-Parsing-JSON-Format-3.0.md
+│   ├── GO_USAGE.md                # Go 版完整部署、环境变量与接口文档
+│   └── GO_REFACTOR_ANALYSIS.md    # 遗留痛点深度审计与 Go 重构技术报告
+├── download_whitelist.txt         # 可选代理 CDN 域名白名单数据文件
+├── go.mod                         # Go 1.27 模块定义（零第三方依赖）
+├── README.md / README_EN.md
+└── LICENSE                        # MIT 许可证
 ```
 
 ---
 
-## 📥 安装部署
+## 🚀 编译部署与配置说明
 
-### 环境要求
+### 1. 环境要求与构建运行
 
-| 项目 | 要求 |
-|------|------|
-| PHP | 8.0+（启用 curl、json 扩展） |
-| Web 服务器 | Apache / Nginx |
-| 依赖 | 无需 Composer，零依赖 |
-
-### 1. 下载代码
+仅需 **Go 1.27+**，无需安装任何外部库或 C 编译器：
 
 ```bash
-git clone https://github.com/jiuhunwl/short_videos.git
-cd short_videos
+# 1) 运行静态检查与全量离线单元测试
+go vet ./...
+go test -count=1 ./...
+
+# 2) 开发环境直接启动（默认监听 :8080）
+go run ./cmd/shortvideos
+
+# 3) 编译生产环境静态单二进制（Linux amd64 示例）
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/shortvideos ./cmd/shortvideos
+
+# Windows amd64 编译示例
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/shortvideos.exe ./cmd/shortvideos
 ```
 
-### 2. 部署到服务器
+服务支持 `SIGINT` / `SIGTERM` 优雅停机（自动排空进行中的请求后退出）。
 
-将整个目录部署到 Web 站点根目录（或任意子目录）即可，无需任何配置。
+### 2. 核心服务环境变量
 
-### 3. 抖音 Workers 版（可选）
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LISTEN_ADDR`（或 `ADDR`） | `:8080` | 完整 TCP 监听地址（例如 `127.0.0.1:8080` 或 `0.0.0.0:9000`），优先级高于 `PORT` |
+| `PORT` | `8080` | 监听端口号（当 `LISTEN_ADDR` / `ADDR` 未设置时生效） |
+| `API_KEY` | 空（不鉴权） | 设置后开启常量时间访问鉴权；客户端通过 `X-API-Key` 请求头、`Authorization: Bearer <KEY>` 或 `?key=` 传入，失败返回 `code: 401` 与 `data: []` |
+| `PARSE_TIMEOUT_SEC` | `25` | 单次解析请求超时秒数 |
+| `PROXY_TIMEOUT_SEC` | `300` | 单次流式媒体代理最大传输秒数 |
+| `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流） |
+| `RATE_LIMIT_BURST` | `60` | 单客户端 IP 突发令牌桶上限（超限返回 `code: 429` 与 `data: []`） |
+| `TRUST_PROXY_HEADERS` | `false` | 部署在受信任反向代理后时设为 `true`，才读取 `X-Forwarded-For` / `X-Real-IP` |
+| `PROXY_WHITELIST_FILE` | 空（允许所有公网 80/443 域名） | 可选代理目标白名单文件路径（例如 `./download_whitelist.txt`） |
+| `PROXY_ALLOWED_SUFFIXES` | 空 | 可选逗号分隔的代理允许域名后缀（例如 `douyinvod.com,weibocdn.com,bilivideo.com,xhscdn.com`） |
+| `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
+| `LOG_FORMAT` | `json` | 结构化日志格式：`json` 或 `text` |
 
-如需部署在 Cloudflare Workers 上，进入 `api/douyin-cloudflare workers/` 查看 [README](api/douyin-cloudflare%20workers/README.md)，粘贴 `workers.js` 部署即可。
+### 3. 平台凭证环境变量（按需选配）
+
+单次请求也可通过请求头 `X-Platform-Cookie`（或豆包专属 `X-Tt-Token-Supplement`）及参数 `cookie` 临时覆盖：
+
+| 环境变量 | 对应平台 | 说明 |
+| --- | --- | --- |
+| `DOUYIN_COOKIE` | `douyinhome` | 抖音主页批量作品解析所需的登录 Cookie（抖音单作品解析免填） |
+| `DOUBAO_COOKIE` | `doubao` | 豆包直接视频分享（无内嵌 `fallback_api` 需调 `get_video_model` 时）登录 Cookie |
+| `DOUBAO_TOKEN_SUPPLEMENT` | `doubao` | 豆包 `x-tt-token-supplement` 凭证（与 `DOUBAO_COOKIE` 二选一；对话分享自带 `fallback_api` 时均无需配置） |
+| `BILIBILI_COOKIE` | `bilibili` | 可选，含 `SESSDATA` 时解锁 B 站 1080P+ 高码率流 |
+| `NETEASE_COOKIE` | `netease` | 可选，含 `MUSIC_U` 时解锁网易云 `lossless` / `hires` / `jymaster` 高音质 |
+| `WEIBO_COOKIE` | `weibo` | 可选，自定义微博 Cookie（不填自动走新浪 Visitor 访客握手获取临时凭证） |
+| `KUAISHOU_COOKIE` | `kuaishou` | 可选，快手备用 Cookie |
+| `XIAOHONGSHU_COOKIE` | `xiaohongshu` | 可选，小红书备用 Cookie |
+| `TOUTIAO_COOKIE` | `toutiao` | 可选，今日头条备用 Cookie |
+| `JIMENG_COOKIE` | `jimeng` | 可选，即梦 AI 备用 Cookie |
 
 ---
 
-## 🚀 使用说明
+## 📡 快速调用与 3.0 响应示例
 
-### 基础用法
-
-直接通过 URL 访问接口，传入分享链接（支持整段分享文本）：
-
-```plaintext
-https://你的服务器地址/api/douyin/douyin.php?url=视频链接
-```
-
-### 请求示例
+### 1. 现代聚合解析（支持整段分享口令，GET / POST JSON / Form / 纯文本）
 
 ```bash
-curl "https://api.bugpk.com/api/douyin/douyin.php?url=https://v.douyin.com/xxxx/"
+# POST JSON（推荐，天然避免嵌套链接转义）
+curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "7.79 复制打开抖音，看看【作品】https://v.douyin.com/xxxx/ 快来看！"}'
+
+# 100% 兼容原 PHP 聚合路径
+curl "http://127.0.0.1:8080/api/sv.php?url=https%3A%2F%2Fv.douyin.com%2Fxxxx%2F"
 ```
 
-> 抖音接口支持直接粘贴带文案的分享文本，例如：
-> `?url=7.79 复制打开抖音... https://v.douyin.com/xxxx/ 看看这个`
-
-### 聚合解析（自动分发）
-
-不想区分平台时，使用聚合入口 `api/sv.php`，自动识别平台并转发到对应单平台接口：
+### 2. 单平台与进阶参数示例
 
 ```bash
-curl "https://你的服务器地址/api/sv.php?url=https://v.douyin.com/xxxx/"
+# 哔哩哔哩指定分 P（?p=2）
+curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
+
+# 网易云音乐指定音质（standard / exhigh / lossless / hires / sky / jyeffect / jymaster）
+curl "http://127.0.0.1:8080/api/v1/parse/netease?url=https://music.163.com/song?id=186016&level=exhigh"
+
+# 豆包 AI：对话分享直接传 share_id（免凭证提取原图或 qAAB 原画视频）
+curl -X POST "http://127.0.0.1:8080/api/v1/parse/doubao" \
+  -H "Content-Type: application/json" \
+  -d '{"share_id": "a27174e7c9908"}'
+
+# 豆包 AI：直接视频分享链接（兼容 /api/doubao/api.php，通过请求头传入 x-tt-token-supplement）
+curl "http://127.0.0.1:8080/api/doubao/api.php?url=https%3A%2F%2Fwww.doubao.com%2Fvideo-sharing%3Fshare_id%3D57216634472798210%26video_id%3Dv0269cg10004..." \
+  -H "X-Tt-Token-Supplement: <YOUR_TOKEN_SUPPLEMENT>"
 ```
 
-- 平台关键词、单平台接口路径均在 `api/sv.php` 顶部配置区维护，默认调用**本站部署目录**下的单平台接口，也可改为完整 URL 转发到其他站点；
-- 聚合转发需要 Web 服务器支持并发（Nginx/Apache + PHP-FPM 均可）；`php -S` 内置服务器为单进程，自请求会阻塞，仅建议用于单平台接口的本地调试。
+### 3. 403 防盗链流式代理（支持 `Range/206` 与自动 `Referer`）
 
-### 响应示例
+```bash
+# 明文 url + 自动匹配平台 Referer + Range 分段流式拉取（兼容 /api/svproxyurl.php?proxyurl=<base64>）
+curl -H "Range: bytes=0-1048575" -o chunk.mp4 \
+  "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Fv26-web.douyinvod.com%2Fxxx%2Fvideo.mp4&type=auto"
+
+# 附加 dl=1 触发浏览器附件下载头
+curl -OJ "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Ff.video.weibocdn.com%2Fxxx.mp4&type=weibo&dl=1"
+```
+
+### 4. 标准响应示例（统一 JSON 格式 3.0）
+
+> 完整字段定义、图集（`type: "image"`）/ 实况（`type: "live"`）空值约定与错误码表详见 **[视频解析统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)**。业务失败时 `data` 严格固定为空数组 `[]`（例如 `{"code":400,"msg":"请输入有效的链接","data":[]}`）。
 
 ```json
 {
@@ -233,211 +238,68 @@ curl "https://你的服务器地址/api/sv.php?url=https://v.douyin.com/xxxx/"
   "msg": "解析成功",
   "data": {
     "type": "video",
-    "title": "视频标题",
-    "desc": "视频描述内容",
+    "title": "示例视频标题",
+    "desc": "示例视频描述",
     "author": {
-      "name": "作者名称",
-      "id": "123456789",
+      "name": "示例作者",
+      "id": "author_001",
       "avatar": "https://example.com/avatar.jpg"
     },
     "cover": "https://example.com/cover.jpg",
-    "url": "https://example.com/original_video.mp4",
+    "url": "https://example.com/original_video.mp4?mime_type=video_mp4",
     "quality": "original",
-    "duration": 80.01,
-    "size": 1823456,
-    "size_label": "1.74MB",
-    "create_time": 1766503530,
-    "publish_time": "2025-12-23 23:25:30",
-    "video_backup": [
-      "https://example.com/backup_1.mp4"
-    ],
+    "duration": 15.25,
+    "size": 10485760,
+    "size_label": "10.00MB",
+    "create_time": 1735660800,
+    "publish_time": "2025-01-01 00:00:00",
     "images": [],
     "live_photo": [],
+    "video_backup": [
+      {
+        "label": "1080p",
+        "quality": "1080p",
+        "url": "https://example.com/video_1080p.mp4?mime_type=video_mp4",
+        "bit_rate": 2500000,
+        "width": 1920,
+        "height": 1080,
+        "format": "mp4",
+        "codec": "h265",
+        "quality_type": 8,
+        "gear_name": "normal_1080_0",
+        "size": 8388608,
+        "size_label": "8.00MB"
+      }
+    ],
     "music": {
-      "title": "背景音乐标题",
-      "author": "背景音乐作者",
+      "title": "示例背景音乐",
+      "author": "示例音乐作者",
       "url": "https://example.com/music.mp3",
       "cover": "https://example.com/music_cover.jpg"
     },
     "extra": {
+      "aweme_id": "7345678901234567891",
+      "video_id": "v0200fg10000xxxx",
       "statistics": {
-        "play_count": 3929887,
-        "digg_count": 312382,
-        "comment_count": 4070,
-        "share_count": 79996,
-        "collect_count": 19804
+        "play_count": 125800,
+        "digg_count": 3200,
+        "comment_count": 185,
+        "share_count": 410,
+        "collect_count": 620
       }
-    },
-    "video_id": "v0200fg10000xxxx"
+    }
   }
 }
 ```
 
 ---
 
-## 📖 接口文档
+## 🔗 生态联动：API 计费网关兼容
 
-> 📘 各平台解析接口的返回数据遵循统一契约，完整字段定义与空值约定见 **[视频解析统一 JSON 格式 3.0](docs/视频解析统一JSON格式3.0.md)**（[English](docs/Unified-Video-Parsing-JSON-Format-3.0.md)）。
-
-### 请求参数
-
-| 参数名 | 类型 | 描述 | 是否必填 |
-|--------|------|------|:---:|
-| `url` | 字符串 | 短视频平台的分享链接或含链接的分享文本 | ✅ 是 |
-
-### 响应格式
-
-| 字段 | 类型 | 描述 |
-|------|------|------|
-| `code` | 整数 | 业务状态码（`200` 成功，`400/404/500` 失败） |
-| `msg` | 字符串 | 响应消息（便于直接展示错误原因） |
-| `data` | 对象/数组 | 返回数据主体（失败时为空数组） |
-| `data.type` | 字符串 | 内容类型：`video` / `image` / `live` / `unknown` |
-| `data.title` | 字符串 | 标题（通常与 `desc` 一致） |
-| `data.desc` | 字符串 | 描述文本 |
-| `data.author` | 对象 | 作者信息（`name` / `id` / `avatar`） |
-| `data.cover` | 字符串 | 封面图 URL |
-| `data.url` | 字符串/null | 无水印直链（`type=video` 时返回）；抖音直链已补齐 `mime_type=video_mp4` |
-| `data.quality` | 字符串 | 画质：抖音原画为 `original`，其余返回码率档位名 |
-| `data.duration` | 数值/null | 视频时长（秒，保留两位小数） |
-| `data.size` | 整数 | 主直链字节大小（探测失败为 `0`） |
-| `data.size_label` | 字符串 | 人类可读大小（如 `1.74MB`） |
-| `data.create_time` | 整数 | 发布时间戳（秒） |
-| `data.publish_time` | 字符串 | 发布时间（东八区 `Y-m-d H:i:s`） |
-| `data.video_backup` | 数组 | 备选直链列表（`type=video`） |
-| `data.video_id` | 字符串 | 视频 vid（`type=video`） |
-| `data.images` | 数组 | 图集原图 URL 数组（`type=image/live`） |
-| `data.live_photo` | 数组 | 实况图数组（`type=live`，每项含 `image` 和 `video`） |
-| `data.music` | 对象 | 背景音乐（`title` / `author` / `url` / `cover`） |
-| `data.extra` | 对象 | 附加信息；抖音视频含 `statistics` 作品统计 |
-| `data.extra.statistics` | 对象 | 抖音作品统计：`play_count`（播放量）、`digg_count`、`comment_count`、`share_count`、`collect_count`，按上游可用性返回 |
-
-### 状态码说明
-
-| 状态码 | 描述 |
-|--------|------|
-| `200` | 解析成功 |
-| `400` | 请求参数错误 / 链接格式错误 |
-| `404` | 内容不存在 |
-| `500` | 上游接口请求失败 |
-
----
-
-## 🔗 生态联动：API 计费系统
-
-本项目的解析接口可与开源 API 计费系统 **bugpkapi** 联动部署：由本项目提供各平台无水印解析能力，bugpkapi 负责 API Key、套餐、按次计费、限额与用量统计。
-
-**联动方式**：将本项目部署为上游解析服务（`api/sv.php` 聚合入口或各单平台接口），在 bugpkapi 后台配置为解析上游，对外统一通过计费网关签发 Key、扣费并转发请求。接口输入输出遵循 [视频解析统一 JSON 格式 3.0](docs/视频解析统一JSON格式3.0.md)。
-
-**配套仓库**（文档与部署指南：[bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)）：
-
-| 仓库 | 说明 | 许可证 |
-|------|------|--------|
-| [bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) | 后端服务：Go + Hertz + MySQL + Redis | AGPL-3.0 |
-| [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) | 前端：Vue 3 + Vben Admin + Vite | MIT |
-| [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs) | 文档、架构说明与部署指南 | CC BY 4.0 |
-
----
-
-## 🤝 贡献指南
-
-欢迎贡献代码！请随时提交 Issue 和 Pull Request。
-
-1. Fork 本仓库
-2. 创建特性分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 开启 Pull Request
+本服务输入输出严格遵循 [视频解析统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)，并完整保留 `/api/sv.php` 及各单平台兼容路由，可直接作为开源 API 计费网关系统 **bugpkapi**（[bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) / [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) / [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)）的高性能解析上游，无缝对接 API Key 签发、套餐计费、限额与用量统计。
 
 ---
 
 ## 📄 许可证
 
-本项目采用 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件。
-
----
-
-## 📮 联系方式
-
-**作者**：JH-Ahua
-
-**接口演示官网**：[https://api.bugpk.com/](https://api.bugpk.com/)
-
-**反馈邮箱**：[admin@bugpk.com](mailto:admin@bugpk.com)
-
-**GitHub**：[https://github.com/jiuhunwl](https://github.com/jiuhunwl)
-
----
-
-## 📱 公众号
-
-欢迎关注微信公众号获取更多资讯：
-
-<div align="center">
-  <table style="border-collapse: collapse; margin: 30px auto;">
-    <tr>
-      <td style="text-align: center;">
-        <img src="img/gzh.jpg" alt="微信公众号" width="200" style="display: block; margin: 0 auto;" />
-      </td>
-    </tr>
-    <tr>
-      <td align="center" style="padding: 15px 0;">
-        <strong>微信公众号</strong>
-      </td>
-    </tr>
-  </table>
-</div>
-
----
-
-## 💖 赞赏支持
-
-如果您觉得这个项目对您有帮助，欢迎通过以下方式支持我们的工作：
-
-<div align="center">
-  <table style="border-collapse: collapse; margin: 30px auto;">
-    <tr>
-      <td style="padding: 0 30px; text-align: center;">
-        <img src="img/wechatpay.jpg" alt="微信支付" width="200" style="display: block; margin: 0 auto;" />
-      </td>
-      <td style="padding: 0 30px; text-align: center;">
-        <img src="img/alipay.jpg" alt="支付宝" width="200" style="display: block; margin: 0 auto;" />
-      </td>
-    </tr>
-    <tr>
-      <td align="center" style="padding: 15px 0;">
-        <strong>微信支付</strong>
-      </td>
-      <td align="center" style="padding: 15px 0;">
-        <strong>支付宝</strong>
-      </td>
-    </tr>
-  </table>
-  <p style="margin-top: 20px;"><strong>TRC20：</strong></p>
-  <p style="font-family: monospace; font-size: 1.1em; word-break: break-all; margin: 10px 0; font-weight: bold; padding: 0 20px;">TMgEhEBSmLjgMkv6vQwLyhkCRQXSDieuSK</p>
-  <p style="margin-top: 15px;"><small>支持TRC20网络，感谢您的支持，我们会持续改进项目！</small></p>
-</div>
-
----
-
-## 🏆 赞助者名单
-
-感谢以下支持者的慷慨赞助，您的支持是我们持续改进的动力！
-
-**已有 48 位赞助者**
-
----
-
-## 🌟 Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=jiuhunwl/short_videos&type=date&legend=top-left)](https://star-history.dera.page/#jiuhunwl/short_videos&type=date&legend=top-left)
-
----
-
-<div align="center">
-  <p>⭐ 如果这个项目对您有帮助，请给个 Star 支持一下！</p>
-</div>
-
----
-
-*[English](./README_EN.md)*
+本项目采用 **MIT 许可证** — 详见 [LICENSE](./LICENSE) 文件。

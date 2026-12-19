@@ -4,3 +4,10 @@
 
 # 本地赞助明细（不进 Git）
 赞助名单-明细.md
+
+# Go 编译与测试产物
+/shortvideos
+/dist/
+*.exe
+*.test
+*.out
