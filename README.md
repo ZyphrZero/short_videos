@@ -36,12 +36,13 @@
 ### ✨ 核心架构优势
 
 - **零外部依赖单二进制**：`go.mod` 零第三方库，支持 `CGO_ENABLED=0` 静态编译，单个可执行文件即可跨 Linux / Windows / macOS 或 `scratch` 容器开箱运行，彻底淘汰 PHP-FPM + Python/Flask（`cryptography` C 扩展）异构运行时。
-- **13 大平台进程内统一聚合**：`internal/registry` 在进程内完成分享口令清洗、域名/路径精准识别与接口调用，彻底消除原 `api/sv.php` 自回环 HTTP 转发性能损耗与 `Host` 头 SSRF 面；原生内置 **网易云音乐 `eapi`（MD5 + AES-128-ECB）** 与 **豆包 AI `fplay` + `qAAB`（SHA-512 + AES-128-CBC）** 标准库加解密链路。
+- **13 大平台进程内统一聚合与单一域名规则源**：`internal/shareurl` 维护全部 13 个平台的精确主机白名单（无裸关键词子串匹配、排除 `weibocdn.com`/`toutiaocdn.com` 等媒体 CDN），`internal/registry` 在进程内完成分享口令清洗、聚合精确分发与单平台入口前置校验（未知或跨平台域名零出站请求直接返回 `400`），彻底消除原 `api/sv.php` 自回环 HTTP 转发损耗与 `Host` 头 SSRF 面；原生内置 **网易云音乐 `eapi`（MD5 + AES-128-ECB）** 与 **豆包 AI `fplay` + `qAAB`（SHA-512 + AES-128-CBC）** 标准库加解密链路。
 - **抖音原画 + 双 `aid` 真实播放量统计**：免 Cookie 支持抖音视频/图集/实况解析，详情接口按内容类型自适应选择 `aid`（视频优先 `aid=392139` 获取真实 `play_count`，图集/实况自动回退 `aid=6383` 并择优合并统计），通过 `vid` 真实 302 探测无水印 `original` 原画并无损补齐 `mime_type=video_mp4`，输出完整 `extra.statistics`。
 - **豆包 AI 原图与无水印原画统一链路**：支持对话分享链接、`share_id` 及直接视频分享链接，自动按前缀路由 `alice` / `snapshot` / `im` / `collection` / `bookmark` 接口，原图按模板评分择优去重，视频严格仅走 `fplay（force_fids=original）+ qAAB 解密 + 二次水印标记硬拦截`，带水印地址绝不下发。
-- **纵深网络与传输安全**：
-  - 全链路强制 **TLS 1.2+ 严格证书校验**（`InsecureSkipVerify: false`），配合 `io.LimitReader` 响应体上限防御大包 OOM 与 Gzip 解压炸弹；
-  - `internal/ssrf` 基于 `net/netip` 校验 IPv4 / IPv6 / IPv4-mapped IPv6 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及十进制/八进制/十六进制混淆 IP），并在 **`DialContext` 建连阶段逐跳锁定已验证公网 IP**，彻底根除 DNS Rebinding 与 302 重定向 SSRF。
+- **纵深网络、短链与凭据隔离安全**：
+  - 全链路强制 **TLS 1.2+ 严格证书校验**（`InsecureSkipVerify: false`）、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限防御大包 OOM 与 Gzip 解压炸弹；启用 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`（禁用隐式 `HTTP_PROXY` 环境变量，防止绕过 SSRF Guard）；
+  - `internal/ssrf` 校验 URL 长度（`<= 8192`）、空格/控制字符/反斜杠、默认严格 `http:80`/`https:443` scheme-port 绑定及 `net/netip` 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及十进制/八进制/十六进制混淆 IP），并在 **`DialContext` 建连阶段逐跳锁定已验证公网 IP**，配合严格 `301/302/303/307/308` + 单 `Location` 头校验，彻底根除 DNS Rebinding 与 302 重定向 SSRF；
+  - `internal/shareurl.Resolve` 统一执行受控同平台短链展开（默认 3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅采纳单 `Location`、短链阶段零业务 Cookie 发送）；业务 Cookie（如 `KUAISHOU_COOKIE`、`XIAOHONGSHU_COOKIE` 等）经 `shareurl.AllowsCredentials` 严格隔离于 HTTPS 主域，绝不向短链域或非主域（如 `v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com`）泄漏。
 - **零缓冲 `Range/206` 流式防盗链代理**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配并跨 302 跳保持防盗链 `Referer`、完整支持 `Range` / `206 Partial Content` 视频进度条拖动、`HEAD` 探测与 `dl=1` 下载触发。
 - **严格 3.0 数据契约与 100% 新旧双轨路由**：所有解析响应由 `internal/contract` 强类型保障 [视频解析统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)（固定 16 个基础字段、结构化对象数组 `video_backup`、失败时 `data` 严格输出 `[]`、`Asia/Shanghai` 东八区时间）；同时提供现代 `/api/v1/*` REST 路由与全部原 `/api/*.php`、`/api/wyy.py`、`/Song_V1` 路径兼容别名，存量客户端零改造平滑升级。
 
@@ -93,9 +94,11 @@ short_videos/
 │       └── main.go                # 单二进制服务入口（装配日志、13 平台注册表、HTTP 服务与优雅停机）
 ├── internal/
 │   ├── contract/                  # 统一 JSON 格式 3.0 强类型契约、状态码归一化、东八区时间与大小格式化
-│   ├── ssrf/                      # net/netip 公网地址判定、混淆 IP 拦截、白名单加载与防重绑定 DialContext
-│   ├── httpx/                     # Keep-Alive 连接池、TLS 1.2+ 严格校验、LimitReader、302 提取与口令 URL 提取
-│   ├── registry/                  # 统一 Parser / Matcher 接口与进程内自动平台分发器
+│   ├── ssrf/                      # net/netip 公网地址判定、scheme-port 绑定、非法字符/混淆 IP 拦截与防重绑定 DialContext
+│   ├── httpx/                     # Keep-Alive 连接池、TLS 1.2+、32KiB 响应头上限、默认禁隐式 Proxy、单 Location 重定向与 URL 提取
+│   │   └── httpxtest/             #   离线单测域名透明重写辅助包（不进入生产二进制）
+│   ├── shareurl/                  # 13 平台精确主机白名单、凭据主域边界（AllowsCredentials）与受控同平台短链展开单一规则源
+│   ├── registry/                  # 统一 Parser / Matcher 接口、无裸词聚合分发与单平台前置域名闸门
 │   ├── proxy/                     # 零缓冲 403 防盗链流式代理（Range/206、HEAD 探测、多平台 auto Referer）
 │   ├── server/                    # 中间件链（Panic 恢复/slog/CORS/IP 限流/API Key）及新旧双轨路由挂载
 │   └── platforms/                 # 13 个独立平台解析实现与离线 httptest 回归单测
@@ -167,7 +170,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o d
 
 ### 3. 平台凭证环境变量（按需选配）
 
-单次请求也可通过请求头 `X-Platform-Cookie`（或豆包专属 `X-Tt-Token-Supplement`）及参数 `cookie` 临时覆盖：
+单次请求也可通过请求头 `X-Platform-Cookie`（或豆包专属 `X-Tt-Token-Supplement`）及参数 `cookie` 临时覆盖；所有业务 Cookie 均受 `internal/shareurl.AllowsCredentials` 严格约束，**短链展开阶段绝不发送业务 Cookie**，仅向经校验的 HTTPS 平台主域附带：
 
 | 环境变量 | 对应平台 | 说明 |
 | --- | --- | --- |

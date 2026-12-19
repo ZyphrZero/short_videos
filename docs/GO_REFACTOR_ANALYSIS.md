@@ -34,8 +34,8 @@
 4. **平台覆盖残缺与非标状态码**：未收录**抖音主页、豆包 AI、即梦 AI、网易云音乐** 4 个已有平台，也漏掉了快手短链域 `chenzhongtech.com`/`kwai.com` 与最右分享域 `xiaochuankeji.cn`；不支持平台时返回非标 `code: 201`（违反 3.0 规范状态码表）。
 
 #### Go 重构优化
-- **`internal/registry` 进程内零拷贝分发**：定义统一 `Parser` 接口（`Info() PlatformInfo` + `Parse(ctx, *ParseRequest) (*ParseResult, error)`）与可选 `Matcher` 细粒度匹配接口，消除自回环 HTTP 调用与全部 `Host` 头攻击面。
-- **基于已提取 URL Host/Path 的精准识别**：先由 `httpx.ExtractURL` 在 ASCII 合法 URI 边界提取纯净 URL（自动剥离紧贴的中文字符与尾随标点），再针对 URL 的 `Hostname + Path` 两阶段匹配（先匹配如 `douyin.com/user/` 路径特征，再匹配域名），彻底杜绝分享文案正文关键词干扰；不支持平台严格返回 HTTP 200 + `{"code":400,"msg":"...","data":[]}`。
+- **`internal/shareurl` 单一域名规则源与 `internal/registry` 进程内零拷贝分发**：`internal/shareurl` 集中维护 13 平台精确主机白名单、短链主机/前缀规则与 HTTPS 凭据主域集合（彻底清除裸关键词子串匹配，排除 `weibocdn.com`/`toutiaocdn.com` 等媒体 CDN）；`internal/registry` 在进程内完成统一 `Parser`/`Matcher` 分发并在单平台入口 `ParsePlatform` 前置强制执行 `shareurl.ParseForPlatform`，未知或跨平台域名零网络请求直接返回 `400` 且不进入业务解析器。
+- **基于已提取 URL 精确主机的抗干扰识别与受控短链展开**：先由 `httpx.ExtractURL` 在 ASCII 合法 URI 边界提取纯净 URL，再由 `shareurl.MatchPlatform` 与 `Matcher` 精准分发（例如带 `?from=douyin` 的 B 站链接稳定路由到 `bilibili`）；短链展开统一收敛至 `shareurl.Resolve`（默认 3～4 跳上限、独立 5 秒超时预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送），非短链无合法作品路径零网络请求拒绝。
 
 ---
 
@@ -56,7 +56,8 @@
 
 #### Go 重构优化
 - **全链路逐跳 SSRF 防御（`internal/ssrf` + `internal/proxy`）**：
-  - 首跳及手动跟随 302 的**每一跳**均执行 `guard.ValidateURL`（仅允许 `http/https` 与 `80/443` 端口，拦截 `file://`、用户信息段 `user@host`、保留本地名及十进制/八进制/十六进制混淆 IP，支持通过环境变量加载 `download_whitelist.txt` 域名白名单）；
+  - 首跳及手动跟随 302 的**每一跳**均执行 `guard.ValidateURL`（上限 `MaxURLLength = 8192`、拒绝空格/控制字符/反斜杠、默认 `{80, 443}` 时强制 `http:80`/`https:443` scheme-port 一致性，拦截 `file://`、用户信息段 `user@host`、保留本地名及十进制/八进制/十六进制混淆 IP，支持通过环境变量加载 `download_whitelist.txt` 域名白名单）；
+  - 默认 `http.Transport` 显式设 `Proxy: nil`（禁用隐式 `HTTP_PROXY` 环境变量防止绕过 `ssrf.Guard`）与 `MaxResponseHeaderBytes: 32 << 10`；手动重定向严格仅跟随 `301/302/303/307/308` 且拒绝多 `Location` 头；
   - 底层 `Transport.DialContext` 绑定 `guard.DialContext`，基于 `net/netip` 同时校验 IPv4 / IPv6 / `Unmap()` 后的 IPv4-mapped IPv6（拦截 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`100.64.0.0/10`、`::1`、`fe80::/10`、`fc00::/7`、`64:ff9b::/96`、`2002::/16` 等全部保留段），并将 TCP 连接直接锁定至已校验公网 IP，彻底杜绝 DNS Rebinding。
 - **跨跳 Referer 保持 + `type=auto` 多平台自动识别**：手动跟随最多 10 跳重定向并在每一跳重注防盗链 `Referer`；支持 `type=douyin|weibo|bilibili|xiaohongshu|kuaishou|toutiao|pipixia|zuiyou|netease|auto`，`auto` 模式按 CDN 域名自动匹配正确 `Referer`。
 - **零缓冲流式转发、`Range` / `206`、单次请求直出与 `HEAD` / `dl=1` 支持**：直接从上游首包响应头识别媒体类型（消除额外预探测 `HEAD` 往返），完整透传 `Range`/`If-Range` 与 `206 Partial Content`/`Content-Range`/`Accept-Ranges`；上游 4xx/5xx 时在写响应头前干净返回标准 JSON 错误；拷贝层采用 `sync.Pool` 32KiB 缓冲零内存堆积流式传输。
@@ -136,13 +137,16 @@
 flowchart TD
     Client["客户端 (GET / POST JSON / Form / Text)"] --> MW["internal/server 中间件链\nPanic Recovery -> Structured slog -> CORS (OPTIONS 204) -> IP Token Bucket 限流 -> X-API-Key 可选鉴权"]
     MW --> Router["HTTP 路由层 (现代 /api/v1/* + 100% 原 PHP/Python 兼容路由)"]
-    Router -->|"聚合 / 单平台解析"| Reg["internal/registry\n进程内平台识别与统一 Parser 分发器"]
-    Router -->|"403 媒体直链代理"| Proxy["internal/proxy\n零缓冲流式转发 / Range 206 / HEAD / type=auto Referer"]
+    Router -->|"聚合 / 单平台解析"| Reg["internal/registry\n进程内平台识别与单平台前置域名闸门"]
+    Reg --> ShareURL["internal/shareurl\n13 平台精确主机白名单 / 凭据主域隔离 / 受控短链展开"]
+    Router -->|"403 媒体直链代理"| Proxy["internal/proxy\n零缓冲流式转发 / Range 206 / HEAD / type=auto Referer / Proxy=nil"]
     Reg --> P1["字节与 AI 生态\ndouyin / douyinhome / doubao / jimeng"]
     Reg --> P2["主流内容社区\nkuaishou / xiaohongshu / bilibili"]
     Reg --> P3["综合社区与音乐\nweibo / toutiao / pipixia / pipigx / zuiyou / netease"]
-    P1 & P2 & P3 --> HTTPX["internal/httpx\nKeep-Alive 连接池 / TLS 1.2+ 严格校验 / LimitReader 防 OOM / 302 提取"]
-    HTTPX --> SSRF["internal/ssrf\nnet/netip IPv4+IPv6 公网校验 / DialContext IP 锁定防 DNS Rebinding / 白名单"]
+    P1 & P2 & P3 --> ShareURL
+    ShareURL --> HTTPX["internal/httpx\nKeep-Alive 连接池 / TLS 1.2+ / 32KiB 响应头上限 / 默认 Proxy=nil / 逐跳 Guard"]
+    P1 & P2 & P3 --> HTTPX
+    HTTPX --> SSRF["internal/ssrf\nnet/netip IPv4+IPv6 公网校验 / scheme-port 绑定 / DialContext IP 锁定 / 白名单"]
     Proxy --> SSRF
     P1 & P2 & P3 --> Contract["internal/contract\n3.0 规范 16 固定字段 / 失败 data:[] / Asia/Shanghai 时间 / Size 格式化"]
 ```
@@ -151,12 +155,13 @@ flowchart TD
 
 - `cmd/shortvideos/main.go`：单二进制启动入口，读取环境变量配置，装配 13 个平台解析器、SSRF 防护器、流式代理与优雅停机（`SIGINT`/`SIGTERM`）HTTP 服务。
 - `internal/contract`：3.0 统一数据契约、错误码归一化、无 HTML 转义 JSON 编码器。
-- `internal/ssrf`：`net/netip` 公网地址判定、混淆 IP 拦截、`download_whitelist.txt` 加载器、防 DNS Rebinding `DialContext`。
-- `internal/httpx`：连接池客户端、防 OOM/Gzip 炸弹 `ReadResponseBody`、重定向提取、混杂文案 URL 提取与 UA 预设。
-- `internal/registry`：`Parser` / `Matcher` 统一接口、别名映射与 URL 域名/路径自动路由器。
-- `internal/proxy`：融合优化版防盗链媒体流式代理（支持 Base64/明文、多平台自动 Referer、`Range`/`206`、`HEAD`、`dl=1`）。
-- `internal/platforms/*`：13 个独立职责的平台解析子包及基于 `httptest.Server` 的离线回归测试套件。
-- `internal/server`：中间件链、新旧双轨路由挂载、统一参数解析与响应写回。
+- `internal/ssrf`：`net/netip` 公网地址判定、URL 长度/字符/scheme-port 绑定校验、混淆 IP 拦截、`download_whitelist.txt` 加载器、防 DNS Rebinding `DialContext`。
+- `internal/httpx`（及 `internal/httpx/httpxtest`）：连接池客户端、默认禁隐式环境变量代理（`Proxy: nil`）、32 KiB 响应头上限、防 OOM/Gzip 炸弹 `ReadResponseBody`、严格 301/302/303/307/308 单 `Location` 与防环重定向提取；`httpxtest` 提供离线测试透明域名重写辅助而不污染生产二进制。
+- `internal/shareurl`：13 平台精确主机白名单、凭据主域隔离判定（`AllowsCredentials`）与受控短链展开（`Resolve`）的单一规则源。
+- `internal/registry`：`Parser` / `Matcher` 统一接口、别名映射、无裸关键词精确路由与 `ParsePlatform` 单平台前置校验闸门。
+- `internal/proxy`：融合优化版防盗链媒体流式代理（`Proxy: nil`、32 KiB 响应头上限、单 `Location` 重定向、支持 Base64/明文、多平台自动 Referer、`Range`/`206`、`HEAD`、`dl=1`）。
+- `internal/platforms/*`：13 个独立职责的平台解析子包及基于 `httpxtest.NewHostRewriteClient` + 真实生产域名的离线回归测试套件。
+- `internal/server`：中间件链、新旧双轨路由挂载、统一参数解析、响应写回与全栈端到端安全回归套件。
 
 ---
 
@@ -187,4 +192,16 @@ flowchart TD
 7. **动态 `fallback_api` / `delivery_urls` 缺乏 SSRF 防护**：PHP 版直接对分享 JSON 中提取出的 URL 发起跟随重定向的 cURL 请求，无公网 IP 校验。Go 版所有出站连接统一受 `internal/ssrf.Guard` 保护，逐跳锁定公网 IP。
 8. **`size_label` 精度格式不一致 & 游客 `ttwid` 每请求重抓**：`DoubaoParser.php:2181` 使用 `rtrim(..., '0')` 将 `10.00MB` 截断为 `10MB`（Go 版统一由 `contract.FormatSize` 保持两位小数）；PHP 版 `$this->ttwid` 仅单请求有效且忽略 `Set-Cookie`（Go 版提供 30 分钟 TTL 并发安全内存缓存，同时读取 `Set-Cookie` 与页面内容）。
 9. **聚合路由遗漏与旧路径断代**：上游 `37372ca` 仍未将 `doubao` 加入 `api/sv.php`，且直接物理删除了 `api/doubao/video/api.php` 与 `api/doubao/duihua/duihua.php`。Go 版不仅在 `/api/v1/parse` 与 `/api/sv.php` 原生支持豆包自动识别、在 `/api/v1/proxy` 支持 `doubao`/`doubaocdn` 自动 `Referer`，同时挂载新版 `/api/doubao/api.php` 并向下兼容保留两条旧路径别名，实现零断代升级。
+
+---
+
+## 六、上游 PR #33 精华吸收与全链路安全加固闭环
+
+在保持 13 平台全部解析能力与新旧双轨路由兼容的基础上，本次吸收上游 PR #33 的路由/短链安全治理思路并落地更纵深的 Go 工程加固：
+
+1. **单一规则源 `internal/shareurl` 与无裸关键词路由**：集中维护全部 13 个平台的精确主机/短链白名单，彻底删除 `registry` 中的裸关键词子串匹配（清除 `bilibili`/`b23`/`xhs`/`kuaishou`/`jimeng` 等裸词并剔除 `weibocdn.com`/`toutiaocdn.com` 等媒体 CDN），`registry.ParsePlatform` 统一前置拦截未知或跨平台域名，零出站请求返回 `400`。
+2. **受控同平台短链展开（`shareurl.Resolve`）**：全部 13 平台短链统一经 `shareurl.Resolve` 展开（仅对已登记短链域/前缀发 GET、3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包 `UnwrapRedirect` 二次校验、严格 `301/302/303/307/308` 与单 `Location` 头、短链阶段零业务 Cookie）；非短链无合法作品路径零请求直接拒绝，并清理所有平台生产代码中的 `127.0.0.1`/`localhost` 测试后门及 B 站 2 MiB 盲目 HTML 兜底。
+3. **业务 Cookie 主域严格隔离**：新增 `shareurl.AllowsCredentials(platform, rawURL)`（强制 HTTPS + 精确凭据主域）；快手 `KUAISHOU_COOKIE` 严禁发往 `v.kuaishou.com` 与 `v.m.chenzhongtech.com`（仅携带匿名重定向会话 Cookie），小红书 `XIAOHONGSHU_COOKIE` 严禁发往 `xhslink.*` 与 `xhs.com`，仅在命中主域时发送。
+4. **底层网络与代理安全基线（`ssrf`/`httpx`/`proxy`）**：`ssrf.ValidateURL` 增加 `MaxURLLength = 8192`、空格/控制字符/反斜杠拦截与默认 `http:80`/`https:443` scheme-port 一致性校验；带 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`（防止 `HTTP_PROXY` 环境变量绕过 `Guard.DialContext`）及 `MaxResponseHeaderBytes: 32 << 10`，`Do`/`DoNoRedirect`/`CheckRedirect` 逐跳执行 URL 校验。
+5. **平台边界精修与离线全栈回归**：修正 `pipigx` 传 URL 时的验域与 URL 内外 `pid`/`mid` 优先级，锚定多平台路径正则并校验 `Path == EscapedPath()`，完整保留网易云 `#/song?id=...` 的 `#fragment` 语义；新增独立测试辅助包 `internal/httpx/httpxtest` 将全部 13 个平台离线测试统一迁移至真实生产域名，并在 `internal/server/security_regression_test.go` 建立端到端全栈安全回归覆盖。
 

@@ -1,427 +1,199 @@
 <div align="center">
-  <img width="100px" alt="logo" src="img/icon.png"/>
-  <h1>Short Video Watermark Removal & Parsing API</h1>
-  <p><em>Multi-platform parsing · Cookie-free · Watermark-free direct links · Ready to deploy</em></p>
-  <div>
-    <a href="https://github.com/jiuhunwl/short_videos/blob/main/LICENSE">
-      <img src="https://img.shields.io/github/license/jiuhunwl/short_videos" alt="License" />
-    </a>
-    <a href="https://php.net">
-      <img src="https://img.shields.io/badge/PHP-8.0%2B-777BB4?style=flat&logo=php&logoColor=white" alt="PHP Version" />
-    </a>
-    <a href="https://github.com/jiuhunwl/short_videos">
-      <img src="https://img.shields.io/github/stars/jiuhunwl/short_videos?style=social" alt="GitHub Stars" />
-    </a>
-  </div>
-  <br/>
+  <h1>Short Video & Multimedia Watermark Removal Parsing Service (Go Edition)</h1>
+  <p><em>Pure Go 1.27 Stdlib · Zero External Dependencies · 13-Platform In-Process Aggregation · Unified JSON Format 3.0</em></p>
   <p>
-    <a href="#-about">About</a> •
-    <a href="#-recent-updates">Recent Updates</a> •
-    <a href="#-important-notice">Important Notice</a> •
-    <a href="#-features">Features</a> •
+    <a href="./LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
+    </a>
+    <a href="https://go.dev/">
+      <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" />
+    </a>
+    <a href="./go.mod">
+      <img src="https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-brightgreen" alt="Zero Dependencies" />
+    </a>
+    <a href="./docs/Unified-Video-Parsing-JSON-Format-3.0.md">
+      <img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" />
+    </a>
+  </p>
+  <p>
+    <a href="#-about--key-features">Features</a> •
+    <a href="#-important-notice">Notice</a> •
     <a href="#-supported-platforms">Platforms</a> •
     <a href="#-project-structure">Structure</a> •
-    <a href="#-installation">Installation</a> •
-    <a href="#-usage">Usage</a> •
-    <a href="#-api-reference">API Reference</a> •
+    <a href="#-build-deployment--configuration">Build &amp; Config</a> •
+    <a href="#-quick-usage--v30-response-example">Usage</a> •
     <a href="#-ecosystem">Ecosystem</a> •
-    <a href="#-contributing">Contributing</a> •
-    <a href="#-contact">Contact</a>
+    <a href="#-license">License</a>
   </p>
 </div>
 
-<div align="center">
-  <p><small>Sponsored Advertisement</small></p>
-  <a href="https://www.hncloud.com/" target="_blank" rel="noopener noreferrer">
-    <img src="img/hncloud_ad.jpg" alt="Hncloud - Visit Official Website" width="728" />
-  </a>
-  <p><a href="https://www.hncloud.com/" target="_blank" rel="noopener noreferrer">Hncloud | Visit Official Website →</a></p>
-</div>
-
 ---
 
-## 🎯 About
+## 🎯 About & Key Features
 
-This tool parses share links from major short video platforms and returns watermark-free direct links with full metadata:
+Rebuilt and security-hardened in **pure Go 1.27 standard library** based on [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos), this service consolidates all 13 multimedia parsing platforms and the anti-hotlink streaming proxy into a **zero-dependency single native binary** returning watermark-free videos, original image galleries, Live Photos, AI-generated originals, and high-quality audio metadata.
 
-- **Watermark-free video / image-gallery / live-photo direct links** (Douyin supports original-quality `original` parsing)
-- **Original images** from galleries and image+video pairs for Live Photos
-- Cover images, author info, background music, duration, publish time and more
-- Douyin work statistics: play count, likes, comments, shares, collects (`extra.statistics`)
-- Doubao AI: chat original images, chat-generated videos and video share links in watermark-free original quality (`quality=original`)
-- All responses are returned in structured JSON format for easy integration
+### ✨ Architectural & Security Highlights
 
-> Douyin parsing uses a **cookie-free detail API** — no login, no cookie extraction required. Videos, galleries and live photos are all supported.
+- **Zero-Dependency Single Binary**: Zero third-party modules in `go.mod`, statically buildable with `CGO_ENABLED=0` for Linux / Windows / macOS / `scratch` containers; includes stdlib-only **NetEase Cloud Music `eapi` (MD5 + AES-128-ECB)** and **Doubao AI `fplay` + `qAAB` (SHA-512 + AES-128-CBC)** cryptography.
+- **13-Platform In-Process Aggregation & Single Authoritative Allowlist**: `internal/shareurl` defines exact host and short-link allowlists for all 13 platforms (no bare-keyword substring matching, media CDNs such as `weibocdn.com`/`toutiaocdn.com` excluded). `internal/registry` extracts URLs from mixed share copywriting, dispatches in-process with zero self-loopback HTTP overhead, and enforces pre-flight host validation on both aggregate and single-platform routes (unknown or cross-platform hosts fail fast with `400` and zero outbound requests).
+- **Controlled Short-Link Expansion & Primary-Domain Credential Isolation**: All 13 platforms expand registered short links exclusively through `internal/shareurl.Resolve` (3–4 hop cap, independent 5s timeout budget, redirect-loop detection, per-hop same-platform & unwrapped-redirect re-validation, strict `301/302/303/307/308` with single `Location` enforcement, and zero business cookies on short hops). Business cookies (e.g. `KUAISHOU_COOKIE`, `XIAOHONGSHU_COOKIE`) are gated by `shareurl.AllowsCredentials` and sent only to verified HTTPS primary platform domains—never to short hosts or non-primary hosts (`v.m.chenzhongtech.com`, `xhslink.*`, `xhs.com`).
+- **Defense-in-Depth Network & SSRF Protection**:
+  - Strict **TLS 1.2+ verification** (`InsecureSkipVerify: false`), **32 KiB response header limit**, and `io.LimitReader` response body caps (including post-gzip decompression) prevent OOM and gzip bombs.
+  - Default `httpx` (with `ssrf.Guard`) and `proxy` transports explicitly set `Proxy: nil`, preventing implicit `HTTP_PROXY`/`HTTPS_PROXY` environment variables from bypassing `ssrf.Guard.DialContext`.
+  - `internal/ssrf` enforces URL length (`<= 8192`), rejects spaces/control bytes/backslashes, locks default scheme-port bindings (`http:80`/`https:443`), blocks private/loopback/link-local/CGNAT/IMDS/obfuscated IPs across IPv4, IPv6, and IPv4-mapped IPv6, and pins verified public IPs at `DialContext` time to eliminate DNS rebinding and redirect SSRF.
+- **Zero-Buffering `Range/206` Anti-Hotlink Media Proxy**: `internal/proxy` supports plain `url` and Base64 `proxyurl`, `type=auto` per-platform `Referer` matching preserved across manual redirects, `Range`/`206 Partial Content` seeking, `HEAD` probing, and `dl=1` attachment downloads.
+- **Strict JSON 3.0 Contract & Dual-Track Routes**: `internal/contract` guarantees [Unified Video Parsing JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) (16 fixed fields, structured `video_backup` objects, `data: []` on errors, `Asia/Shanghai` timestamps) while serving both modern `/api/v1/*` endpoints and 100%-compatible legacy `/api/*.php`, `/api/wyy.py`, and `/Song_V1` aliases.
 
----
-
-## 🆕 Recent Updates
-
-### Douyin Play Count Statistics
-
-- The detail API now picks `aid` by content type: videos prefer `aid=392139` (returns the real `play_count`), while galleries/live photos fall back to `aid=6383` (keeps gallery originals and live-photo data complete).
-- Parsing results now include `data.extra.statistics` with `play_count`, `digg_count`, `comment_count`, `share_count`, `collect_count`, returned when available upstream.
-- Both the PHP edition and the Cloudflare Workers edition are updated.
-
-### Doubao Original-Quality Integration
-
-- The Doubao directory is consolidated into one entry + one implementation: `api/doubao/api.php` + `api/doubao/DoubaoParser.php`; see [api/doubao/README.md](api/doubao/README.md) for the flow diagram.
-- Supports conversation share links / `share_id` / direct video share links, automatically routing to the `alice`, `snapshot` and `im` share APIs.
-- Chat original images: extracts watermark-free originals such as `image_ori_raw`, deduplicated and ranked by template score.
-- Original video: only uses the `fplay + parameter rewrite (force_fids=original) + qAAB decryption` path, accepts only `quality=original`, and re-checks watermark markers after decryption — watermarked URLs are never returned.
-- Uses `fallback_api` directly when present in share data; direct video share links require either Cookie or `x-tt-token-supplement` in `api.php`.
+> 📘 **Additional Documentation**:
+> - API Data Contract: [docs/Unified-Video-Parsing-JSON-Format-3.0.md](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) ([中文](./docs/视频解析统一JSON格式3.0.md))
+> - Deployment & Operations Guide (Chinese): [docs/GO_USAGE.md](./docs/GO_USAGE.md)
+> - Audit & Go Refactoring Report (Chinese): [docs/GO_REFACTOR_ANALYSIS.md](./docs/GO_REFACTOR_ANALYSIS.md)
 
 ---
 
 ## 📢 Important Notice
 
-This project is open-source software under the MIT License. Any individual or organization may use, modify, and
-distribute the source code in compliance with the license terms and applicable laws and regulations.
+This project is open-source software under the [MIT License](./LICENSE). It is provided for technical research, architecture demonstration, and testing purposes only, and **must not be used for any illegal activity**.
 
-This project is provided for technical research and API demonstration purposes only. **The code is for learning,
-communication, and technical testing only, and must not be used for any illegal activities.**
-
-All rights and interests related to parsed content (including but not limited to videos, image collections, music,
-and other media assets) belong to the original platforms and rightful owners/authors.
-
-Users are solely responsible for obtaining necessary permissions and ensuring lawful, compliant, and reasonable use
-of any parsed content. Any direct or indirect consequences arising from the use of this project shall be borne by the
-user.
-
-If any rights holder believes there is infringement or improper use, please contact us and we will cooperate promptly.
-
----
-
-## ✨ Features
-
-- **Multi-Platform Support**: Douyin / Kuaishou / Xiaohongshu / Bilibili / Weibo / Toutiao and more
-- **Cookie-Free Parsing**: Douyin videos, galleries and live photos require no login or cookies
-- **Original Quality**: Douyin resolves original quality via vid 302 redirect (`quality=original`) with automatic bitrate fallback
-- **Work Statistics**: Douyin videos output `extra.statistics` (play count / likes / comments / shares / collects); videos use `aid=392139`, galleries/live photos use `aid=6383`
-- **Doubao Original Quality**: chat original images + watermark-free original videos (`quality=original`) via fplay parameter rewrite + qAAB decryption; watermarked URLs are never returned
-- **Normalized Direct URLs**: Douyin video URLs are automatically given `mime_type=video_mp4` (never duplicated) so players and downloaders recognize the payload as MP4
-- **All Content Types**: Videos, image galleries and live photos share one unified response contract
-- **Dual Runtime**: PHP API + Cloudflare Workers edition (Douyin) — pick whichever fits your deployment
-- **Aggregated Entry**: `api/sv.php` single aggregate endpoint — auto-detects the platform and dispatches to the matching per-platform API
-- **Zero-Dependency Deployment**: Pure PHP, no Composer required — upload and run
+All copyrights and neighboring rights to parsed videos, images, Live Photos, music, and AI-generated media belong to their original platforms and rights holders. Users are solely responsible for ensuring lawful and authorized usage.
 
 ---
 
 ## 🌐 Supported Platforms
 
-> Douyin content parsing ships as **two integrated editions only** — the PHP API and the Cloudflare Workers edition (videos / galleries / live photos behind one entry). Home-feed batch parsing is a separate API that requires a login cookie.
+> Except for **Douyin Home Feed (`douyinhome`)**, all **12 other platforms work cookie-free out of the box**. Optional credentials are injected strictly via environment variables or request headers—zero hardcoded secrets in source code.
 
-| Platform | API File | Features | Login | Status |
-|----------|----------|----------|:---:|:---:|
-| **Douyin** Video/Gallery/Live Photo | `api/douyin/douyin.php` | Original-quality direct link, gallery original images, Live Photo, BGM, multi-gear backup links, work statistics (play count etc.) | Cookie-free | ✅ Active |
-| **Douyin** Cloudflare Workers Edition | `api/douyin-cloudflare workers/workers.js` | Original-quality direct link, gallery original images, Live Photo, BGM, multi-gear backup links, work statistics (play count etc.) | Cookie-free | ✅ Active |
-| **Douyin Home Feed** Batch Parsing | `api/douyin-home/home.php` | Batch home-feed list (feed API) | Login cookie required | ✅ Active |
-| **Kuaishou** | `api/kuaishou/ksjx.php` | Video/image direct links, cover, author info | Cookie-free | ✅ Active |
-| **Xiaohongshu** (Little Red Book) | `api/xiaohongshu/xhsjx.php` | Watermark-free video, gallery original images, Live Photo | Cookie-free | ✅ Active |
-| **Bilibili** | `api/bilibili/bilibili.php` | Video direct link, multi-part (P) list, duration, cover | Cookie-free | ✅ Active |
-| **Weibo** (Interface Version) | `api/weibo.php` | Multi-quality selection, backup links, engagement stats, cover | Cookie-free | ✅ Active |
-| **Weibo** (Spider Version) | `api/weibo_v.php` | Video direct link, cover | Cookie-free | ✅ Active |
-| **Toutiao** | `api/toutiao.php` | Watermark-free video, BGM, cover | Cookie-free | ✅ Active |
-| **Pipigx** (Pipi Comedy) | `api/pipigx.php` | Watermark-free video, cover | Cookie-free | ✅ Active |
-| **Pipixia** (Pipi Shrimp) | `api/ppxia.php` | Watermark-free video, gallery images, cover, author info | Cookie-free | ✅ Active |
-| **Zuiyou** | `api/zuiyou.php` | Watermark-free video, cover, author info | Cookie-free | ✅ Active |
-| **NetEase Cloud Music** | `api/wyy.py` (Python/Flask) | Song direct-link parsing | Cookie-free | ✅ Active |
-| **Doubao AI** Video/Chat Images | `api/doubao/api.php` | Chat original images, watermark-free original videos (`quality=original`); direct video shares need Cookie or `x-tt-token-supplement` | Optional credential | ✅ Active |
-| **Jimeng AI** Video | `api/jimengai/index.php` | Watermark-free AI-generated video links | Cookie-free | ✅ Active |
-
-> If a direct video link returns **HTTP 403** (hotlink protection), proxy it through `api/svproxyurl.php` (PHP) or `cf_sv_proxy/worker.js` (Cloudflare Workers) — for the latter, see [cf_sv_proxy/README.md](cf_sv_proxy/README.md) for deployment and API docs.
+| Platform | Modern REST Route | Legacy Compatible Paths | Media Types & Highlights | Credential |
+| --- | --- | --- | --- | :---: |
+| **Douyin** | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` | `video` / `image` / `live`: original-quality 302 probe, dual-`aid` play-count `extra.statistics`, SSR fallback | Cookie-free |
+| **Douyin Home** | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` | Paginated creator feed batch parsing with 3.0 items + `pagination` | `DOUYIN_COOKIE` required |
+| **Doubao AI** | `/api/v1/parse/doubao` | `/api/doubao/api.php`<br>`/api/doubao/video/api.php`<br>`/api/doubao/duihua/duihua.php` | `video` / `image`: chat original images, `fplay` + `qAAB` watermark-free `original` video decryption | Cookie-free for chat / optional `DOUBAO_COOKIE` or `DOUBAO_TOKEN_SUPPLEMENT` for direct video shares |
+| **Jimeng AI** | `/api/v1/parse/jimeng` | `/api/jimengai/index.php` | `video` / `image`: watermark-free AI videos & original image galleries | Cookie-free (optional `JIMENG_COOKIE`) |
+| **Kuaishou** | `/api/v1/parse/kuaishou` | `/api/kuaishou/ksjx.php` | `video` / `image`: primary-domain credential isolation, anonymous short-link session handoff | Cookie-free (optional `KUAISHOU_COOKIE`) |
+| **Xiaohongshu** | `/api/v1/parse/xiaohongshu` | `/api/xiaohongshu/xhsjx.php` | `video` / `image` / `live`: `xsec_token` preservation, watermark-free CDN images, Live Photo, credential isolation | Cookie-free (optional `XIAOHONGSHU_COOKIE`) |
+| **Bilibili** | `/api/v1/parse/bilibili` | `/api/bilibili/bilibili.php`<br>`/api/bilibili/index.php` | `video`: `b23.tv`/`bili2233.cn`/`bili.im`/`BV`/`av`, auto `buvid3` + `finger/spi` recovery, single-part `?p=N` fetch | Cookie-free (optional `BILIBILI_COOKIE`) |
+| **Weibo** | `/api/v1/parse/weibo` | `/api/weibo.php`<br>`/api/weibo_v.php` | `video` / `image` / `live`: multi-quality Component API + dynamic Sina Visitor fallback + mobile galleries/Live Photos | Cookie-free (optional `WEIBO_COOKIE`) |
+| **Toutiao** | `/api/v1/parse/toutiao` | `/api/toutiao.php` | `video` / `image`: Base64 `RENDER_DATA` multi-gear videos & image posts | Cookie-free (optional `TOUTIAO_COOKIE`) |
+| **Pipixia** | `/api/v1/parse/pipixia` | `/api/ppxia.php` | `video` / `image`: prefers `origin_video_download` watermark-free source | Cookie-free |
+| **Pipigx** | `/api/v1/parse/pipigx` | `/api/pipigx.php` | `video` / `image`: watermark-free videos & image posts | Cookie-free |
+| **Zuiyou** | `/api/v1/parse/zuiyou` | `/api/zuiyou.php` | `video` / `image`: supports `izuiyou.com` & `xiaochuankeji.cn` | Cookie-free |
+| **NetEase Cloud Music** | `/api/v1/parse/netease` | `/api/wyy.py`<br>`/api/wyy`<br>`/api/Song_V1`, `/Song_V1` | Audio parsing (3.0 envelope): stdlib `eapi` crypto, `#/song?id=` fragment preservation, 7 quality levels, 3-way concurrent fetch | Cookie-free (optional `NETEASE_COOKIE`) |
 
 ---
 
 ## 📦 Project Structure
 
-```
+```text
 short_videos/
-├── api/                            # Per-platform parsing APIs
-│   ├── douyin/                     # Douyin (cookie-free: video/gallery/live)
-│   │   ├── douyin.php              #   Entry point
-│   │   └── DouyinParser.php        #   Core parser (detail API + original quality 302)
-│   ├── douyin-cloudflare workers/     # Douyin Cloudflare Workers edition
-│   │   ├── workers.js              #   Worker script
-│   │   └── README.md               #   Deployment guide
-│   ├── douyin-home/                # Douyin home-feed batch parsing (login cookie required)
-│   │   ├── home.php                #   Entry point
-│   │   └── DouyinHomeParser.php    #   Home-feed parser
-│   ├── kuaishou/                   # Kuaishou
-│   ├── xiaohongshu/                # Xiaohongshu
-│   ├── bilibili/                   # Bilibili
-│   ├── doubao/                     # Doubao AI (unified: chat images / original video)
-│   │   ├── api.php                 #   Single entry (credential config)
-│   │   ├── DoubaoParser.php        #   Core parser (share data / fplay / qAAB decrypt)
-│   │   └── README.md               #   Flow diagram and docs
-│   ├── jimengai/                   # Jimeng AI video
-│   ├── weibo.php / weibo_v.php     # Weibo (interface / spider)
-│   ├── toutiao.php                 # Toutiao
-│   ├── pipigx.php / ppxia.php      # Pipigx / Pipixia
-│   ├── zuiyou.php                  # Zuiyou
-│   ├── sv.php                      # Aggregate parser (auto platform detection, dispatches to per-platform APIs)
-│   ├── wyy.py                      # NetEase Cloud Music (Python/Flask)
-│   └── svproxyurl.php              # 403 hotlink proxy
-├── cf_sv_proxy/                    # 403 proxy (Cloudflare Workers edition, see README inside)
-├── img/                            # Documentation assets
-├── docs/                           # Specifications
-│   ├── 视频解析统一JSON格式3.0.md    #   Unified JSON format spec (Chinese)
-│   └── Unified-Video-Parsing-JSON-Format-3.0.md   #   Same spec (English)
-├── README.md / README_EN.md        # Documentation
-└── LICENSE                         # MIT License
+├── cmd/shortvideos/main.go        # Single-binary entrypoint (config, 13 parsers, HTTP server, graceful shutdown)
+├── internal/
+│   ├── contract/                  # Unified JSON 3.0 contract, status normalization, Asia/Shanghai time, size formatting
+│   ├── ssrf/                      # net/netip public IP check, scheme-port lock, URL char/length guard, IP-pinned DialContext
+│   ├── httpx/                     # Pooled strict-TLS client, 32KiB header cap, Proxy=nil with Guard, redirect & URL helpers
+│   │   └── httpxtest/             #   Offline host-rewriting test helper (excluded from production builds)
+│   ├── shareurl/                  # Single source of truth: 13-platform exact host allowlists, AllowsCredentials, controlled Resolve
+│   ├── registry/                  # Parser/Matcher interfaces, exact dispatch without bare keywords, single-platform pre-gate
+│   ├── proxy/                     # Zero-buffering 403 anti-hotlink proxy (Range/206, HEAD, auto Referer, Proxy=nil)
+│   ├── server/                    # Middleware chain (recovery/slog/CORS/IP rate limit/API key) & dual-track HTTP routes
+│   └── platforms/                 # 13 isolated platform parser packages + offline httptest regression tests
+├── docs/                          # JSON 3.0 specs (ZH/EN), GO_USAGE.md, GO_REFACTOR_ANALYSIS.md
+├── download_whitelist.txt         # Optional CDN domain allowlist for media proxy
+├── go.mod                         # Go 1.27 module (zero third-party dependencies)
+└── LICENSE                        # MIT License
 ```
 
 ---
 
-## 📥 Installation
+## 🚀 Build, Deployment & Configuration
 
-### Requirements
+### 1. Build & Test
 
-| Item | Requirement |
-|------|-------------|
-| PHP | 8.0+ (curl & json extensions enabled) |
-| Web Server | Apache / Nginx |
-| Dependencies | None — no Composer needed |
-
-### 1. Download the Code
+Requires **Go 1.27+** only:
 
 ```bash
-git clone https://github.com/jiuhunwl/short_videos.git
-cd short_videos
+# Run static checks and offline unit/security tests
+go vet ./...
+go test -count=1 -race ./...
+
+# Run locally (listens on :8080 by default)
+go run ./cmd/shortvideos
+
+# Build a static production binary (Linux amd64 example)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/shortvideos ./cmd/shortvideos
 ```
 
-### 2. Deploy to Server
+### 2. Key Environment Variables
 
-Deploy the whole directory to your web root (or any subdirectory). No configuration needed.
-
-### 3. Douyin Workers Edition (Optional)
-
-To run Douyin parsing on Cloudflare Workers, see [api/douyin-cloudflare workers/README.md](api/douyin-cloudflare%20workers/README.md) and deploy `workers.js`.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LISTEN_ADDR` / `ADDR` | `:8080` | Full TCP bind address (takes precedence over `PORT`) |
+| `PORT` | `8080` | Listen port when `LISTEN_ADDR`/`ADDR` is unset |
+| `API_KEY` | empty (disabled) | Enables constant-time auth via `X-API-Key`, `Authorization: Bearer <KEY>`, or `?key=` |
+| `PARSE_TIMEOUT_SEC` | `25` | Per-request parse context timeout in seconds |
+| `PROXY_TIMEOUT_SEC` | `300` | Maximum streaming proxy transfer timeout in seconds |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | Per-IP token-bucket rate limit (`0` disables rate limiting) |
+| `TRUST_PROXY_HEADERS` | `false` | Set `true` only behind a trusted reverse proxy to read `X-Forwarded-For` / `X-Real-IP` |
+| `PROXY_WHITELIST_FILE` / `PROXY_ALLOWED_SUFFIXES` | empty | Optional proxy host allowlist file (e.g. `./download_whitelist.txt`) or comma-separated domain suffixes |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | Structured `slog` level (`debug`/`info`/`warn`/`error`) and format (`json`/`text`) |
+| `DOUYIN_COOKIE`, `DOUBAO_COOKIE`, `DOUBAO_TOKEN_SUPPLEMENT`, `BILIBILI_COOKIE`, `NETEASE_COOKIE`, `WEIBO_COOKIE`, `KUAISHOU_COOKIE`, `XIAOHONGSHU_COOKIE`, `TOUTIAO_COOKIE`, `JIMENG_COOKIE` | empty | Optional platform credentials (can also be overridden per request via `X-Platform-Cookie` / `X-Tt-Token-Supplement`); strictly gated by `shareurl.AllowsCredentials` |
 
 ---
 
-## 🚀 Usage
-
-### Basic Usage
-
-Access the API directly via URL with the share link (full share text supported):
-
-```plaintext
-https://your-server-domain/api/douyin/douyin.php?url=VIDEO_LINK
-```
-
-### Example Request
+## 📡 Quick Usage & v3.0 Response Example
 
 ```bash
-curl "https://api.bugpk.com/api/douyin/douyin.php?url=https://v.douyin.com/xxxx/"
+# Aggregate auto-dispatch (GET / POST JSON / Form / plain text; legacy /api/sv.php also supported)
+curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://v.douyin.com/xxxx/"}'
+
+# Single-platform endpoint (e.g. Bilibili episode 2)
+curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
+
+# Streaming anti-hotlink proxy with Range/206 support (legacy /api/svproxyurl.php also supported)
+curl -H "Range: bytes=0-1048575" -o chunk.mp4 \
+  "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Fv26-web.douyinvod.com%2Fxxx%2Fvideo.mp4&type=auto"
 ```
-
-> The Douyin API accepts full share texts with copywriting, e.g.:
-> `?url=7.79 Copy and open Douyin... https://v.douyin.com/xxxx/`
-
-### Aggregate Parsing (Auto Dispatch)
-
-Use the aggregate endpoint `api/sv.php` when you don't want to distinguish platforms — it auto-detects the platform and forwards to the matching per-platform API:
-
-```bash
-curl "https://your-server-domain/api/sv.php?url=https://v.douyin.com/xxxx/"
-```
-
-- Platform keywords and per-platform API paths are maintained in the config block at the top of `api/sv.php`. By default it calls the per-platform APIs deployed **on the same site**; change a path to a full URL to forward to another host;
-- Aggregate forwarding requires a concurrency-capable web server (Nginx/Apache + PHP-FPM both work). The built-in `php -S` server is single-process and blocks self-requests — use it only for debugging single-platform APIs.
-
-### Example Response
 
 ```json
 {
   "code": 200,
-  "msg": "Parsing successful",
+  "msg": "解析成功",
   "data": {
     "type": "video",
-    "title": "Video Title",
-    "desc": "Video description content",
-    "author": {
-      "name": "Author Name",
-      "id": "123456789",
-      "avatar": "https://example.com/avatar.jpg"
-    },
+    "title": "Sample Video Title",
+    "desc": "Sample Video Description",
+    "author": { "name": "Author", "id": "author_001", "avatar": "https://example.com/avatar.jpg" },
     "cover": "https://example.com/cover.jpg",
-    "url": "https://example.com/original_video.mp4",
+    "url": "https://example.com/original_video.mp4?mime_type=video_mp4",
     "quality": "original",
-    "duration": 80.01,
-    "size": 1823456,
-    "size_label": "1.74MB",
-    "create_time": 1766503530,
-    "publish_time": "2025-12-23 23:25:30",
-    "video_backup": [
-      "https://example.com/backup_1.mp4"
-    ],
+    "duration": 15.25,
+    "size": 10485760,
+    "size_label": "10.00MB",
+    "create_time": 1735660800,
+    "publish_time": "2025-01-01 00:00:00",
     "images": [],
     "live_photo": [],
-    "music": {
-      "title": "Music Title",
-      "author": "Music Author",
-      "url": "https://example.com/music.mp3",
-      "cover": "https://example.com/music_cover.jpg"
-    },
-    "extra": {
-      "statistics": {
-        "play_count": 3929887,
-        "digg_count": 312382,
-        "comment_count": 4070,
-        "share_count": 79996,
-        "collect_count": 19804
-      }
-    },
-    "video_id": "v0200fg10000xxxx"
+    "video_backup": [],
+    "music": { "title": "", "author": "", "url": "", "cover": "" },
+    "extra": { "aweme_id": "7345678901234567891" }
   }
 }
 ```
 
----
-
-## 📖 API Reference
-
-> 📘 The response data of every platform API follows a unified contract. See **[Unified Video Parsing JSON Format 3.0](docs/Unified-Video-Parsing-JSON-Format-3.0.md)** ([中文](docs/视频解析统一JSON格式3.0.md)) for the full field definitions and empty-value conventions.
-
-### Request Parameters
-
-| Parameter | Type   | Description                                                | Required |
-|-----------|--------|------------------------------------------------------------|:---:|
-| `url`     | String | Share link, or share text containing the link              | ✅ Yes    |
-
-### Response Format
-
-| Field                | Type         | Description                                                        |
-|----------------------|--------------|--------------------------------------------------------------------|
-| `code`               | Integer      | Business status code (`200` success, `400/404/500` failure)        |
-| `msg`                | String       | Response message (human-readable)                                  |
-| `data`               | Object/Array | Payload (empty array on failure)                                   |
-| `data.type`          | String       | Content type: `video` / `image` / `live` / `unknown`               |
-| `data.title`         | String       | Title (usually same as `desc`)                                     |
-| `data.desc`          | String       | Description text                                                   |
-| `data.author`        | Object       | Author info (`name` / `id` / `avatar`)                             |
-| `data.cover`         | String       | Cover image URL                                                    |
-| `data.url`           | String/Null  | Watermark-free direct URL (`type=video`); Douyin URLs carry `mime_type=video_mp4` |
-| `data.quality`       | String       | Quality: `original` for Douyin original, otherwise the bitrate gear|
-| `data.duration`      | Number/Null  | Duration in seconds (two decimals)                                 |
-| `data.size`          | Integer      | Main URL size in bytes (`0` when probe fails)                      |
-| `data.size_label`    | String       | Human-readable size (e.g. `1.74MB`)                                |
-| `data.create_time`   | Integer      | Publish timestamp in seconds                                       |
-| `data.publish_time`  | String       | Publish time (UTC+8, `Y-m-d H:i:s`)                                |
-| `data.video_backup`  | Array        | Backup video URL list (`type=video`)                               |
-| `data.video_id`      | String       | Video vid (`type=video`)                                           |
-| `data.images`        | Array        | Original image URL list (`type=image/live`)                        |
-| `data.live_photo`    | Array        | Live-photo list (`type=live`, each item has `image` and `video`)   |
-| `data.music`         | Object       | Background music (`title` / `author` / `url` / `cover`)            |
-| `data.extra`         | Object       | Extra info; Douyin videos include `statistics`                     |
-| `data.extra.statistics` | Object    | Douyin work statistics: `play_count`, `digg_count`, `comment_count`, `share_count`, `collect_count`, returned when available |
-
-### Status Codes
-
-| Code  | Description                     |
-|-------|---------------------------------|
-| `200` | Parsing successful              |
-| `400` | Invalid parameters / link       |
-| `404` | Content not found               |
-| `500` | Upstream request failed         |
+Failures strictly return `"data": []` (e.g. `{"code":400,"msg":"不支持您输入的链接平台","data":[]}`).
 
 ---
 
-## 🔗 Ecosystem: API Billing System
+## 🔗 Ecosystem
 
-This project's parsing APIs can be deployed alongside the open-source **bugpkapi** API billing system: short_videos supplies the watermark-free parsing backend, while bugpkapi handles API keys, plans, per-call billing, quotas and usage statistics.
-
-**How it links**: deploy this project as an upstream parsing service (`api/sv.php` aggregate entry or individual platform endpoints), configure those endpoints as parsing upstreams in the bugpkapi admin panel, and expose the billing gateway externally. Request and response payloads follow the [Unified Video Parsing JSON Format 3.0](docs/Unified-Video-Parsing-JSON-Format-3.0.md).
-
-**Related repositories** (docs and deployment guide: [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)):
-
-| Repository | Description | License |
-|------------|-------------|---------|
-| [bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) | Backend service: Go + Hertz + MySQL + Redis | AGPL-3.0 |
-| [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) | Frontend: Vue 3 + Vben Admin + Vite | MIT |
-| [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs) | Docs, architecture notes and deployment guide | CC BY 4.0 |
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit issues and pull requests.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+This service integrates directly as a high-performance parsing upstream for the open-source **bugpkapi** API billing gateway ([bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) / [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) / [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)) with full [JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) and legacy route compatibility.
 
 ---
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
----
-
-## 📮 Contact
-
-**Author**: JH-Ahua
-
-**Official Demo Website**: [https://api.bugpk.com/](https://api.bugpk.com/)
-
-**Feedback Email**: [admin@bugpk.com](mailto:admin@bugpk.com)
-
-**GitHub**: [https://github.com/jiuhunwl](https://github.com/jiuhunwl)
-
----
-
-## 💖 Sponsorship Support
-
-If you find this project helpful, please consider supporting our work:
-
-<div align="center">
-  <table style="border-collapse: collapse; margin: 30px auto;">
-    <tr>
-      <td style="padding: 0 30px; text-align: center;">
-        <img src="img/wechatpay.jpg" alt="WeChat Pay" width="200" style="display: block; margin: 0 auto;" />
-      </td>
-      <td style="padding: 0 30px; text-align: center;">
-        <img src="img/alipay.jpg" alt="Alipay" width="200" style="display: block; margin: 0 auto;" />
-      </td>
-    </tr>
-    <tr>
-      <td align="center" style="padding: 15px 0;">
-        <strong>WeChat Pay</strong>
-      </td>
-      <td align="center" style="padding: 15px 0;">
-        <strong>Alipay</strong>
-      </td>
-    </tr>
-  </table>
-  <p style="margin-top: 20px;"><strong>TRC20:</strong></p>
-  <p style="font-family: monospace; font-size: 1.1em; word-break: break-all; margin: 10px 0; font-weight: bold; padding: 0 20px;">TMgEhEBSmLjgMkv6vQwLyhkCRQXSDieuSK</p>
-  <p style="margin-top: 15px;"><small>Support TRC20 network, thank you for your support, we will continue to improve the project!</small></p>
-</div>
-
----
-
-## 🏆 Sponsor List
-
-Thanks to all of our generous sponsors for keeping this project going!
-
-**48 sponsors so far**
-
----
-
-## 🌟 Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=jiuhunwl/short_videos&type=date&legend=top-left)](https://star-history.dera.page/#jiuhunwl/short_videos&type=date&legend=top-left)
-
----
-
-<div align="center">
-  <p>⭐ If this project helps you, please give it a Star!</p>
-</div>
-
----
+Licensed under the **MIT License** — see [LICENSE](./LICENSE).
 
 *[中文](./README.md)*

@@ -9,11 +9,12 @@
 ## 一、核心特性与架构概览
 
 1. **零依赖单二进制部署**：将原仓库分散的 PHP 脚本、Cloudflare Workers 脚本及异构 Python/Flask 服务（网易云音乐 `wyy.py`）统一收敛为单个 Go 原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
-2. **进程内聚合路由**：`internal/registry` 直接在内存完成分享口令 URL 提取、域名/路径精准识别与接口调用，彻底消除原 `api/sv.php` 的本地 HTTP 自回环请求开销与 `Host` 头 SSRF 风险。
+2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 13 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除原 `api/sv.php` 的本地 HTTP 自回环请求开销与 `Host` 头 SSRF 风险。
 3. **100% 新旧双轨路由兼容**：同时提供现代 RESTful `/api/v1/*` 接口与全部原有 `/api/*.php`、`/api/wyy.py`、`/Song_V1` 路径别名，下游计费网关（如 `bugpkapi`）与存量客户端**零改代码平滑切换**。
-4. **纵深安全防护**：
-   - 上游请求全面启用 **TLS 1.2+ 严格证书校验** 与 `io.LimitReader` 响应体上限（防 OOM 与 Gzip 解压炸弹）；
-   - `internal/ssrf` 基于 `net/netip` 拦截 IPv4/IPv6/IPv4-mapped IPv6 回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及八进制/十六进制混淆地址，并在 `DialContext` 层**逐跳锁定已验证公网 IP** 彻底防御 DNS Rebinding 与 302 跳转 SSRF；
+4. **纵深安全防护与凭据隔离**：
+   - 上游请求全面启用 **TLS 1.2+ 严格证书校验**、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限（防 OOM 与 Gzip 解压炸弹）；带 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`，禁用隐式 `HTTP_PROXY` 环境变量以防绕过 SSRF Guard；
+   - `internal/ssrf` 校验 URL 长度（`<= 8192`）、空白/控制字符/反斜杠、默认 `http:80`/`https:443` scheme-port 一致性及 `net/netip` IPv4/IPv6/IPv4-mapped IPv6 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及八进制/十六进制/十进制混淆地址），并在 `DialContext` 层**逐跳锁定已验证公网 IP** 彻底防御 DNS Rebinding 与 302 跳转 SSRF；
+   - `internal/shareurl.Resolve` 统一受控展开已登记短链（3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送）；非短链无合法作品路径零网络请求拒绝；业务 Cookie 仅在命中 `shareurl.AllowsCredentials` 的 HTTPS 平台主域时发送（绝不发往 `v.kuaishou.com`、`v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com` 等非主域）；
    - 内置可选常量时间 `X-API-Key` 鉴权、按 IP 令牌桶限流（自动清理过期桶防内存泄漏）、CORS `OPTIONS -> 204` 预检、Panic 自动恢复与 `log/slog` 结构化日志。
 5. **融合增强版 403 流式代理**：融合 `api/svproxyurl.php` 与 `cf_sv_proxy/worker.js`，支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配 `Referer`、跨 302 跳保持 `Referer`、`Range` / `206 Partial Content` 拖动播放、`HEAD` 探测与 `dl=1` 下载触发。
 
@@ -24,9 +25,11 @@ short_videos/
 ├── cmd/shortvideos/           # 单二进制主程序入口（装配 13 平台、代理与优雅停机服务）
 ├── internal/
 │   ├── contract/              # 3.0 JSON 契约（16 固定基础字段、失败 data:[]、东八区时间、文件大小格式化）
-│   ├── ssrf/                  # net/netip 公网地址校验、混淆 IP 拦截、白名单加载、IP 锁定 DialContext
-│   ├── httpx/                 # Keep-Alive 连接池、严格 TLS、LimitReader、302 提取、混杂文案 URL 提取
-│   ├── registry/              # 统一 Parser / Matcher 接口与进程内平台分发器
+│   ├── ssrf/                  # net/netip 公网地址校验、scheme-port 绑定、非法字符/混淆 IP 拦截、IP 锁定 DialContext
+│   ├── httpx/                 # Keep-Alive 连接池、严格 TLS、32KiB 响应头上限、默认禁隐式 Proxy、单 Location 重定向与 URL 提取
+│   │   └── httpxtest/         #   离线测试域名透明重写辅助包（不引入生产二进制）
+│   ├── shareurl/              # 13 平台精确主机白名单、凭据主域边界（AllowsCredentials）与受控短链展开单一规则源
+│   ├── registry/              # 统一 Parser / Matcher 接口、无裸词聚合分发与单平台前置域名校验闸门
 │   ├── proxy/                 # 零缓冲流式 403 防盗链代理（支持 Range/206、HEAD、auto Referer）
 │   ├── server/                # HTTP 中间件链、现代 /api/v1/* 路由与传统 PHP/Python 兼容路由
 │   └── platforms/             # 13 大平台独立解析包（均配备离线 httptest 单元测试）
@@ -106,7 +109,7 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 
 ### 2. 平台可选 / 增强 Cookie 环境变量
 
-除 **`douyinhome`（抖音主页批量接口）** 因上游风控必须提供登录 Cookie 外，其余 **12 个平台均免 Cookie 开箱即用**；提供可选 Cookie 仅用于解锁更高画质或会员无损音质。此外，单次请求也可通过请求头 `X-Platform-Cookie` 或参数 `cookie` 临时覆盖。
+除 **`douyinhome`（抖音主页批量接口）** 因上游风控必须提供登录 Cookie 外，其余 **12 个平台均免 Cookie 开箱即用**；提供可选 Cookie 仅用于解锁更高画质或会员无损音质。此外，单次请求也可通过请求头 `X-Platform-Cookie` 或参数 `cookie` 临时覆盖。所有业务 Cookie 均由 `internal/shareurl.AllowsCredentials` 严格隔离，短链展开阶段绝不发送业务 Cookie，仅向经校验的 HTTPS 平台主域附带（例如快手仅限 `kuaishou.com`/`www.kuaishou.com`/`m.kuaishou.com`，绝不发往 `v.kuaishou.com` 或 `v.m.chenzhongtech.com`；小红书仅限 `xiaohongshu.com`/`www.xiaohongshu.com`/`m.xiaohongshu.com`，绝不发往 `xhslink.*` 或 `xhs.com`）。
 
 | 环境变量 | 适用平台 | 是否必填 | 用途说明 |
 | --- | --- | :---: | --- |
