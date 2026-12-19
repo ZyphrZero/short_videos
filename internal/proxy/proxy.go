@@ -100,16 +100,17 @@ func NewHandler(cfg Config) *Handler {
 	rt := cfg.Transport
 	if rt == nil {
 		rt = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           guard.DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          200,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 20 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			DisableCompression:    true, // Stream raw media bytes and preserve Content-Length/Range
+			Proxy:                  nil, // Never allow HTTP_PROXY env vars to bypass SSRF Guard DialContext
+			DialContext:            guard.DialContext,
+			ForceAttemptHTTP2:      true,
+			MaxIdleConns:           200,
+			MaxIdleConnsPerHost:    32,
+			IdleConnTimeout:        90 * time.Second,
+			TLSHandshakeTimeout:    10 * time.Second,
+			ResponseHeaderTimeout:  20 * time.Second,
+			ExpectContinueTimeout:  1 * time.Second,
+			MaxResponseHeaderBytes: 32 << 10,
+			DisableCompression:     true, // Stream raw media bytes and preserve Content-Length/Range
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
 			},
@@ -333,8 +334,17 @@ func (h *Handler) fetchWithManualRedirects(
 			return nil, current, err
 		}
 
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if httpx.IsRedirectStatus(resp.StatusCode) {
+			locs := resp.Header.Values("Location")
+			if len(locs) > 1 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				return nil, current, httpx.ErrMultipleLocations
+			}
+			loc := ""
+			if len(locs) == 1 {
+				loc = strings.TrimSpace(locs[0])
+			}
 			if loc == "" {
 				return resp, current, nil
 			}
@@ -343,6 +353,11 @@ func (h *Handler) fetchWithManualRedirects(
 
 			if hop == h.maxRedirects {
 				return nil, current, httpx.ErrTooManyRedirects
+			}
+			for i := 0; i < len(loc); i++ {
+				if loc[i] <= 0x20 || loc[i] == 0x7f || loc[i] == '\\' {
+					return nil, current, ssrf.ErrInvalidURL
+				}
 			}
 			nextURL, err := req.URL.Parse(loc)
 			if err != nil {

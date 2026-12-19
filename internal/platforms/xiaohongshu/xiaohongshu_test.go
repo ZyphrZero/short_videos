@@ -6,13 +6,16 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
-	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 func TestInfoAndHostNormalization(t *testing.T) {
@@ -22,10 +25,24 @@ func TestInfoAndHostNormalization(t *testing.T) {
 		t.Fatalf("expected Name=xiaohongshu, got %q", info.Name)
 	}
 
+	wantDomains := shareurl.PlatformHosts("xiaohongshu")
+	if !slices.Equal(info.Domains, wantDomains) {
+		t.Fatalf("Info().Domains = %v, want %v", info.Domains, wantDomains)
+	}
+	for _, forbidden := range []string{"xiaohongshu", "xhs"} {
+		if slices.Contains(info.Domains, forbidden) {
+			t.Fatalf("Info().Domains must not contain bare keyword %q: %v", forbidden, info.Domains)
+		}
+	}
+	if !slices.Contains(info.Domains, "xhslink.cn") {
+		t.Fatalf("Info().Domains must include xhslink.cn: %v", info.Domains)
+	}
+
 	reg := registry.New()
 	reg.MustRegister(p)
 	for _, sample := range []string{
 		"79 小红书分享 https://xhslink.com/a/AbCdEf123 复制本条信息打开小红书",
+		"https://xhslink.cn/a/CnShort99",
 		"https://www.xiaohongshu.com/explore/66112233445566778899aabb?xsec_token=abc",
 		"https://xhs.com/o/short99",
 	} {
@@ -34,13 +51,21 @@ func TestInfoAndHostNormalization(t *testing.T) {
 			t.Fatalf("Detect(%q) failed", sample)
 		}
 	}
-
-	if got := normalizeXHSHost("https://xhs.com/a/123?from=xhs.com"); got != "https://xhslink.com/a/123?from=xhs.com" {
-		t.Fatalf("unexpected xhs.com normalization: %q", got)
+	for _, badSample := range []string{
+		"https://fake-xhs-phishing.example.com/a/123",
+		"https://xiaohongshu.evil.com/explore/66112233445566778899aabb",
+	} {
+		if matched, _, ok := reg.Detect(badSample); ok && matched != nil {
+			t.Fatalf("Detect(%q) unexpectedly matched %q", badSample, matched.Info().Name)
+		}
 	}
-	untouched := "https://www.xiaohongshu.com/explore/66112233445566778899aabb?ref=myxhs.com"
-	if got := normalizeXHSHost(untouched); got != untouched {
-		t.Fatalf("normalizeXHSHost should not touch non-xhs.com hosts, got %q", got)
+
+	parsed, err := shareurl.ParseForPlatform("https://xhs.com/a/123?from=xhs.com", "xiaohongshu")
+	if err != nil {
+		t.Fatalf("ParseForPlatform(xhs.com) failed: %v", err)
+	}
+	if parsed.URL != "https://xhslink.com/a/123?from=xhs.com" {
+		t.Fatalf("unexpected xhs.com normalization: %q", parsed.URL)
 	}
 }
 
@@ -48,16 +73,16 @@ func TestParseVideoNoteAndLiteralUndefinedPreservation(t *testing.T) {
 	const noteID = "66112233445566778899aabb"
 	var loginGateHit atomic.Bool
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/a/shortvid":
-			// First hop carries noteID and xsec_token; if client blindly followed a subsequent redirect to /login, it would fail.
-			http.Redirect(w, r, srv.URL+"/explore/"+noteID+"?xsec_token=tok_secure_1&xsec_source=pc_share", http.StatusFound)
-		case "/login":
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "xhslink.com" && r.URL.Path == "/a/shortvid":
+			// First hop carries noteID and xsec_token; client must stop on note URL instead of chasing /login.
+			http.Redirect(w, r, "https://www.xiaohongshu.com/explore/"+noteID+"?xsec_token=tok_secure_1&xsec_source=pc_share", http.StatusFound)
+		case r.URL.Path == "/login":
 			loginGateHit.Store(true)
 			w.WriteHeader(http.StatusForbidden)
-		case "/explore/" + noteID:
+		case origHost == "www.xiaohongshu.com" && r.URL.Path == "/explore/"+noteID:
 			if r.URL.Query().Get("xsec_token") != "tok_secure_1" {
 				t.Errorf("expected xsec_token=tok_secure_1 to be preserved, got query=%q", r.URL.RawQuery)
 			}
@@ -127,9 +152,9 @@ window.__INITIAL_STATE__ = {
 	}))
 	defer srv.Close()
 
-	p := New(httpx.NewTestClient(srv.Client()))
+	p := New(httpxtest.NewHostRewriteClient(srv))
 	res, err := p.Parse(context.Background(), &registry.ParseRequest{
-		RawText: "小红书好文推荐 " + srv.URL + "/a/shortvid 快来看！",
+		RawText: "小红书好文推荐 https://xhslink.com/a/shortvid 快来看！",
 	})
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
@@ -166,7 +191,7 @@ window.__INITIAL_STATE__ = {
 	if len(m.Images) != 0 || len(m.LivePhoto) != 0 {
 		t.Fatalf("video type must have empty images & live_photo, got images=%v live=%v", m.Images, m.LivePhoto)
 	}
-	// Per 3.0 section 1: video_backup must be a slice of structured VideoBackupItem objects!
+	// Per 3.0 section 1: video_backup must be a slice of structured VideoBackupItem objects.
 	if len(m.VideoBackup) != 3 {
 		t.Fatalf("expected 3 structured video_backup items (h265 + h265 backup + h264), got %d", len(m.VideoBackup))
 	}
@@ -197,14 +222,11 @@ window.__INITIAL_STATE__ = {
 	}
 }
 
-func TestParseImageAtlasAndLivePhoto(t *testing.T) {
+func TestParseImageAtlasLivePhotoProfilePathAndExplicitID(t *testing.T) {
 	const atlasID = "66223344556677889900ccdd"
 	const liveID = "66334455667788990011eeff"
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/explore/" + atlasID:
-			_, _ = w.Write([]byte(`<script>window.__INITIAL_STATE__ = {
+	atlasHTML := `<script>window.__INITIAL_STATE__ = {
   "noteData": {
     "data": {
       "noteData": {
@@ -222,7 +244,16 @@ func TestParseImageAtlasAndLivePhoto(t *testing.T) {
       }
     }
   }
-};</script>`))
+};</script>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "www.xiaohongshu.com" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/explore/" + atlasID, "/user/profile/5f0011223344556677889900/" + atlasID:
+			_, _ = w.Write([]byte(atlasHTML))
 		case "/explore/" + liveID:
 			_, _ = w.Write([]byte(`<script>window.__INITIAL_STATE__ = {
   "note": {
@@ -259,10 +290,10 @@ func TestParseImageAtlasAndLivePhoto(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := New(httpx.NewTestClient(srv.Client()))
+	p := New(httpxtest.NewHostRewriteClient(srv))
 
 	t.Run("image atlas de-watermarking", func(t *testing.T) {
-		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/explore/" + atlasID})
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/" + atlasID})
 		if err != nil {
 			t.Fatalf("atlas parse failed: %v", err)
 		}
@@ -285,8 +316,24 @@ func TestParseImageAtlasAndLivePhoto(t *testing.T) {
 		}
 	})
 
+	t.Run("user profile note path supported", func(t *testing.T) {
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{
+			URL: "https://www.xiaohongshu.com/user/profile/5f0011223344556677889900/" + atlasID,
+		})
+		if err != nil || res.Media == nil || res.Media.Type != contract.MediaTypeImage {
+			t.Fatalf("profile note path parse failed: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("explicit bare note ID without URL", func(t *testing.T) {
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{ID: atlasID})
+		if err != nil || res.Media == nil || len(res.Media.Images) != 3 {
+			t.Fatalf("explicit ID parse failed: res=%+v err=%v", res, err)
+		}
+	})
+
 	t.Run("live photo pairing and 3.0 type=live", func(t *testing.T) {
-		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/explore/" + liveID})
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/" + liveID})
 		if err != nil {
 			t.Fatalf("live photo parse failed: %v", err)
 		}
@@ -315,8 +362,18 @@ func TestFallbackDiscoveryTokenRetryAndGluedURL(t *testing.T) {
 		t.Fatalf("unexpected glued URL cleaning result: %q", cleaned)
 	}
 
+	// Verify buildDiscoveryURL always targets production https://www.xiaohongshu.com (no localhost backdoor).
 	const noteID = "66445566778899001122aabb"
+	if got := buildDiscoveryURL(noteID, "tok1"); !strings.HasPrefix(got, "https://www.xiaohongshu.com/discovery/item/"+noteID+"?") {
+		t.Fatalf("unexpected buildDiscoveryURL: %q", got)
+	}
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "www.xiaohongshu.com" ||
+			r.Header.Get(httpxtest.HeaderOriginalScheme) != "https" {
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/item/" + noteID:
 			// Return shell page without __INITIAL_STATE__ but containing xsec_token at end of URL (no trailing '&').
@@ -340,8 +397,8 @@ func TestFallbackDiscoveryTokenRetryAndGluedURL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := New(httpx.NewTestClient(srv.Client()))
-	res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/item/" + noteID})
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.xiaohongshu.com/item/" + noteID})
 	if err != nil {
 		t.Fatalf("discovery fallback failed: %v", err)
 	}
@@ -351,19 +408,23 @@ func TestFallbackDiscoveryTokenRetryAndGluedURL(t *testing.T) {
 }
 
 func TestErrorBoundaries(t *testing.T) {
+	var aboutHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/explore/665555555555555555555555":
 			_, _ = w.Write([]byte(`<html><body>note deleted</body></html>`))
 		case "/explore/669999999999999999999999":
 			w.WriteHeader(http.StatusTooManyRequests)
-		default:
+		case "/about":
+			aboutHits.Add(1)
 			_, _ = w.Write([]byte(`<html>no note id</html>`))
+		default:
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	p := New(httpx.NewTestClient(srv.Client()))
+	p := New(httpxtest.NewHostRewriteClient(srv))
 
 	cases := []struct {
 		name     string
@@ -371,9 +432,9 @@ func TestErrorBoundaries(t *testing.T) {
 		wantCode int
 	}{
 		{"empty input", &registry.ParseRequest{}, contract.CodeBadRequest},
-		{"url without note id", &registry.ParseRequest{URL: srv.URL + "/about"}, contract.CodeBadRequest},
-		{"missing note 404", &registry.ParseRequest{URL: srv.URL + "/explore/665555555555555555555555"}, contract.CodeNotFound},
-		{"rate limited 429", &registry.ParseRequest{URL: srv.URL + "/explore/669999999999999999999999"}, contract.CodeTooManyRequests},
+		{"url without note id", &registry.ParseRequest{URL: "https://www.xiaohongshu.com/about"}, contract.CodeBadRequest},
+		{"missing note 404", &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/665555555555555555555555"}, contract.CodeNotFound},
+		{"rate limited 429", &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/669999999999999999999999"}, contract.CodeTooManyRequests},
 	}
 
 	for _, tc := range cases {
@@ -391,5 +452,206 @@ func TestErrorBoundaries(t *testing.T) {
 				t.Fatalf("expected data:[] on error, got %s", string(wire))
 			}
 		})
+	}
+	if aboutHits.Load() != 0 {
+		t.Errorf("non-note /about path must trigger 0 outbound requests, got %d", aboutHits.Load())
+	}
+}
+
+func TestSecurityHardeningAndCookieIsolation(t *testing.T) {
+	const noteID = "667788990011223344556677"
+	const envSecret = "web_session=topsecret_env_cookie; a1=env_a1"
+
+	t.Setenv("XIAOHONGSHU_COOKIE", envSecret)
+
+	var totalHits atomic.Int32
+	var evilHits atomic.Int32
+	var loginHits atomic.Int32
+	var shortCookieLeaks atomic.Int32
+	var mainCookieMatched atomic.Int32
+
+	noteHTML := `<script>window.__INITIAL_STATE__ = {
+  "noteData": {"data": {"noteData": {
+    "noteId": "` + noteID + `",
+    "type": "video",
+    "title": "安全隔离验证",
+    "video": {"consumer": {"originVideoKey": "consumer/safe.mp4"}}
+  }}}
+}</script>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		cookieHdr := r.Header.Get("Cookie")
+
+		if origHost == "evil.com" {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Path == "/login" {
+			loginHits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
+		// Short hosts must NEVER receive XIAOHONGSHU_COOKIE or req.Cookie.
+		if origHost == "xhslink.com" || origHost == "xhslink.cn" || origHost == "xhs.com" {
+			if cookieHdr != "" {
+				shortCookieLeaks.Add(1)
+				t.Errorf("cookie leaked to short host %s%s: Cookie=%q", origHost, r.URL.Path, cookieHdr)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "acw_tc", Value: "anon_sess_1"})
+			switch r.URL.Path {
+			case "/a/short-ok", "/o/short-xhs", "/a/short-cn":
+				http.Redirect(w, r, "https://www.xiaohongshu.com/explore/"+noteID+"?xsec_token=tok_ok", http.StatusFound)
+			case "/a/to-evil":
+				http.Redirect(w, r, "https://evil.com/explore/"+noteID, http.StatusFound)
+			case "/a/login-evil":
+				redir := "https://www.xiaohongshu.com/login?redirectPath=" + url.QueryEscape("https://evil.com/explore/"+noteID)
+				http.Redirect(w, r, redir, http.StatusFound)
+			case "/a/login-ok":
+				redir := "https://www.xiaohongshu.com/login?redirectPath=" + url.QueryEscape("https://www.xiaohongshu.com/explore/"+noteID+"?xsec_token=tok_wrapped")
+				http.Redirect(w, r, redir, http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+
+		if origHost == "www.xiaohongshu.com" {
+			switch r.URL.Path {
+			case "/explore/" + noteID:
+				if strings.Contains(cookieHdr, "web_session=topsecret_env_cookie") && strings.Contains(cookieHdr, "a1=env_a1") {
+					mainCookieMatched.Add(1)
+				}
+				_, _ = w.Write([]byte(noteHTML))
+			case "/explore/668888888888888888888888":
+				// HTML fetch redirects out to external domain -> must be blocked.
+				http.Redirect(w, r, "https://evil.com/steal", http.StatusFound)
+			case "/explore/667777777777777777777777":
+				// HTML fetch redirects to /login -> must stop without hitting /login.
+				http.Redirect(w, r, "/login?redirectPath=/explore/667777777777777777777777", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. Unknown domain & non-XHS platform URLs: 0 outbound requests, HTTP 400.
+	t.Run("unknown domain zero outbound requests", func(t *testing.T) {
+		before := totalHits.Load()
+		for _, bad := range []string{
+			"https://evil.com/explore/" + noteID,
+			"https://www.douyin.com/video/7123456789012345678",
+			"https://xhslink.com.evil.com/a/short-ok",
+			"https://www.xiaohongshu.com:80/explore/" + noteID,
+			"https://user:pass@www.xiaohongshu.com/explore/" + noteID,
+		} {
+			_, err := p.Parse(ctx, &registry.ParseRequest{URL: bad})
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Errorf("Parse(%q): expected CodeBadRequest, got %v", bad, err)
+			}
+		}
+		if delta := totalHits.Load() - before; delta != 0 {
+			t.Errorf("expected 0 outbound requests for unknown/invalid domains, got %d", delta)
+		}
+	})
+
+	// 2. Unanchored dirty paths: 0 outbound requests, HTTP 400.
+	t.Run("unanchored dirty paths rejected with zero requests", func(t *testing.T) {
+		before := totalHits.Load()
+		for _, dirty := range []string{
+			"https://www.xiaohongshu.com/prefix/explore/" + noteID,
+			"https://www.xiaohongshu.com/explore/" + noteID + "/extra",
+			"https://www.xiaohongshu.com/user/profile/5f001122/" + noteID + "/extra",
+			"https://www.xiaohongshu.com/evil/path?note_id=" + noteID,
+			"https://www.xiaohongshu.com/login?redirectPath=" + url.QueryEscape("https://evil.com/explore/"+noteID),
+		} {
+			_, err := p.Parse(ctx, &registry.ParseRequest{URL: dirty})
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Errorf("Parse(%q): expected CodeBadRequest, got %v", dirty, err)
+			}
+		}
+		if delta := totalHits.Load() - before; delta != 0 {
+			t.Errorf("expected 0 outbound requests for dirty paths, got %d", delta)
+		}
+	})
+
+	// 3. Short link redirecting to external domain must be rejected.
+	t.Run("short link redirect to external domain rejected", func(t *testing.T) {
+		_, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://xhslink.com/a/to-evil"})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Fatalf("expected CodeBadRequest on external redirect, got %v", err)
+		}
+	})
+
+	// 4. Short link redirecting to /login?redirectPath=https://evil.com/... must be rejected.
+	t.Run("evil redirectPath rejected", func(t *testing.T) {
+		_, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://xhslink.com/a/login-evil"})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Fatalf("expected CodeBadRequest on evil redirectPath, got %v", err)
+		}
+	})
+
+	// 5. Valid same-platform /login?redirectPath=https://www.xiaohongshu.com/explore/... succeeds without hitting /login.
+	t.Run("valid same-platform redirectPath unwrapped safely", func(t *testing.T) {
+		res, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://xhslink.com/a/login-ok"})
+		if err != nil || res.Media == nil || res.Media.URL != "https://sns-video-bd.xhscdn.com/consumer/safe.mp4" {
+			t.Fatalf("expected wrapped same-platform URL to succeed, got res=%+v err=%v", res, err)
+		}
+	})
+
+	// 6. XIAOHONGSHU_COOKIE never sent to xhslink.com / xhslink.cn / xhs.com, but sent to www.xiaohongshu.com.
+	t.Run("cookie isolated from short hosts and sent to main host", func(t *testing.T) {
+		beforeMatched := mainCookieMatched.Load()
+		for _, shortURL := range []string{
+			"https://xhslink.com/a/short-ok",
+			"https://xhslink.cn/a/short-cn",
+			"https://xhs.com/o/short-xhs",
+		} {
+			res, err := p.Parse(ctx, &registry.ParseRequest{URL: shortURL})
+			if err != nil || res.Media == nil {
+				t.Fatalf("Parse(%q) failed: %v", shortURL, err)
+			}
+		}
+		if mainCookieMatched.Load()-beforeMatched != 3 {
+			t.Errorf("expected XIAOHONGSHU_COOKIE on all 3 www.xiaohongshu.com fetches, got %d", mainCookieMatched.Load()-beforeMatched)
+		}
+	})
+
+	// 7. HTML fetch redirecting to external host or login gate is blocked/stopped safely.
+	t.Run("html fetch external redirect blocked and login redirect stopped", func(t *testing.T) {
+		_, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/668888888888888888888888"})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Fatalf("expected CodeBadRequest when HTML fetch redirects to evil.com, got %v", err)
+		}
+
+		_, err = p.Parse(ctx, &registry.ParseRequest{URL: "https://www.xiaohongshu.com/explore/667777777777777777777777"})
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeNotFound {
+			t.Fatalf("expected CodeNotFound when HTML fetch bounces to /login, got %v", err)
+		}
+	})
+
+	if shortCookieLeaks.Load() != 0 {
+		t.Errorf("expected 0 cookie leaks to short hosts, got %d", shortCookieLeaks.Load())
+	}
+	if evilHits.Load() != 0 {
+		t.Errorf("expected 0 requests to evil.com, got %d", evilHits.Load())
+	}
+	if loginHits.Load() != 0 {
+		t.Errorf("expected 0 requests to /login, got %d", loginHits.Load())
 	}
 }

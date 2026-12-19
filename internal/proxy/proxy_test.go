@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,8 +13,10 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/ssrf"
 )
 
@@ -216,5 +219,103 @@ func TestProxyWithDownloadWhitelistAllowsQingtaoToIdouyinvodRedirect(t *testing.
 	}
 	if rec.Body.String() != string(videoPayload) {
 		t.Errorf("unexpected streamed payload: %q", rec.Body.String())
+	}
+}
+
+func TestProxyHardeningTransportMultiLocationAndSchemePortMismatch(t *testing.T) {
+	// 1. Default transport must disable env proxy and bound response header size to 32 KiB.
+	defaultHandler := NewHandler(Config{})
+	tr, ok := defaultHandler.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected default *http.Transport, got %T", defaultHandler.client.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Errorf("default proxy transport must have Proxy == nil, got non-nil")
+	}
+	if tr.MaxResponseHeaderBytes != 32<<10 {
+		t.Errorf("default proxy MaxResponseHeaderBytes = %d, want %d", tr.MaxResponseHeaderBytes, 32<<10)
+	}
+	if tr.DialContext == nil {
+		t.Errorf("default proxy transport must set DialContext")
+	}
+
+	// 2. Initial URL with scheme-port mismatch must be blocked with HTTP 400.
+	for _, vec := range []string{
+		"https://example.com:80/video.mp4",
+		"http://example.com:443/video.mp4",
+		`https://example.com/a\b.mp4`,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(vec), nil)
+		rec := httptest.NewRecorder()
+		defaultHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("scheme-port/char vector %q: expected 400, got %d (%s)", vec, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Upstream redirect hardening: multiple Location headers, scheme-port mismatch on hop, and non-redirect 304+Location.
+	var forbiddenTargetHits atomic.Int32
+	upstreamMux := http.NewServeMux()
+	upstreamMux.HandleFunc("/multi-loc", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Location", "http://upos-sz-mirrorcos.bilivideo.com/should-not-hit")
+		w.Header().Add("Location", "http://upos-sz-mirrorcos.bilivideo.com/other")
+		w.WriteHeader(http.StatusFound)
+	})
+	upstreamMux.HandleFunc("/redir-port-mismatch", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://upos-sz-mirrorcos.bilivideo.com:80/should-not-hit", http.StatusFound)
+	})
+	upstreamMux.HandleFunc("/not-modified-loc", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://upos-sz-mirrorcos.bilivideo.com/should-not-hit")
+		w.WriteHeader(http.StatusNotModified)
+	})
+	upstreamMux.HandleFunc("/should-not-hit", func(w http.ResponseWriter, r *http.Request) {
+		forbiddenTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	upstream := httptest.NewServer(upstreamMux)
+	defer upstream.Close()
+	upstreamAddr := upstream.Listener.Addr().String()
+
+	guard := ssrf.NewGuard(ssrf.Config{
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", upstreamAddr)
+		},
+	})
+	h := NewHandler(Config{Guard: guard})
+
+	// Multi-Location: fetchWithManualRedirects returns ErrMultipleLocations and ServeHTTP rejects with 502.
+	if _, _, err := h.fetchWithManualRedirects(context.Background(), http.MethodGet, "http://upos-sz-mirrorcos.bilivideo.com/multi-loc", presets["bilibili"], "video", http.Header{}); !errors.Is(err, httpx.ErrMultipleLocations) {
+		t.Errorf("fetchWithManualRedirects multi-Location: expected ErrMultipleLocations, got %v", err)
+	}
+	reqMulti := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorcos.bilivideo.com/multi-loc"), nil)
+	recMulti := httptest.NewRecorder()
+	h.ServeHTTP(recMulti, reqMulti)
+	if recMulti.Code != http.StatusBadGateway {
+		t.Errorf("multi-Location ServeHTTP: expected 502, got %d (%s)", recMulti.Code, recMulti.Body.String())
+	}
+
+	// Scheme-port mismatch on redirect hop: blocked with 400.
+	reqPortHop := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorcos.bilivideo.com/redir-port-mismatch"), nil)
+	recPortHop := httptest.NewRecorder()
+	h.ServeHTTP(recPortHop, reqPortHop)
+	if recPortHop.Code != http.StatusBadRequest {
+		t.Errorf("redirect scheme-port mismatch: expected 400, got %d (%s)", recPortHop.Code, recPortHop.Body.String())
+	}
+
+	// 304 Not Modified with Location must NOT be followed as a redirect.
+	req304 := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorcos.bilivideo.com/not-modified-loc"), nil)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Errorf("304 with Location: expected 304 passthrough, got %d (%s)", rec304.Code, rec304.Body.String())
+	}
+
+	if forbiddenTargetHits.Load() != 0 {
+		t.Errorf("expected /should-not-hit to receive 0 requests, got %d", forbiddenTargetHits.Load())
 	}
 }

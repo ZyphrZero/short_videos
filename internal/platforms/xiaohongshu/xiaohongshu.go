@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,15 +19,16 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 var (
 	reNoteIDPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`/discovery/item/([a-zA-Z0-9]{16,36})`),
-		regexp.MustCompile(`/explore/([a-zA-Z0-9]{16,36})`),
-		regexp.MustCompile(`/user/profile/[a-zA-Z0-9]+/([a-zA-Z0-9]{16,36})`),
-		regexp.MustCompile(`/item/([a-zA-Z0-9]{16,36})`),
-		regexp.MustCompile(`/note/([a-zA-Z0-9]{16,36})`),
+		regexp.MustCompile(`^/discovery/item/([a-zA-Z0-9]{16,36})/?$`),
+		regexp.MustCompile(`^/explore/([a-zA-Z0-9]{16,36})/?$`),
+		regexp.MustCompile(`^/user/profile/[a-zA-Z0-9]+/([a-zA-Z0-9]{16,36})/?$`),
+		regexp.MustCompile(`^/item/([a-zA-Z0-9]{16,36})/?$`),
+		regexp.MustCompile(`^/note/([a-zA-Z0-9]{16,36})/?$`),
 	}
 	reBareNoteID = regexp.MustCompile(`^[a-zA-Z0-9]{16,36}$`)
 
@@ -61,7 +61,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "xiaohongshu",
 		Label:          "小红书",
-		Domains:        []string{"xiaohongshu.com", "xhslink.com", "xhs.com", "xiaohongshu", "xhs"},
+		Domains:        shareurl.PlatformHosts("xiaohongshu"),
 		LegacyPaths:    []string{"/api/xiaohongshu/xhsjx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage, contract.MediaTypeLive},
@@ -78,15 +78,18 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	if err != nil {
 		return nil, err
 	}
-	normalizedURL := normalizeXHSHost(rawURL)
 
 	cookie := strings.TrimSpace(req.Cookie)
 	if cookie == "" {
 		cookie = strings.TrimSpace(os.Getenv("XIAOHONGSHU_COOKIE"))
 	}
 
-	targetURL, noteID, capturedToken, sessionCookie, err := p.resolveTargetNote(ctx, normalizedURL, cookie)
+	// Stage 1: Validate domain and expand short links via shareurl.Resolve without ever sending business cookies.
+	targetURL, noteID, capturedToken, sessionCookie, err := p.resolveTargetNote(ctx, rawURL)
 	if err != nil {
+		if isBadShareURLError(err) {
+			return nil, contract.WrapError(contract.CodeBadRequest, "请输入有效的小红书链接", err)
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, contract.WrapError(contract.CodeGatewayTimeout, "小红书链接解析超时", err)
 		}
@@ -96,9 +99,12 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, contract.ErrBadRequest("链接格式错误，无法提取小红书笔记ID")
 	}
 
-	// Strategy 1: Fetch note page with Desktop UA (carrying any redirect session cookies).
-	htmlBytes, status, fetchErr := p.fetchHTML(ctx, targetURL, httpx.DesktopUA, sessionCookie)
+	// Stage 2: Fetch note page with Desktop UA (credentials sent only to verified primary xiaohongshu hosts).
+	htmlBytes, status, fetchErr := p.fetchHTML(ctx, targetURL, httpx.DesktopUA, cookie, sessionCookie)
 	if fetchErr != nil {
+		if isBadShareURLError(fetchErr) {
+			return nil, contract.WrapError(contract.CodeBadRequest, "小红书目标链接校验失败", fetchErr)
+		}
 		if errors.Is(fetchErr, context.DeadlineExceeded) {
 			return nil, contract.WrapError(contract.CodeGatewayTimeout, "小红书请求超时", fetchErr)
 		}
@@ -109,7 +115,10 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 
 	// Strategy 2: Stateless fallback retry with Android Mobile UA.
 	if media == nil {
-		retryBytes, _, retryErr := p.fetchHTML(ctx, targetURL, httpx.AndroidUA, sessionCookie)
+		retryBytes, _, retryErr := p.fetchHTML(ctx, targetURL, httpx.AndroidUA, cookie, sessionCookie)
+		if isBadShareURLError(retryErr) {
+			return nil, contract.WrapError(contract.CodeBadRequest, "小红书目标链接校验失败", retryErr)
+		}
 		if retryErr == nil && len(retryBytes) > 0 {
 			media = extractMediaFromHTML(string(retryBytes), noteID)
 		}
@@ -123,8 +132,11 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 			extractTokenFromHTML(firstHTML),
 		)
 		if token != "" {
-			discoveryURL := buildDiscoveryURL(targetURL, noteID, token)
-			apiBytes, _, apiErr := p.fetchHTML(ctx, discoveryURL, httpx.AndroidUA, sessionCookie)
+			discoveryURL := buildDiscoveryURL(noteID, token)
+			apiBytes, _, apiErr := p.fetchHTML(ctx, discoveryURL, httpx.AndroidUA, cookie, sessionCookie)
+			if isBadShareURLError(apiErr) {
+				return nil, contract.WrapError(contract.CodeBadRequest, "小红书目标链接校验失败", apiErr)
+			}
 			if apiErr == nil && len(apiBytes) > 0 {
 				media = extractMediaFromHTML(string(apiBytes), noteID)
 			}
@@ -145,16 +157,33 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	return nil, contract.ErrNotFound("解析失败，未找到有效的小红书笔记内容")
 }
 
+func isBadShareURLError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath)
+}
+
 func resolveInputURL(req *registry.ParseRequest) (string, error) {
-	for _, candidate := range []string{req.URL, req.RawText} {
-		if u, ok := httpx.ExtractURL(candidate); ok {
-			parsed, err := url.Parse(u)
-			if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
-				return u, nil
-			}
+	if raw := strings.TrimSpace(req.URL); raw != "" {
+		lower := strings.ToLower(raw)
+		// Preserve raw http(s) URL without silent truncation when no whitespace separates share copywriting.
+		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t\r\n") {
+			return raw, nil
+		}
+		if u, ok := httpx.ExtractURL(raw); ok {
+			return u, nil
+		}
+		if strings.Contains(raw, "://") {
+			return "", contract.ErrBadRequest("请输入有效的小红书链接")
 		}
 	}
 
+	if u, ok := httpx.ExtractURL(req.RawText); ok {
+		return u, nil
+	}
+
+	// Only construct a canonical explore URL from explicit ID when no URL was supplied.
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		id = req.Param("note_id", req.Param("item_id", ""))
@@ -165,99 +194,81 @@ func resolveInputURL(req *registry.ParseRequest) (string, error) {
 	return "", contract.ErrBadRequest("请输入有效的小红书链接")
 }
 
-// normalizeXHSHost safely normalizes the short-domain `xhs.com` (and its subdomains)
-// to `xhslink.com` at the parsed URL hostname level without corrupting paths or query strings.
-func normalizeXHSHost(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	host := strings.ToLower(u.Hostname())
-	var newHost string
-	switch {
-	case host == "xhs.com":
-		newHost = "xhslink.com"
-	case strings.HasSuffix(host, ".xhs.com"):
-		newHost = strings.TrimSuffix(host, ".xhs.com") + ".xhslink.com"
-	default:
-		return rawURL
-	}
-	if port := u.Port(); port != "" {
-		u.Host = net.JoinHostPort(newHost, port)
-	} else {
-		u.Host = newHost
-	}
-	return u.String()
-}
+// resolveTargetNote validates rawURL against xiaohongshu rules and expands short links via shareurl.Resolve
+// without ever transmitting business cookies. It stops as soon as a valid note ID is reached and safely
+// unwraps login redirectPath targets with same-platform re-validation.
+func (p *Parser) resolveTargetNote(ctx context.Context, rawURL string) (targetURL, noteID, xsecToken, sessionCookie string, err error) {
+	xsecToken = extractTokenFromURL(rawURL)
 
-// resolveTargetNote extracts noteID directly if present, otherwise steps through redirects
-// one hop at a time and stops immediately once a hop contains a valid note ID (avoiding subsequent login redirects).
-func (p *Parser) resolveTargetNote(ctx context.Context, startURL, cookie string) (targetURL, noteID, xsecToken, mergedCookie string, err error) {
-	xsecToken = extractTokenFromURL(startURL)
-	if id := extractNoteID(startURL); id != "" {
-		return startURL, id, xsecToken, cookie, nil
-	}
-
-	jar := parseSimpleCookies(cookie)
-	current := startURL
-	for hop := 0; hop < 8; hop++ {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
-		if reqErr != nil {
-			return current, "", xsecToken, jar.format(), reqErr
-		}
-		req.Header.Set("User-Agent", httpx.DesktopUA)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-		if cStr := jar.format(); cStr != "" {
-			req.Header.Set("Cookie", cStr)
-		}
-
-		resp, doErr := p.client.DoNoRedirect(req)
-		if doErr != nil {
-			return current, "", xsecToken, jar.format(), doErr
-		}
-		for _, c := range resp.Cookies() {
-			if c.Name != "" && c.Value != "" {
-				jar.set(c.Name, c.Value)
+	res, err := shareurl.Resolve(ctx, p.client, rawURL, "xiaohongshu", shareurl.ResolveOptions{
+		UserAgent:             httpx.DesktopUA,
+		Accept:                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		AcceptLanguage:        "zh-CN,zh;q=0.9,en;q=0.8",
+		MaxHops:               4,
+		CollectSessionCookies: true,
+		UnwrapRedirect: func(u *url.URL) (string, bool) {
+			if u == nil {
+				return "", false
 			}
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-			return current, extractNoteID(current), xsecToken, jar.format(), nil
-		}
-
-		loc := strings.TrimSpace(resp.Header.Get("Location"))
-		if loc == "" {
-			return current, extractNoteID(current), xsecToken, jar.format(), nil
-		}
-		next, parseErr := req.URL.Parse(loc)
-		if parseErr != nil {
-			return current, extractNoteID(current), xsecToken, jar.format(), nil
-		}
-		nextStr := next.String()
-		if tok := extractTokenFromURL(nextStr); tok != "" {
-			xsecToken = tok
-		}
-
-		// Check if Location bounced to a login gate wrapping redirectPath.
-		if wrapped := extractWrappedRedirectURL(next); wrapped != "" {
+			raw := u.String()
+			if tok := extractTokenFromURL(raw); tok != "" {
+				xsecToken = tok
+			}
+			if extractNoteID(raw) != "" {
+				return "", false
+			}
+			wrapped := extractWrappedRedirectURL(u)
+			if wrapped == "" {
+				return "", false
+			}
 			if tok := extractTokenFromURL(wrapped); tok != "" {
 				xsecToken = tok
 			}
-			if id := extractNoteID(wrapped); id != "" {
-				return ensureTokenParam(wrapped, xsecToken), id, xsecToken, jar.format(), nil
+			return wrapped, true
+		},
+		StopWhen: func(u *url.URL) bool {
+			if u == nil {
+				return false
 			}
-		}
-
-		if id := extractNoteID(nextStr); id != "" {
-			return ensureTokenParam(nextStr, xsecToken), id, xsecToken, jar.format(), nil
-		}
-		current = nextStr
+			raw := u.String()
+			if tok := extractTokenFromURL(raw); tok != "" {
+				xsecToken = tok
+			}
+			return shareurl.AllowsCredentials("xiaohongshu", raw) && extractNoteID(raw) != ""
+		},
+	})
+	if err != nil {
+		return "", "", "", "", err
 	}
 
-	return current, extractNoteID(current), xsecToken, jar.format(), nil
+	finalURL := res.FinalURL
+	if tok := extractTokenFromURL(finalURL); tok != "" {
+		xsecToken = tok
+	}
+
+	// Handle direct non-short login-wrapped URLs (Hops == 0) with strict same-platform re-validation.
+	if extractNoteID(finalURL) == "" && res.Parsed != nil && res.Parsed.Parsed != nil {
+		if wrapped := extractWrappedRedirectURL(res.Parsed.Parsed); wrapped != "" {
+			unwrappedParsed, unwrapErr := shareurl.ParseForPlatform(wrapped, "xiaohongshu")
+			if unwrapErr != nil {
+				return "", "", "", "", unwrapErr
+			}
+			finalURL = unwrappedParsed.URL
+			if tok := extractTokenFromURL(finalURL); tok != "" {
+				xsecToken = tok
+			}
+		}
+	}
+
+	noteID = extractNoteID(finalURL)
+	if noteID == "" {
+		return finalURL, "", xsecToken, res.FormatSessionCookies(), nil
+	}
+	if !shareurl.AllowsCredentials("xiaohongshu", finalURL) {
+		return "", "", "", "", shareurl.ErrUnsupportedHost
+	}
+
+	return ensureTokenParam(finalURL, xsecToken), noteID, xsecToken, res.FormatSessionCookies(), nil
 }
 
 type simpleCookieJar struct {
@@ -306,7 +317,23 @@ func extractWrappedRedirectURL(u *url.URL) string {
 	}
 	q := u.Query()
 	for _, key := range []string{"redirectPath", "redirect_url", "redirect"} {
-		if v := strings.TrimSpace(q.Get(key)); strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		v := strings.TrimSpace(q.Get(key))
+		if v == "" {
+			continue
+		}
+		lower := strings.ToLower(v)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			return v
+		}
+		if strings.HasPrefix(v, "//") {
+			return "https:" + v
+		}
+		if strings.HasPrefix(v, "/") {
+			if resolved, err := u.Parse(v); err == nil && resolved != nil {
+				return resolved.String()
+			}
+		}
+		if strings.Contains(v, ":") {
 			return v
 		}
 	}
@@ -335,16 +362,20 @@ func extractNoteID(rawURL string) string {
 		return ""
 	}
 	u, err := url.Parse(rawURL)
-	pathStr := rawURL
-	if err == nil {
-		pathStr = u.Path
+	if err != nil || u == nil {
+		return ""
 	}
+	pathStr := u.Path
+	escapedPath := u.EscapedPath()
 	for _, re := range reNoteIDPatterns {
 		if m := re.FindStringSubmatch(pathStr); len(m) == 2 {
-			return m[1]
+			if em := re.FindStringSubmatch(escapedPath); len(em) == 2 {
+				return m[1]
+			}
 		}
 	}
-	if err == nil {
+	switch strings.TrimSuffix(pathStr, "/") {
+	case "", "/discovery/item", "/explore", "/item", "/note":
 		q := u.Query()
 		for _, key := range []string{"note_id", "item_id", "id"} {
 			if val := strings.TrimSpace(q.Get(key)); reBareNoteID.MatchString(val) {
@@ -380,14 +411,7 @@ func extractTokenFromHTML(html string) string {
 	return ""
 }
 
-func buildDiscoveryURL(targetURL, noteID, token string) string {
-	base := "https://www.xiaohongshu.com"
-	if u, err := url.Parse(targetURL); err == nil {
-		host := strings.ToLower(u.Hostname())
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-			base = u.Scheme + "://" + u.Host
-		}
-	}
+func buildDiscoveryURL(noteID, token string) string {
 	q := url.Values{}
 	q.Set("app_platform", "android")
 	q.Set("ignoreEngage", "true")
@@ -396,20 +420,138 @@ func buildDiscoveryURL(targetURL, noteID, token string) string {
 	q.Set("xsec_source", "app_share")
 	q.Set("type", "video")
 	q.Set("xsec_token", token)
-	return base + "/discovery/item/" + url.PathEscape(noteID) + "?" + q.Encode()
+	return "https://www.xiaohongshu.com/discovery/item/" + url.PathEscape(noteID) + "?" + q.Encode()
 }
 
-func (p *Parser) fetchHTML(ctx context.Context, targetURL, userAgent, cookie string) ([]byte, int, error) {
-	headers := map[string]string{
-		"User-Agent":      userAgent,
-		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8",
-		"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+func mergeCookies(sessionCookie, businessCookie string) string {
+	jar := parseSimpleCookies(sessionCookie)
+	for _, part := range strings.Split(businessCookie, ";") {
+		part = strings.TrimSpace(part)
+		if eq := strings.IndexByte(part, '='); eq > 0 {
+			k := strings.TrimSpace(part[:eq])
+			v := strings.TrimSpace(part[eq+1:])
+			if k != "" && v != "" {
+				jar.set(k, v)
+			}
+		}
 	}
-	if cookie != "" {
-		headers["Cookie"] = cookie
+	return jar.format()
+}
+
+func isLoginGatePath(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	return lower == "/login" ||
+		strings.HasPrefix(lower, "/login/") ||
+		strings.HasPrefix(lower, "/web-login")
+}
+
+func hasForbiddenLocationBytes(s string) bool {
+	if len(s) > shareurl.MaxURLLength {
+		return true
 	}
-	body, status, _, err := p.client.GetBytes(ctx, targetURL, headers, p.client.MaxBodyBytes())
-	return body, status, err
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f || s[i] == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchHTML fetches a Xiaohongshu note page using manually controlled DoNoRedirect hops (up to 3 hops).
+// Every hop is validated against xiaohongshu platform rules, redirects to login pages stop cleanly,
+// and business cookies are attached ONLY when shareurl.AllowsCredentials("xiaohongshu", currentURL) is true.
+func (p *Parser) fetchHTML(ctx context.Context, targetURL, userAgent, businessCookie, sessionCookie string) ([]byte, int, error) {
+	parsed, err := shareurl.ParseForPlatform(targetURL, "xiaohongshu")
+	if err != nil {
+		return nil, 0, err
+	}
+
+	const maxFetchRedirects = 3
+	current := parsed.RequestURL()
+	seen := map[string]struct{}{current: {}}
+	anonJar := parseSimpleCookies(sessionCookie)
+
+	for hop := 0; hop <= maxFetchRedirects; hop++ {
+		parsedCur, valErr := shareurl.ParseForPlatform(current, "xiaohongshu")
+		if valErr != nil {
+			return nil, 0, valErr
+		}
+		reqURL := parsedCur.RequestURL()
+
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return nil, 0, reqErr
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+		allowsCreds := shareurl.AllowsCredentials("xiaohongshu", reqURL)
+		if allowsCreds {
+			if cStr := mergeCookies(anonJar.format(), businessCookie); cStr != "" {
+				req.Header.Set("Cookie", cStr)
+			}
+		}
+
+		resp, doErr := p.client.DoNoRedirect(req)
+		if doErr != nil {
+			return nil, 0, doErr
+		}
+
+		if allowsCreds {
+			for _, c := range resp.Cookies() {
+				if c.Name != "" && c.Value != "" {
+					anonJar.set(c.Name, c.Value)
+				}
+			}
+		}
+
+		if httpx.IsRedirectStatus(resp.StatusCode) {
+			locs := resp.Header.Values("Location")
+			if len(locs) > 1 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				return nil, resp.StatusCode, httpx.ErrMultipleLocations
+			}
+			if len(locs) == 1 {
+				loc := strings.Trim(locs[0], " \t")
+				if loc != "" {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					_ = resp.Body.Close()
+
+					if hop == maxFetchRedirects {
+						return nil, resp.StatusCode, httpx.ErrTooManyRedirects
+					}
+					if hasForbiddenLocationBytes(loc) {
+						return nil, resp.StatusCode, shareurl.ErrInvalidURL
+					}
+					nextURL, parseErr := req.URL.Parse(loc)
+					if parseErr != nil || nextURL == nil {
+						return nil, resp.StatusCode, shareurl.ErrInvalidURL
+					}
+					nextParsed, nextErr := shareurl.ParseForPlatform(nextURL.String(), "xiaohongshu")
+					if nextErr != nil {
+						return nil, resp.StatusCode, nextErr
+					}
+					if isLoginGatePath(nextParsed.Parsed.Path) {
+						return nil, resp.StatusCode, nil
+					}
+					nextReqURL := nextParsed.RequestURL()
+					if _, visited := seen[nextReqURL]; visited {
+						return nil, resp.StatusCode, shareurl.ErrRedirectLoop
+					}
+					seen[nextReqURL] = struct{}{}
+					current = nextReqURL
+					continue
+				}
+			}
+		}
+
+		body, readErr := httpx.ReadResponseBody(resp, p.client.MaxBodyBytes())
+		return body, resp.StatusCode, readErr
+	}
+
+	return nil, 0, httpx.ErrTooManyRedirects
 }
 
 type xhsInitialState struct {
@@ -1167,9 +1309,6 @@ func toHTTPS(raw string) string {
 		return "https:" + raw
 	}
 	if strings.HasPrefix(raw, "http://") {
-		if strings.HasPrefix(raw, "http://127.0.0.1") || strings.HasPrefix(raw, "http://localhost") || strings.HasPrefix(raw, "http://[::1]") {
-			return raw
-		}
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw

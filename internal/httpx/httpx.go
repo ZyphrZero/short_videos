@@ -35,7 +35,22 @@ var (
 	ErrBodyTooLarge       = errors.New("httpx: response body exceeds maximum allowed size")
 	ErrNoRedirectLocation = errors.New("httpx: response did not contain a redirect Location header")
 	ErrTooManyRedirects   = errors.New("httpx: exceeded maximum redirect hops")
+	ErrMultipleLocations  = errors.New("httpx: response contained multiple Location headers")
 )
+
+// IsRedirectStatus reports whether code is one of the standard HTTP redirect status codes (301, 302, 303, 307, 308).
+func IsRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
 
 // Options configures an httpx.Client.
 type Options struct {
@@ -47,6 +62,9 @@ type Options struct {
 	UserAgent string
 	// Guard enables SSRF IP-pinned dialing when non-nil. Use ssrf.DefaultGuard() in production.
 	Guard *ssrf.Guard
+	// AllowEnvProxy permits honoring HTTP_PROXY/HTTPS_PROXY environment variables even when Guard is set.
+	// Defaults to false so environment proxies cannot bypass Guard.DialContext.
+	AllowEnvProxy bool
 	// Transport overrides the underlying RoundTripper (useful for unit tests with httptest.Server).
 	Transport http.RoundTripper
 	// HTTPClient wraps an existing *http.Client (useful for unit tests with httptest.NewTLSServer).
@@ -57,6 +75,7 @@ type Options struct {
 type Client struct {
 	followClient     *http.Client
 	noRedirectClient *http.Client
+	guard            *ssrf.Guard
 	maxBodyBytes     int64
 	defaultUA        string
 }
@@ -86,15 +105,20 @@ func NewClient(opts Options) *Client {
 	} else {
 		rt := opts.Transport
 		if rt == nil {
+			proxyFunc := http.ProxyFromEnvironment
+			if opts.Guard != nil && !opts.AllowEnvProxy {
+				proxyFunc = nil
+			}
 			tr := &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          200,
-				MaxIdleConnsPerHost:   32,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 15 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
+				Proxy:                  proxyFunc,
+				ForceAttemptHTTP2:      true,
+				MaxIdleConns:           200,
+				MaxIdleConnsPerHost:    32,
+				IdleConnTimeout:        90 * time.Second,
+				TLSHandshakeTimeout:    10 * time.Second,
+				ResponseHeaderTimeout:  15 * time.Second,
+				ExpectContinueTimeout:  1 * time.Second,
+				MaxResponseHeaderBytes: 32 << 10,
 				TLSClientConfig: &tls.Config{
 					MinVersion: tls.VersionTLS12,
 				},
@@ -108,6 +132,23 @@ func NewClient(opts Options) *Client {
 			Transport: rt,
 			Timeout:   timeout,
 		}
+		if opts.Guard != nil {
+			guard := opts.Guard
+			follow.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return ErrTooManyRedirects
+				}
+				if req != nil && req.Response != nil && len(req.Response.Header.Values("Location")) > 1 {
+					return ErrMultipleLocations
+				}
+				if req != nil && req.URL != nil {
+					if err := validateURLWithGuard(guard, req.URL); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
 	}
 
 	noRedir := *follow
@@ -118,6 +159,7 @@ func NewClient(opts Options) *Client {
 	return &Client{
 		followClient:     follow,
 		noRedirectClient: &noRedir,
+		guard:            opts.Guard,
 		maxBodyBytes:     maxBytes,
 		defaultUA:        ua,
 	}
@@ -158,17 +200,59 @@ func (c *Client) MaxBodyBytes() int64 {
 
 // Do executes req using the pooled redirect-following client, applying default User-Agent if unset.
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
+	if err := c.validateRequest(req); err != nil {
+		return nil, err
+	}
 	c.applyDefaultHeaders(req)
 	return c.followClient.Do(req)
 }
 
 // DoNoRedirect executes req without following 3xx redirects.
 func (c *Client) DoNoRedirect(req *http.Request) (*http.Response, error) {
+	if err := c.validateRequest(req); err != nil {
+		return nil, err
+	}
 	c.applyDefaultHeaders(req)
 	return c.noRedirectClient.Do(req)
 }
 
+func (c *Client) validateRequest(req *http.Request) error {
+	if c == nil || c.guard == nil || req == nil || req.URL == nil {
+		return nil
+	}
+	return validateURLWithGuard(c.guard, req.URL)
+}
+
+func validateURLWithGuard(guard *ssrf.Guard, u *url.URL) error {
+	if guard == nil || u == nil {
+		return nil
+	}
+	if hasForbiddenRawURLChar(u.Host) ||
+		hasForbiddenRawURLChar(u.RawPath) ||
+		hasForbiddenRawURLChar(u.RawQuery) ||
+		hasForbiddenRawURLChar(u.RawFragment) {
+		return ssrf.ErrInvalidURL
+	}
+	_, err := guard.ValidateURL(u.String())
+	return err
+}
+
+func hasForbiddenRawURLChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f || s[i] == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) applyDefaultHeaders(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	if req.Header.Get("User-Agent") == "" {
 		ua := DesktopUA
 		if c != nil && c.defaultUA != "" {
@@ -216,6 +300,11 @@ func ReadResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 
 // GetBytes performs an HTTP GET and returns (body, statusCode, responseHeader, error) with bounded body reading.
 func (c *Client) GetBytes(ctx context.Context, rawURL string, headers map[string]string, maxBytes int64) ([]byte, int, http.Header, error) {
+	if c != nil && c.guard != nil {
+		if _, err := c.guard.ValidateURL(rawURL); err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, 0, nil, err
@@ -257,6 +346,11 @@ func (c *Client) PostForm(ctx context.Context, rawURL string, form url.Values, h
 
 // PostBytes sends a POST request with raw payload and contentType and reads a bounded response body.
 func (c *Client) PostBytes(ctx context.Context, rawURL string, contentType string, payload []byte, headers map[string]string, maxBytes int64) ([]byte, int, http.Header, error) {
+	if c != nil && c.guard != nil {
+		if _, err := c.guard.ValidateURL(rawURL); err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, 0, nil, err
@@ -281,6 +375,11 @@ func (c *Client) PostBytes(ctx context.Context, rawURL string, contentType strin
 // GetRedirectLocation sends a single non-following GET request and extracts the resolved 3xx Location URL.
 // It drains up to 4 KiB and closes the response body so the underlying TCP connection can be reused.
 func (c *Client) GetRedirectLocation(ctx context.Context, rawURL string, headers map[string]string) (string, error) {
+	if c != nil && c.guard != nil {
+		if _, err := c.guard.ValidateURL(rawURL); err != nil {
+			return "", err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -294,13 +393,23 @@ func (c *Client) GetRedirectLocation(ctx context.Context, rawURL string, headers
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
-	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if !IsRedirectStatus(resp.StatusCode) {
+		return "", fmt.Errorf("%w (status %d)", ErrNoRedirectLocation, resp.StatusCode)
+	}
+	locs := resp.Header.Values("Location")
+	if len(locs) == 0 {
+		return "", fmt.Errorf("%w (status %d)", ErrNoRedirectLocation, resp.StatusCode)
+	}
+	if len(locs) > 1 {
+		return "", fmt.Errorf("%w (status %d, count %d)", ErrMultipleLocations, resp.StatusCode, len(locs))
+	}
+	loc := strings.TrimSpace(locs[0])
 	if loc == "" {
 		return "", fmt.Errorf("%w (status %d)", ErrNoRedirectLocation, resp.StatusCode)
 	}
 	resolved, err := req.URL.Parse(loc)
 	if err != nil {
-		return loc, nil
+		return "", err
 	}
 	return resolved.String(), nil
 }
@@ -312,7 +421,19 @@ func (c *Client) ResolveRedirect(ctx context.Context, rawURL string, headers map
 		maxHops = 10
 	}
 	current := rawURL
+	seen := make(map[string]struct{}, maxHops+1)
 	for hop := 0; hop < maxHops; hop++ {
+		if _, visited := seen[current]; visited {
+			return current, ErrTooManyRedirects
+		}
+		seen[current] = struct{}{}
+
+		if c != nil && c.guard != nil {
+			if _, err := c.guard.ValidateURL(current); err != nil {
+				return current, err
+			}
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
 		if err != nil {
 			return current, err
@@ -326,18 +447,32 @@ func (c *Client) ResolveRedirect(ctx context.Context, rawURL string, headers map
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		if !IsRedirectStatus(resp.StatusCode) {
 			return current, nil
 		}
-		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		locs := resp.Header.Values("Location")
+		if len(locs) == 0 {
+			return current, nil
+		}
+		if len(locs) > 1 {
+			return current, fmt.Errorf("%w (status %d, count %d)", ErrMultipleLocations, resp.StatusCode, len(locs))
+		}
+		loc := strings.TrimSpace(locs[0])
 		if loc == "" {
 			return current, nil
+		}
+		if c != nil && c.guard != nil && hasForbiddenRawURLChar(loc) {
+			return current, ssrf.ErrInvalidURL
 		}
 		next, err := req.URL.Parse(loc)
 		if err != nil {
 			return current, err
 		}
-		current = next.String()
+		nextURL := next.String()
+		if _, visited := seen[nextURL]; visited {
+			return nextURL, ErrTooManyRedirects
+		}
+		current = nextURL
 	}
 	return current, ErrTooManyRedirects
 }
@@ -345,6 +480,11 @@ func (c *Client) ResolveRedirect(ctx context.Context, rawURL string, headers map
 // ProbeContentLength probes a media URL's byte size using HEAD (falling back to GET Range: bytes=0-0).
 // Returns 0 without error when the upstream server does not advertise file size.
 func (c *Client) ProbeContentLength(ctx context.Context, rawURL string, headers map[string]string) (int64, error) {
+	if c != nil && c.guard != nil {
+		if _, err := c.guard.ValidateURL(rawURL); err != nil {
+			return 0, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return 0, err

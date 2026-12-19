@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -206,4 +207,91 @@ func TestLoadDownloadWhitelistTxt(t *testing.T) {
 			t.Errorf("expected %q to be rejected", bad)
 		}
 	}
+}
+
+func TestValidateURLHardening(t *testing.T) {
+	g := DefaultGuard()
+
+	t.Run("max URL length boundary", func(t *testing.T) {
+		prefix := "https://example.com/"
+		exact := prefix + strings.Repeat("a", MaxURLLength-len(prefix))
+		if len(exact) != MaxURLLength {
+			t.Fatalf("expected length %d, got %d", MaxURLLength, len(exact))
+		}
+		if _, err := g.ValidateURL(exact); err != nil {
+			t.Errorf("expected URL of exact MaxURLLength (%d) to pass, got %v", MaxURLLength, err)
+		}
+
+		tooLong := exact + "a"
+		if _, err := g.ValidateURL(tooLong); !errors.Is(err, ErrInvalidURL) {
+			t.Errorf("expected ErrInvalidURL for URL length %d, got %v", len(tooLong), err)
+		}
+	})
+
+	t.Run("rejects spaces control chars and backslashes", func(t *testing.T) {
+		invalidURLs := []string{
+			"https://example.com/a b",
+			" https://example.com/leading",
+			"https://example.com/trailing ",
+			"https://example.com/a\tb",
+			"https://example.com/a\rb",
+			"https://example.com/a\nb",
+			"https://example.com/\x00null",
+			"https://example.com/\x1fctrl",
+			"https://example.com/\x7fdel",
+			`https://example.com/a\b`,
+			`https://evil.com\@example.com/`,
+			`https://example.com\path`,
+			`https://example.com/?q=a\b`,
+			"https://example.com%5Cfoo/path",
+		}
+		for _, raw := range invalidURLs {
+			if _, err := g.ValidateURL(raw); !errors.Is(err, ErrInvalidURL) {
+				t.Errorf("ValidateURL(%q): expected ErrInvalidURL, got %v", raw, err)
+			}
+		}
+	})
+
+	t.Run("default scheme-port consistency", func(t *testing.T) {
+		allowed := []string{
+			"http://example.com/path",
+			"http://example.com:80/path",
+			"https://example.com/path",
+			"https://example.com:443/path",
+		}
+		for _, raw := range allowed {
+			if _, err := g.ValidateURL(raw); err != nil {
+				t.Errorf("ValidateURL(%q): expected pass, got %v", raw, err)
+			}
+		}
+
+		mismatched := []string{
+			"https://example.com:80/path",
+			"http://example.com:443/path",
+		}
+		for _, raw := range mismatched {
+			if _, err := g.ValidateURL(raw); !errors.Is(err, ErrDisallowedPort) {
+				t.Errorf("ValidateURL(%q): expected ErrDisallowedPort, got %v", raw, err)
+			}
+		}
+	})
+
+	t.Run("custom AllowedPorts disables default scheme-port lock", func(t *testing.T) {
+		custom := NewGuard(Config{
+			AllowedPorts: []int{80, 443, 8080},
+		})
+		for _, raw := range []string{
+			"http://example.com:8080/path",
+			"https://example.com:8080/path",
+			"https://example.com:80/path",
+			"http://example.com:443/path",
+		} {
+			if _, err := custom.ValidateURL(raw); err != nil {
+				t.Errorf("custom guard ValidateURL(%q): expected pass, got %v", raw, err)
+			}
+		}
+		if _, err := custom.ValidateURL("http://example.com:9090/path"); !errors.Is(err, ErrDisallowedPort) {
+			t.Errorf("custom guard expected ErrDisallowedPort for :9090, got %v", err)
+		}
+	})
 }

@@ -16,6 +16,9 @@ import (
 	"time"
 )
 
+// MaxURLLength caps accepted URL length in ValidateURL to prevent parser and memory abuse.
+const MaxURLLength = 8192
+
 // Sentinel errors returned by SSRF checks.
 var (
 	ErrInvalidURL     = errors.New("ssrf: invalid URL")
@@ -229,17 +232,20 @@ type Config struct {
 
 // Guard enforces URL, port, host allowlist, and DNS-rebinding-safe IP validation.
 type Guard struct {
-	allowedPorts map[int]struct{}
-	allowlist    *Allowlist
-	lookupIP     LookupIPFunc
-	rawDial      DialFunc
+	allowedPorts             map[int]struct{}
+	enforceDefaultSchemePort bool
+	allowlist                *Allowlist
+	lookupIP                 LookupIPFunc
+	rawDial                  DialFunc
 }
 
 // NewGuard creates a new SSRF Guard with safe defaults (ports 80/443, public IPs only).
 func NewGuard(cfg Config) *Guard {
 	ports := cfg.AllowedPorts
+	enforceDefaultSchemePort := false
 	if len(ports) == 0 {
 		ports = []int{80, 443}
+		enforceDefaultSchemePort = true
 	}
 	portSet := make(map[int]struct{}, len(ports))
 	for _, p := range ports {
@@ -274,10 +280,11 @@ func NewGuard(cfg Config) *Guard {
 	}
 
 	return &Guard{
-		allowedPorts: portSet,
-		allowlist:    cfg.Allowlist,
-		lookupIP:     lookupIP,
-		rawDial:      rawDial,
+		allowedPorts:             portSet,
+		enforceDefaultSchemePort: enforceDefaultSchemePort,
+		allowlist:                cfg.Allowlist,
+		lookupIP:                 lookupIP,
+		rawDial:                  rawDial,
 	}
 }
 
@@ -286,14 +293,13 @@ func DefaultGuard() *Guard {
 	return NewGuard(Config{})
 }
 
-// ValidateURL performs pre-flight scheme, userinfo, port, hostname, literal-IP, and allowlist validation.
+// ValidateURL performs pre-flight length, character, scheme, userinfo, port, hostname, literal-IP, and allowlist validation.
 func (g *Guard) ValidateURL(rawURL string) (*url.URL, error) {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
+	if rawURL == "" || len(rawURL) > MaxURLLength {
 		return nil, ErrInvalidURL
 	}
 	for i := 0; i < len(rawURL); i++ {
-		if rawURL[i] < 0x20 || rawURL[i] == 0x7f {
+		if rawURL[i] <= 0x20 || rawURL[i] == 0x7f || rawURL[i] == '\\' {
 			return nil, ErrInvalidURL
 		}
 	}
@@ -316,7 +322,8 @@ func (g *Guard) ValidateURL(rawURL string) (*url.URL, error) {
 		return nil, ErrInvalidURL
 	}
 
-	port := defaultPortForScheme(scheme)
+	defaultPort := defaultPortForScheme(scheme)
+	port := defaultPort
 	if pStr := u.Port(); pStr != "" {
 		p, err := strconv.Atoi(pStr)
 		if err != nil || p <= 0 || p > 65535 {
@@ -326,6 +333,9 @@ func (g *Guard) ValidateURL(rawURL string) (*url.URL, error) {
 	}
 	if !g.isPortAllowed(port) {
 		return nil, fmt.Errorf("%w: %d", ErrDisallowedPort, port)
+	}
+	if g.enforceDefaultSchemePort && port != defaultPort {
+		return nil, fmt.Errorf("%w: port %d not allowed for scheme %s", ErrDisallowedPort, port, scheme)
 	}
 
 	if err := g.validateHostStatic(host); err != nil {
@@ -343,6 +353,11 @@ func (g *Guard) validateHostStatic(host string) error {
 	host = strings.ToLower(strings.Trim(host, "."))
 	if host == "" {
 		return ErrInvalidURL
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] == 0x7f || host[i] == '\\' {
+			return ErrInvalidURL
+		}
 	}
 	if strings.Contains(host, "%") {
 		return fmt.Errorf("%w: IPv6 zone identifier not allowed", ErrBlockedIP)

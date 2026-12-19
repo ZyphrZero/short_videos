@@ -6,14 +6,23 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
-	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
+
+func newMockKuaishouParser(t *testing.T, handler http.HandlerFunc) *Parser {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return New(httpxtest.NewHostRewriteClient(srv))
+}
 
 func TestInfoAndRegistryDetect(t *testing.T) {
 	p := New(nil)
@@ -25,42 +34,79 @@ func TestInfoAndRegistryDetect(t *testing.T) {
 		t.Fatalf("unexpected LegacyPaths: %+v", info.LegacyPaths)
 	}
 
+	wantDomains := shareurl.PlatformHosts("kuaishou")
+	if !slices.Equal(info.Domains, wantDomains) {
+		t.Fatalf("Info().Domains = %v, want %v", info.Domains, wantDomains)
+	}
+	if slices.Contains(info.Domains, "kuaishou") || slices.Contains(info.Domains, "chenzhongtech.com") {
+		t.Fatalf("Info().Domains must not contain bare keyword or wildcard domain: %v", info.Domains)
+	}
+
 	reg := registry.New()
 	reg.MustRegister(p)
 
-	cases := []string{
+	validCases := []string{
 		"https://v.kuaishou.com/abcDEF ",
 		"快手分享文案 https://www.kuaishou.com/short-video/3x9876543210987 复制此消息打开快手",
+		"https://www.kuaishou.com/f/X-8aBcDeF",
 		"https://m.chenzhongtech.com/fw/photo/3x9876543210987?fid=123",
+		"https://abc.m.chenzhongtech.com/fw/photo/3x9876543210987?fid=123",
 	}
-	for _, input := range cases {
+	for _, input := range validCases {
 		matched, extracted, ok := reg.Detect(input)
 		if !ok || matched == nil || matched.Info().Name != "kuaishou" {
 			t.Fatalf("Detect(%q) failed: ok=%v extracted=%q", input, ok, extracted)
 		}
 	}
+
+	rejectedCases := []string{
+		"https://kuaishou/short-video/3x9876543210987",
+		"https://evil.chenzhongtech.com/fw/photo/3x9876543210987",
+		"https://abc.m.chenzhongtech.com/admin/secret",
+		"https://kuaishou.evil.com/short-video/3x9876543210987",
+	}
+	for _, input := range rejectedCases {
+		if matched, _, ok := reg.Detect(input); ok || matched != nil {
+			t.Fatalf("Detect(%q) unexpectedly matched %v", input, matched)
+		}
+	}
 }
 
-func TestParseVideoInitStateAndSessionCookieCarryover(t *testing.T) {
-	var sawCookies atomic.Bool
-	var sawMethodHEAD atomic.Bool
+func TestParseVideoInitStateAndScopedSessionCookieCarryover(t *testing.T) {
+	t.Setenv("KUAISHOU_COOKIE", "env_secret=should_not_leak")
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sawAnonCookiesOnChenzhong atomic.Bool
+	var sawMethodHEAD atomic.Bool
+	var leakedCreds atomic.Bool
+
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			sawMethodHEAD.Store(true)
 		}
-		switch r.URL.Path {
-		case "/s/short123":
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		cookieHdr := r.Header.Get("Cookie")
+
+		switch {
+		case origHost == "v.kuaishou.com" && r.URL.Path == "/short123":
+			// Short-link expansion must NEVER receive any business or session cookie.
+			if cookieHdr != "" {
+				leakedCreds.Store(true)
+				t.Errorf("v.kuaishou.com unexpectedly received Cookie: %q", cookieHdr)
+			}
 			http.SetCookie(w, &http.Cookie{Name: "did", Value: "web_session_abc", Path: "/"})
 			http.SetCookie(w, &http.Cookie{Name: "didv", Value: "1735660800000", Path: "/"})
-			http.Redirect(w, r, srv.URL+"/fw/photo/3xvideo1080p", http.StatusFound)
-		case "/fw/photo/3xvideo1080p":
-			cookieHdr := r.Header.Get("Cookie")
+			http.Redirect(w, r, "https://abc.m.chenzhongtech.com/fw/photo/3xvideo1080p", http.StatusFound)
+
+		case origHost == "v.m.chenzhongtech.com" && r.URL.Path == "/fw/photo/3xvideo1080p":
+			// Rotating subdomain must have been normalized to v.m.chenzhongtech.com,
+			// carry anonymous did/didv, and NEVER receive KUAISHOU_COOKIE or req.Cookie!
+			if strings.Contains(cookieHdr, "custom_k") || strings.Contains(cookieHdr, "env_secret") {
+				leakedCreds.Store(true)
+				t.Errorf("v.m.chenzhongtech.com leaked business Cookie: %q", cookieHdr)
+			}
 			if strings.Contains(cookieHdr, "did=web_session_abc") &&
-				strings.Contains(cookieHdr, "didv=1735660800000") &&
-				strings.Contains(cookieHdr, "custom_k=v1") {
-				sawCookies.Store(true)
+				strings.Contains(cookieHdr, "didv=1735660800000") {
+				sawAnonCookiesOnChenzhong.Store(true)
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte(`<!doctype html><html><head><script>
@@ -113,15 +159,15 @@ window.INIT_STATE = {
     }
   }
 };</script></head><body></body></html>`))
+
 		default:
+			t.Errorf("unexpected request: host=%q path=%q", origHost, r.URL.Path)
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	p := New(httpx.NewTestClient(srv.Client()))
 	res, err := p.Parse(context.Background(), &registry.ParseRequest{
-		RawText: "精彩短视频 " + srv.URL + "/s/short123 快来看看！",
+		RawText: "精彩短视频 https://v.kuaishou.com/short123 快来看看！",
 		Cookie:  "custom_k=v1",
 	})
 	if err != nil {
@@ -130,8 +176,11 @@ window.INIT_STATE = {
 	if sawMethodHEAD.Load() {
 		t.Fatalf("expected GET redirects instead of HEAD")
 	}
-	if !sawCookies.Load() {
-		t.Fatalf("expected redirect Set-Cookie (did/didv) + initial cookie to be carried onto destination GET")
+	if leakedCreds.Load() {
+		t.Fatalf("business cookie leaked to short host or chenzhongtech host")
+	}
+	if !sawAnonCookiesOnChenzhong.Load() {
+		t.Fatalf("expected anonymous redirect Set-Cookie (did/didv) to be carried onto v.m.chenzhongtech.com")
 	}
 
 	media := res.Media
@@ -181,7 +230,13 @@ window.INIT_STATE = {
 }
 
 func TestParseAtlasAndSinglePictureInitState(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost != "www.kuaishou.com" {
+			t.Errorf("unexpected host %q", origHost)
+			http.NotFound(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/photo/3xatlas001":
 			_, _ = w.Write([]byte(`<script>window.INIT_STATE = {
@@ -225,13 +280,10 @@ func TestParseAtlasAndSinglePictureInitState(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
-
-	p := New(httpx.NewTestClient(srv.Client()))
+	})
 
 	t.Run("multi-image atlas", func(t *testing.T) {
-		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/photo/3xatlas001"})
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.kuaishou.com/photo/3xatlas001"})
 		if err != nil {
 			t.Fatalf("atlas parse failed: %v", err)
 		}
@@ -270,7 +322,7 @@ func TestParseAtlasAndSinglePictureInitState(t *testing.T) {
 	})
 
 	t.Run("single picture sets url to null", func(t *testing.T) {
-		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/photo/3xsingle002"})
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.kuaishou.com/photo/3xsingle002"})
 		if err != nil {
 			t.Fatalf("single picture parse failed: %v", err)
 		}
@@ -281,9 +333,8 @@ func TestParseAtlasAndSinglePictureInitState(t *testing.T) {
 }
 
 func TestParseApolloStateWithNestedFunctions(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/long-video/3xapollo777":
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) == "www.kuaishou.com" && r.URL.Path == "/long-video/3xapollo777" {
 			_, _ = w.Write([]byte(`<html><script>
 window.__APOLLO_STATE__ = {
   "customFn": function(a, b) { if (a) { return { nested: true }; } return undefined; },
@@ -321,14 +372,12 @@ window.__APOLLO_STATE__ = {
     }
   }
 };</script></html>`))
-		default:
-			http.NotFound(w, r)
+			return
 		}
-	}))
-	defer srv.Close()
+		http.NotFound(w, r)
+	})
 
-	p := New(httpx.NewTestClient(srv.Client()))
-	res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: srv.URL + "/long-video/3xapollo777"})
+	res, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://www.kuaishou.com/long-video/3xapollo777"})
 	if err != nil {
 		t.Fatalf("Apollo state parse failed: %v", err)
 	}
@@ -355,39 +404,44 @@ window.__APOLLO_STATE__ = {
 }
 
 func TestParseErrorBoundaries(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var networkHits atomic.Int32
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
+		networkHits.Add(1)
 		switch r.URL.Path {
-		case "/unknown-route":
-			_, _ = w.Write([]byte(`<html><body>kuaishou landing page</body></html>`))
 		case "/short-video/3xdeleted404":
 			_, _ = w.Write([]byte(`<html><body>work deleted</body></html>`))
 		case "/short-video/3xratelimit":
 			w.WriteHeader(http.StatusTooManyRequests)
 		case "/short-video/3xservererr":
 			w.WriteHeader(http.StatusBadGateway)
+		default:
+			t.Errorf("unexpected outbound request to %s%s", r.Header.Get(httpxtest.HeaderOriginalHost), r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer srv.Close()
-
-	p := New(httpx.NewTestClient(srv.Client()))
+	})
 
 	cases := []struct {
-		name     string
-		req      *registry.ParseRequest
-		wantCode int
+		name         string
+		req          *registry.ParseRequest
+		wantCode     int
+		wantZeroHits bool
 	}{
-		{"empty request", &registry.ParseRequest{}, contract.CodeBadRequest},
-		{"unrecognized path", &registry.ParseRequest{URL: srv.URL + "/unknown-route"}, contract.CodeBadRequest},
-		{"deleted video 404", &registry.ParseRequest{URL: srv.URL + "/short-video/3xdeleted404"}, contract.CodeNotFound},
-		{"upstream 429", &registry.ParseRequest{URL: srv.URL + "/short-video/3xratelimit"}, contract.CodeTooManyRequests},
-		{"upstream 502", &registry.ParseRequest{URL: srv.URL + "/short-video/3xservererr"}, contract.CodeInternalError},
+		{"empty request", &registry.ParseRequest{}, contract.CodeBadRequest, true},
+		{"unrecognized path", &registry.ParseRequest{URL: "https://www.kuaishou.com/unknown-route"}, contract.CodeBadRequest, true},
+		{"deleted video 404", &registry.ParseRequest{URL: "https://www.kuaishou.com/short-video/3xdeleted404"}, contract.CodeNotFound, false},
+		{"upstream 429", &registry.ParseRequest{URL: "https://www.kuaishou.com/short-video/3xratelimit"}, contract.CodeTooManyRequests, false},
+		{"upstream 502", &registry.ParseRequest{URL: "https://www.kuaishou.com/short-video/3xservererr"}, contract.CodeInternalError, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			before := networkHits.Load()
 			_, err := p.Parse(context.Background(), tc.req)
 			if err == nil {
 				t.Fatalf("expected error with code %d, got nil", tc.wantCode)
+			}
+			if tc.wantZeroHits && networkHits.Load() != before {
+				t.Fatalf("expected zero network calls, got %d", networkHits.Load()-before)
 			}
 			var appErr *contract.AppError
 			if !errors.As(err, &appErr) || appErr.Code != tc.wantCode {
@@ -398,5 +452,225 @@ func TestParseErrorBoundaries(t *testing.T) {
 				t.Fatalf("error response must contain data:[], got %s", string(respBytes))
 			}
 		})
+	}
+}
+
+func TestSecurity_ZeroNetworkForUnknownDomainAndNonWorkPaths(t *testing.T) {
+	t.Setenv("KUAISHOU_COOKIE", "kpf=PC_WEB; userId=secret_999")
+
+	var htmlHits atomic.Int32
+	var shortHits atomic.Int32
+
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "v.kuaishou.com" && r.URL.Path == "/toProfile" {
+			shortHits.Add(1)
+			if r.Header.Get("Cookie") != "" {
+				t.Errorf("short host leaked Cookie: %q", r.Header.Get("Cookie"))
+			}
+			http.Redirect(w, r, "https://www.kuaishou.com/profile/3xuser999", http.StatusFound)
+			return
+		}
+		if origHost == "v.kuaishou.com" && r.URL.Path == "/toEvil" {
+			shortHits.Add(1)
+			http.Redirect(w, r, "https://evil.example.com/steal?token=1", http.StatusFound)
+			return
+		}
+		htmlHits.Add(1)
+		t.Errorf("unexpected outbound request to %s%s", origHost, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	zeroNetworkInputs := []struct {
+		name string
+		url  string
+	}{
+		{"unknown domain", "https://evil.example.com/short-video/3x9876543210987"},
+		{"other platform domain", "https://www.douyin.com/video/7350000000000000001"},
+		{"bare keyword domain", "https://kuaishou/short-video/3x9876543210987"},
+		{"non-work profile path", "https://www.kuaishou.com/profile/123"},
+		{"profile path smuggling photoId", "https://www.kuaishou.com/profile/123?photoId=3x9876543210987"},
+		{"unanchored prefix path", "https://www.kuaishou.com/prefix/short-video/3x9876543210987"},
+		{"rotating subdomain bad path", "https://abc.m.chenzhongtech.com/admin/secret"},
+		{"non-m chenzhongtech subdomain", "https://evil.chenzhongtech.com/fw/photo/3x9876543210987"},
+	}
+
+	for _, tc := range zeroNetworkInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := p.Parse(context.Background(), &registry.ParseRequest{URL: tc.url})
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Fatalf("expected 400 BadRequest for %q, got %v", tc.url, err)
+			}
+		})
+	}
+	if shortHits.Load() != 0 || htmlHits.Load() != 0 {
+		t.Fatalf("expected zero network calls for rejected inputs, got short=%d html=%d", shortHits.Load(), htmlHits.Load())
+	}
+
+	// Short link resolving to non-work /profile/... must NOT fetch HTML.
+	_, err := p.Parse(context.Background(), &registry.ParseRequest{URL: "https://v.kuaishou.com/toProfile"})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected 400 for short link resolving to profile, got %v", err)
+	}
+	if htmlHits.Load() != 0 {
+		t.Fatalf("expected zero HTML fetch calls after short link resolved to /profile, got %d", htmlHits.Load())
+	}
+
+	// Short link redirecting to external domain must be blocked with 400 and zero requests to evil host.
+	_, err = p.Parse(context.Background(), &registry.ParseRequest{URL: "https://v.kuaishou.com/toEvil"})
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected 400 for external redirect, got %v", err)
+	}
+	if htmlHits.Load() != 0 {
+		t.Fatalf("expected zero requests to external host, got %d", htmlHits.Load())
+	}
+}
+
+func TestSecurity_CookieScopingAndRotatingSubdomainNormalization(t *testing.T) {
+	t.Setenv("KUAISHOU_COOKIE", "kpf=PC_WEB; userId=secret_uid_42")
+
+	var (
+		sawShortPathWithoutCookie atomic.Bool
+		sawMainWithBizAndAnon     atomic.Bool
+		sawRotatingNormalized     atomic.Bool
+		sawRetryWithoutBizCookie  atomic.Bool
+		chenzhongAttempts         atomic.Int32
+		bareIDHitMainWithCookie   atomic.Bool
+	)
+
+	const validVideoHTML = `<script>window.INIT_STATE = {
+  "tusjoh_ok": {
+    "photo": {
+      "photoId": "3xscoped001",
+      "caption": "凭证隔离验证",
+      "userName": "作者",
+      "mainMvUrls": [{"url": "https://txmov2.a.kwimgs.com/upic/scoped.mp4"}]
+    }
+  }
+};</script>`
+
+	p := newMockKuaishouParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		cookie := r.Header.Get("Cookie")
+
+		switch {
+		// Case 1: www.kuaishou.com/f/... short link -> 302 to www.kuaishou.com/short-video/3xscoped001
+		case origHost == "www.kuaishou.com" && r.URL.Path == "/f/X-short99":
+			if cookie != "" {
+				t.Errorf("/f/ short-link expansion must NOT send Cookie, got %q", cookie)
+			} else {
+				sawShortPathWithoutCookie.Store(true)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "did", Value: "anon_did_99", Path: "/"})
+			http.Redirect(w, r, "https://www.kuaishou.com/short-video/3xscoped001", http.StatusFound)
+
+		case origHost == "www.kuaishou.com" && r.URL.Path == "/short-video/3xscoped001":
+			if strings.Contains(cookie, "userId=secret_uid_42") &&
+				strings.Contains(cookie, "kpf=PC_WEB") &&
+				strings.Contains(cookie, "did=anon_did_99") {
+				sawMainWithBizAndAnon.Store(true)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(validVideoHTML))
+
+		// Case 2: www.kuaishou.com/short-video/3xredirect2cz redirects to v.m.chenzhongtech.com
+		case origHost == "www.kuaishou.com" && r.URL.Path == "/short-video/3xredirect2cz":
+			if !strings.Contains(cookie, "userId=secret_uid_42") {
+				t.Errorf("expected business cookie on www.kuaishou.com, got %q", cookie)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "auth_refresh", Value: "cred_only_tok", Path: "/"})
+			http.Redirect(w, r, "https://xyz.m.chenzhongtech.com/fw/photo/3xscoped001", http.StatusFound)
+
+		// Case 3: direct rotating subdomain + secondary UA retry on v.m.chenzhongtech.com
+		case origHost == "v.m.chenzhongtech.com" && r.URL.Path == "/fw/photo/3xscoped001":
+			sawRotatingNormalized.Store(true)
+			if strings.Contains(cookie, "userId=secret_uid_42") ||
+				strings.Contains(cookie, "kpf=PC_WEB") ||
+				strings.Contains(cookie, "auth_refresh=cred_only_tok") {
+				t.Errorf("v.m.chenzhongtech.com must NEVER receive KUAISHOU_COOKIE or credentialed cookies, got %q", cookie)
+			}
+			attempt := chenzhongAttempts.Add(1)
+			if attempt == 1 {
+				// Trigger secondary UA retry with empty shell HTML
+				http.SetCookie(w, &http.Cookie{Name: "did", Value: "anon_cz_1", Path: "/"})
+				_, _ = w.Write([]byte(`<html><body>retry me</body></html>`))
+				return
+			}
+			if strings.Contains(cookie, "did=anon_cz_1") && !strings.Contains(cookie, "secret_uid_42") {
+				sawRetryWithoutBizCookie.Store(true)
+			}
+			_, _ = w.Write([]byte(validVideoHTML))
+
+		// Case 4: HTML redirect to external host is blocked
+		case origHost == "www.kuaishou.com" && r.URL.Path == "/short-video/3xhtmlevil":
+			http.Redirect(w, r, "https://evil.example.com/steal", http.StatusFound)
+
+		// Case 5: explicit bare ID
+		case origHost == "www.kuaishou.com" && r.URL.Path == "/short-video/3xbareid123":
+			if strings.Contains(cookie, "userId=secret_uid_42") {
+				bareIDHitMainWithCookie.Store(true)
+			}
+			_, _ = w.Write([]byte(validVideoHTML))
+
+		default:
+			t.Errorf("unexpected request: host=%q path=%q", origHost, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. /f/ short link -> www.kuaishou.com: zero cookie on /f/, business+anon cookie on www.kuaishou.com
+	res1, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.kuaishou.com/f/X-short99",
+	})
+	if err != nil || res1.Media == nil {
+		t.Fatalf("/f/ short link parse failed: err=%v", err)
+	}
+	if !sawShortPathWithoutCookie.Load() {
+		t.Fatal("expected /f/ short link expansion without Cookie header")
+	}
+	if !sawMainWithBizAndAnon.Load() {
+		t.Fatal("expected www.kuaishou.com work fetch to receive both KUAISHOU_COOKIE and anonymous did cookie")
+	}
+
+	// 2. Direct rotating subdomain abc.m.chenzhongtech.com/fw/photo/... normalizes to v.m.chenzhongtech.com
+	// and never sends KUAISHOU_COOKIE across primary + secondary UA retry.
+	chenzhongAttempts.Store(0)
+	res2, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://abc.m.chenzhongtech.com/fw/photo/3xscoped001?fid=9",
+	})
+	if err != nil || res2.Media == nil {
+		t.Fatalf("rotating subdomain parse failed: err=%v", err)
+	}
+	if !sawRotatingNormalized.Load() || !sawRetryWithoutBizCookie.Load() {
+		t.Fatalf("expected normalized v.m.chenzhongtech.com request and clean retry, norm=%v retry=%v",
+			sawRotatingNormalized.Load(), sawRetryWithoutBizCookie.Load())
+	}
+
+	// 3. Redirect from www.kuaishou.com -> xyz.m.chenzhongtech.com strips KUAISHOU_COOKIE and credentialed Set-Cookie!
+	chenzhongAttempts.Store(1) // succeed on first hit
+	res3, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.kuaishou.com/short-video/3xredirect2cz",
+	})
+	if err != nil || res3.Media == nil {
+		t.Fatalf("cross-host redirect within kuaishou failed: err=%v", err)
+	}
+
+	// 4. HTML fetch redirect to external domain returns 400 BadRequest
+	_, err = p.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.kuaishou.com/short-video/3xhtmlevil",
+	})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected 400 for external HTML redirect, got %v", err)
+	}
+
+	// 5. Bare explicit photo ID constructs https://www.kuaishou.com/short-video/<id> and sends KUAISHOU_COOKIE
+	res5, err := p.Parse(context.Background(), &registry.ParseRequest{
+		ID: "3xbareid123",
+	})
+	if err != nil || res5.Media == nil || !bareIDHitMainWithCookie.Load() {
+		t.Fatalf("bare ID parse failed: err=%v hit=%v", err, bareIDHitMainWithCookie.Load())
 	}
 }

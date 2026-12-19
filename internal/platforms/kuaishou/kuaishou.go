@@ -12,18 +12,29 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
+)
+
+const (
+	kuaishouPlatformName  = "kuaishou"
+	kuaishouAcceptHeader  = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+	kuaishouAcceptLang    = "zh-CN,zh;q=0.9,en;q=0.8"
+	maxShortResolveHops   = 4
+	maxHTMLRedirectHops   = 3
+	maxRedirectDrainBytes = 4096
 )
 
 var (
-	rePathContent = regexp.MustCompile(`/(short-video|long-video|photo)/([A-Za-z0-9_-]+)`)
-	reSharePath   = regexp.MustCompile(`/f/([A-Za-z0-9_-]+)`)
-	reBarePhotoID = regexp.MustCompile(`^[A-Za-z0-9_-]{8,32}$`)
+	rePathContent   = regexp.MustCompile(`^/(?:fw/)?(short-video|long-video|photo)/([A-Za-z0-9_-]+)/?$`)
+	reQueryWorkPath = regexp.MustCompile(`^/(?:(?:fw/)?(?:short-video|long-video|photo|video|story)(?:/[A-Za-z0-9_-]*)?/?)?$`)
+	reBarePhotoID   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,32}$`)
 )
 
 // Parser parses Kuaishou video, single-picture, and atlas links without requiring login cookies.
@@ -39,16 +50,22 @@ func New(client *httpx.Client) *Parser {
 	return &Parser{client: client}
 }
 
-// Info returns Kuaishou platform metadata and routing rules.
+// Info returns Kuaishou platform metadata and exact allowlist domains.
 func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
-		Name:           "kuaishou",
+		Name:           kuaishouPlatformName,
 		Label:          "快手",
-		Domains:        []string{"kuaishou.com", "v.kuaishou.com", "chenzhongtech.com", "kwai.com", "gifshow.com", "kuaishou"},
+		Domains:        shareurl.PlatformHosts(kuaishouPlatformName),
 		LegacyPaths:    []string{"/api/kuaishou/ksjx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}
+}
+
+// Match implements registry.Matcher using shareurl's exact host and rotating-subdomain rules.
+func (p *Parser) Match(extractedURL string) bool {
+	_, err := shareurl.ParseForPlatform(extractedURL, kuaishouPlatformName)
+	return err == nil
 }
 
 // Parse resolves Kuaishou share links / copywriting and returns standardized 3.0 MediaData.
@@ -57,28 +74,59 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, contract.ErrBadRequest("请输入有效的快手链接")
 	}
 
-	targetURL, err := resolveInputURL(req)
+	rawURL, bareID, err := resolveInput(req)
 	if err != nil {
 		return nil, err
 	}
 
-	baseCookie := strings.TrimSpace(req.Cookie)
-	if baseCookie == "" {
-		baseCookie = strings.TrimSpace(os.Getenv("KUAISHOU_COOKIE"))
-	}
+	var (
+		workURL        string
+		contentType    string
+		contentID      string
+		anonSessionJar = newCookieJar()
+		credSessionJar = newCookieJar()
+	)
 
-	primaryUA, secondaryUA := chooseUserAgents(targetURL)
-	finalURL, status, body, sessionCookie, err := p.fetchWithSession(ctx, targetURL, primaryUA, baseCookie, 8)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, contract.WrapError(contract.CodeGatewayTimeout, "快手页面请求超时", err)
+	if rawURL != "" {
+		// Stage 1: Validate domain, normalize rotating subdomains, and expand short links
+		// without ever sending KUAISHOU_COOKIE or req.Cookie.
+		resolveUA, _ := chooseUserAgents(rawURL)
+		resolved, resErr := shareurl.Resolve(ctx, p.client, rawURL, kuaishouPlatformName, shareurl.ResolveOptions{
+			UserAgent:             resolveUA,
+			Accept:                kuaishouAcceptHeader,
+			AcceptLanguage:        kuaishouAcceptLang,
+			MaxHops:               maxShortResolveHops,
+			CollectSessionCookies: true,
+		})
+		if resErr != nil {
+			return nil, mapShareURLError("快手短链解析失败", resErr)
 		}
-		return nil, contract.WrapError(contract.CodeInternalError, "快手页面内容获取失败", err)
+		anonSessionJar.mergeMap(resolved.SessionCookies)
+
+		// Stage 1.5: Verify the resolved URL points to a valid Kuaishou work page before fetching HTML.
+		contentType, contentID = extractWorkContentIDAndType(resolved.Parsed.Parsed)
+		if contentID == "" {
+			return nil, contract.ErrBadRequest("无法识别的快手链接类型")
+		}
+		workURL = resolved.FinalURL
+	} else {
+		workURL = "https://www.kuaishou.com/short-video/" + bareID
+		contentType = "short-video"
+		contentID = bareID
 	}
 
-	contentType, contentID := extractContentIDAndType(finalURL)
-	if contentID == "" {
-		contentType, contentID = extractContentIDAndType(targetURL)
+	baseCookie := resolveBusinessCookie(req)
+	businessJar := parseCookiePairs(baseCookie)
+
+	// Stage 2: Fetch work HTML with strict per-hop credential host scoping.
+	primaryUA, secondaryUA := chooseUserAgents(workURL)
+	finalURL, status, body, fetchErr := p.fetchWorkPage(ctx, workURL, primaryUA, businessJar, anonSessionJar, credSessionJar)
+	if fetchErr != nil {
+		return nil, mapFetchError(fetchErr)
+	}
+
+	if ft, fid := extractWorkContentIDAndTypeFromRaw(finalURL); fid != "" {
+		contentType, contentID = ft, fid
 	}
 
 	var media *contract.MediaData
@@ -86,12 +134,16 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		media = parseKuaishouHTML(string(body), contentID, contentType)
 	}
 
-	// Retry once on the resolved URL with alternate UA while preserving redirect session cookies.
-	if media == nil && finalURL != "" {
-		retryURL, retryStatus, retryBody, _, retryErr := p.fetchWithSession(ctx, finalURL, secondaryUA, sessionCookie, 4)
-		if retryErr == nil && retryStatus >= 200 && retryStatus < 400 && len(retryBody) > 0 {
-			if contentID == "" {
-				contentType, contentID = extractContentIDAndType(retryURL)
+	// Retry once on the resolved URL with alternate UA while maintaining strict credential scoping.
+	if media == nil && finalURL != "" && status != http.StatusTooManyRequests && status < 500 {
+		retryURL, retryStatus, retryBody, retryErr := p.fetchWorkPage(ctx, finalURL, secondaryUA, businessJar, anonSessionJar, credSessionJar)
+		if retryErr != nil {
+			if isShareURLPolicyError(retryErr) {
+				return nil, mapShareURLError("快手页面跳转校验失败", retryErr)
+			}
+		} else if retryStatus >= 200 && retryStatus < 400 && len(retryBody) > 0 {
+			if ft, fid := extractWorkContentIDAndTypeFromRaw(retryURL); fid != "" {
+				contentType, contentID = ft, fid
 			}
 			media = parseKuaishouHTML(string(retryBody), contentID, contentType)
 		}
@@ -114,13 +166,10 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	return nil, contract.ErrNotFound("未找到有效媒体信息")
 }
 
-func resolveInputURL(req *registry.ParseRequest) (string, error) {
+func resolveInput(req *registry.ParseRequest) (rawURL, bareID string, err error) {
 	for _, candidate := range []string{req.URL, req.RawText} {
 		if u, ok := httpx.ExtractURL(candidate); ok {
-			parsed, err := url.Parse(u)
-			if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != "" {
-				return u, nil
-			}
+			return u, "", nil
 		}
 	}
 
@@ -129,9 +178,28 @@ func resolveInputURL(req *registry.ParseRequest) (string, error) {
 		id = req.Param("photoId", req.Param("photo_id", ""))
 	}
 	if id != "" && reBarePhotoID.MatchString(id) {
-		return "https://www.kuaishou.com/short-video/" + id, nil
+		return "", id, nil
 	}
-	return "", contract.ErrBadRequest("请输入有效的快手链接")
+	return "", "", contract.ErrBadRequest("请输入有效的快手链接")
+}
+
+func resolveBusinessCookie(req *registry.ParseRequest) string {
+	var raw string
+	if req != nil {
+		raw = strings.TrimSpace(req.Cookie)
+		if raw == "" {
+			raw = strings.TrimSpace(req.Param("cookie", ""))
+		}
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("KUAISHOU_COOKIE"))
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, raw)
 }
 
 func chooseUserAgents(rawURL string) (primary, secondary string) {
@@ -144,64 +212,147 @@ func chooseUserAgents(rawURL string) (primary, secondary string) {
 	return httpx.MobileUA, httpx.DesktopUA
 }
 
-// fetchWithSession follows 3xx hops manually using GET while accumulating Set-Cookie headers
-// (such as did / didv) across redirects and ensuring UA-consistent headers on every hop.
-func (p *Parser) fetchWithSession(
+// fetchWorkPage fetches a Kuaishou work HTML page using manual DoNoRedirect control (at most
+// maxHTMLRedirectHops = 3). Every hop must remain within the "kuaishou" platform allowlist, and
+// business cookies (KUAISHOU_COOKIE / req.Cookie) are attached ONLY when shareurl.AllowsCredentials
+// returns true for the exact hop URL (strictly kuaishou.com / www.kuaishou.com / m.kuaishou.com).
+func (p *Parser) fetchWorkPage(
 	ctx context.Context,
 	startURL string,
 	userAgent string,
-	initialCookie string,
-	maxHops int,
-) (finalURL string, statusCode int, body []byte, mergedCookie string, err error) {
-	if maxHops <= 0 {
-		maxHops = 8
+	businessJar *cookieJar,
+	anonSessionJar *cookieJar,
+	credSessionJar *cookieJar,
+) (finalURL string, statusCode int, body []byte, err error) {
+	current, err := shareurl.ParseForPlatform(startURL, kuaishouPlatformName)
+	if err != nil {
+		return startURL, 0, nil, err
 	}
-	jar := parseCookiePairs(initialCookie)
-	current := startURL
 
-	for hop := 0; hop <= maxHops; hop++ {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+	seen := map[string]struct{}{
+		current.RequestURL(): {},
+	}
+
+	for hop := 0; hop <= maxHTMLRedirectHops; hop++ {
+		reqURL := current.RequestURL()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if reqErr != nil {
-			return current, 0, nil, formatCookiePairs(jar), reqErr
+			return current.URL, 0, nil, reqErr
 		}
 		req.Header.Set("User-Agent", userAgent)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-		if cookieStr := formatCookiePairs(jar); cookieStr != "" {
+		req.Header.Set("Accept", kuaishouAcceptHeader)
+		req.Header.Set("Accept-Language", kuaishouAcceptLang)
+
+		credAllowed := shareurl.AllowsCredentials(kuaishouPlatformName, reqURL)
+		if cookieStr := formatScopedCookies(credAllowed, businessJar, anonSessionJar, credSessionJar); cookieStr != "" {
 			req.Header.Set("Cookie", cookieStr)
 		}
 
 		resp, doErr := p.client.DoNoRedirect(req)
 		if doErr != nil {
-			return current, 0, nil, formatCookiePairs(jar), doErr
+			return current.URL, 0, nil, doErr
 		}
 
 		for _, c := range resp.Cookies() {
-			if c.Name != "" && c.Value != "" {
-				jar.set(c.Name, c.Value)
+			if credAllowed {
+				credSessionJar.setSafe(c.Name, c.Value)
+			} else {
+				anonSessionJar.setSafe(c.Name, c.Value)
 			}
 		}
 
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := strings.TrimSpace(resp.Header.Get("Location"))
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if httpx.IsRedirectStatus(resp.StatusCode) {
+			locs := resp.Header.Values("Location")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRedirectDrainBytes))
 			_ = resp.Body.Close()
+
+			if len(locs) > 1 {
+				return current.URL, resp.StatusCode, nil, shareurl.ErrMultipleLocations
+			}
+			if len(locs) == 0 {
+				return current.URL, resp.StatusCode, nil, nil
+			}
+			loc := strings.Trim(locs[0], " \t")
 			if loc == "" {
-				return current, resp.StatusCode, nil, formatCookiePairs(jar), nil
+				return current.URL, resp.StatusCode, nil, nil
 			}
-			next, parseErr := req.URL.Parse(loc)
-			if parseErr != nil {
-				return current, resp.StatusCode, nil, formatCookiePairs(jar), parseErr
+			if hop == maxHTMLRedirectHops {
+				return current.URL, resp.StatusCode, nil, shareurl.ErrTooManyHops
 			}
-			current = next.String()
+			if len(loc) > shareurl.MaxURLLength || hasUnsafeLocationBytes(loc) {
+				return current.URL, resp.StatusCode, nil, shareurl.ErrInvalidURL
+			}
+
+			nextRaw := loc
+			lowerLoc := strings.ToLower(loc)
+			if !strings.HasPrefix(lowerLoc, "http://") && !strings.HasPrefix(lowerLoc, "https://") {
+				nextURL, parseErr := req.URL.Parse(loc)
+				if parseErr != nil || nextURL == nil {
+					return current.URL, resp.StatusCode, nil, shareurl.ErrInvalidURL
+				}
+				nextRaw = nextURL.String()
+			}
+
+			nextParsed, valErr := shareurl.ParseForPlatform(nextRaw, kuaishouPlatformName)
+			if valErr != nil {
+				return current.URL, resp.StatusCode, nil, valErr
+			}
+
+			nextReqURL := nextParsed.RequestURL()
+			if _, visited := seen[nextReqURL]; visited {
+				return current.URL, resp.StatusCode, nil, shareurl.ErrRedirectLoop
+			}
+			seen[nextReqURL] = struct{}{}
+			current = nextParsed
 			continue
 		}
 
 		data, readErr := httpx.ReadResponseBody(resp, p.client.MaxBodyBytes())
-		return current, resp.StatusCode, data, formatCookiePairs(jar), readErr
+		return current.URL, resp.StatusCode, data, readErr
 	}
 
-	return current, 0, nil, formatCookiePairs(jar), httpx.ErrTooManyRedirects
+	return current.URL, 0, nil, shareurl.ErrTooManyHops
+}
+
+func hasUnsafeLocationBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x20 || b == 0x7f || b == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func mapShareURLError(prefix string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, "快手短链解析超时", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的快手链接", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, prefix, err)
+}
+
+func mapFetchError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, "快手页面请求超时", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "快手页面跳转校验失败", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, "快手页面内容获取失败", err)
 }
 
 type cookieJar struct {
@@ -209,8 +360,12 @@ type cookieJar struct {
 	values map[string]string
 }
 
+func newCookieJar() *cookieJar {
+	return &cookieJar{values: make(map[string]string)}
+}
+
 func parseCookiePairs(raw string) *cookieJar {
-	j := &cookieJar{values: make(map[string]string)}
+	j := newCookieJar()
 	for _, part := range strings.Split(raw, ";") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -220,20 +375,65 @@ func parseCookiePairs(raw string) *cookieJar {
 		if eq <= 0 {
 			continue
 		}
-		k := strings.TrimSpace(part[:eq])
-		v := strings.TrimSpace(part[eq+1:])
-		if k != "" && v != "" {
-			j.set(k, v)
-		}
+		j.setSafe(part[:eq], part[eq+1:])
 	}
 	return j
 }
 
-func (j *cookieJar) set(k, v string) {
+func (j *cookieJar) setSafe(k, v string) {
+	k = strings.TrimSpace(k)
+	v = strings.TrimSpace(v)
+	if k == "" || v == "" {
+		return
+	}
+	for i := 0; i < len(k); i++ {
+		if k[i] <= 0x20 || k[i] == 0x7f || k[i] == ';' || k[i] == '=' {
+			return
+		}
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f || v[i] == ';' {
+			return
+		}
+	}
 	if _, exists := j.values[k]; !exists {
 		j.order = append(j.order, k)
 	}
 	j.values[k] = v
+}
+
+func (j *cookieJar) mergeMap(m map[string]string) {
+	if len(m) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		j.setSafe(k, m[k])
+	}
+}
+
+func formatScopedCookies(credAllowed bool, businessJar, anonSessionJar, credSessionJar *cookieJar) string {
+	merged := newCookieJar()
+	if credAllowed && businessJar != nil {
+		for _, k := range businessJar.order {
+			merged.setSafe(k, businessJar.values[k])
+		}
+	}
+	if anonSessionJar != nil {
+		for _, k := range anonSessionJar.order {
+			merged.setSafe(k, anonSessionJar.values[k])
+		}
+	}
+	if credAllowed && credSessionJar != nil {
+		for _, k := range credSessionJar.order {
+			merged.setSafe(k, credSessionJar.values[k])
+		}
+	}
+	return formatCookiePairs(merged)
 }
 
 func formatCookiePairs(j *cookieJar) string {
@@ -249,7 +449,7 @@ func formatCookiePairs(j *cookieJar) string {
 	return strings.Join(parts, "; ")
 }
 
-func extractContentIDAndType(rawURL string) (contentType, contentID string) {
+func extractWorkContentIDAndTypeFromRaw(rawURL string) (contentType, contentID string) {
 	if rawURL == "" {
 		return "", ""
 	}
@@ -257,16 +457,29 @@ func extractContentIDAndType(rawURL string) (contentType, contentID string) {
 	if err != nil {
 		return "", ""
 	}
+	return extractWorkContentIDAndType(u)
+}
+
+// extractWorkContentIDAndType validates that u targets a Kuaishou work page
+// (anchored ^/(?:fw/)?(short-video|long-video|photo)/([A-Za-z0-9_-]+)/?$ or a known
+// Kuaishou work path carrying a valid photoId/photo_id query parameter).
+func extractWorkContentIDAndType(u *url.URL) (contentType, contentID string) {
+	if u == nil {
+		return "", ""
+	}
+	if u.Path != u.EscapedPath() {
+		return "", ""
+	}
 	if m := rePathContent.FindStringSubmatch(u.Path); len(m) == 3 {
 		return m[1], m[2]
 	}
-	for _, key := range []string{"photoId", "photo_id", "id"} {
-		if val := strings.TrimSpace(u.Query().Get(key)); val != "" && reBarePhotoID.MatchString(val) {
-			return "photo", val
+	if reQueryWorkPath.MatchString(u.Path) {
+		q := u.Query()
+		for _, key := range []string{"photoId", "photo_id"} {
+			if val := strings.TrimSpace(q.Get(key)); val != "" && reBarePhotoID.MatchString(val) {
+				return "photo", val
+			}
 		}
-	}
-	if m := reSharePath.FindStringSubmatch(u.Path); len(m) == 2 {
-		return "share", m[1]
 	}
 	return "", ""
 }
@@ -1134,10 +1347,6 @@ func toHTTPS(raw string) string {
 		return "https:" + raw
 	}
 	if strings.HasPrefix(raw, "http://") {
-		// Keep http:// for local 127.0.0.1 / localhost unit-test servers.
-		if strings.HasPrefix(raw, "http://127.0.0.1") || strings.HasPrefix(raw, "http://localhost") || strings.HasPrefix(raw, "http://[::1]") {
-			return raw
-		}
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw
