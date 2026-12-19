@@ -10,18 +10,25 @@ import (
 	"net/http"
 	"net/url"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/proxy"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 	"github.com/jiuhunwl/short_videos/internal/ssrf"
 )
 
-const maxParseBodyBytes int64 = 64 * 1024
+const (
+	maxBatchParseItems    = 10
+	maxBatchExtractItems  = 50
+	batchParseConcurrency = 3
+)
 
 // LegacyRoute maps a legacy PHP/Python endpoint path to a registered canonical platform name and optional sub-mode.
 type LegacyRoute struct {
@@ -81,6 +88,9 @@ func New(deps Dependencies) (*Server, error) {
 	if cfg.ProxyTimeout <= 0 {
 		cfg.ProxyTimeout = 300 * time.Second
 	}
+	if cfg.MaxParseBodyBytes <= 0 {
+		cfg.MaxParseBodyBytes = DefaultMaxParseBodyBytes
+	}
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -136,6 +146,7 @@ func (s *Server) buildMux() *http.ServeMux {
 
 	// Modern REST parsing endpoints
 	mux.HandleFunc("/api/v1/parse", s.handleAutoParse)
+	mux.HandleFunc("/api/v1/parse/batch", s.handleBatchParse)
 	mux.HandleFunc("/api/v1/parse/{platform}", s.handlePlatformParse)
 
 	// Modern & legacy streaming anti-hotlink proxy endpoints
@@ -160,7 +171,7 @@ func (s *Server) buildMux() *http.ServeMux {
 			writeJSON(w, http.StatusOK, contract.OK(map[string]any{
 				"service":   "short_videos",
 				"version":   "3.0-go",
-				"endpoints": []string{"/api/v1/parse", "/api/v1/parse/{platform}", "/api/v1/proxy", "/api/v1/platforms", "/healthz"},
+				"endpoints": []string{"/api/v1/parse", "/api/v1/parse/batch", "/api/v1/parse/{platform}", "/api/v1/proxy", "/api/v1/platforms", "/healthz"},
 			}, "short_videos Go 服务运行中"))
 			return
 		}
@@ -194,12 +205,19 @@ func (s *Server) handlePlatforms(w http.ResponseWriter, r *http.Request) {
 	}, "获取成功"))
 }
 
+func (s *Server) maxBodyBytes() int64 {
+	if s != nil && s.cfg.MaxParseBodyBytes > 0 {
+		return s.cfg.MaxParseBodyBytes
+	}
+	return DefaultMaxParseBodyBytes
+}
+
 func (s *Server) handleAutoParse(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 POST 请求"))
 		return
 	}
-	parseReq, err := decodeParseRequest(r)
+	parseReq, err := decodeParseRequestWithLimit(r, s.maxBodyBytes())
 	if err != nil {
 		writeJSON(w, http.StatusOK, contract.FromError(err))
 		return
@@ -230,7 +248,7 @@ func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform,
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 POST 请求"))
 		return
 	}
-	parseReq, err := decodeParseRequest(r)
+	parseReq, err := decodeParseRequestWithLimit(r, s.maxBodyBytes())
 	if err != nil {
 		writeJSON(w, http.StatusOK, contract.FromError(err))
 		return
@@ -308,7 +326,7 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		// 2. Universal CORS headers & OPTIONS -> 204 No Content preflight
 		rec.Header().Set("Access-Control-Allow-Origin", "*")
 		rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-		rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Tt-Token-Supplement, Range, If-Range")
+		rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
 		if r.Method == http.MethodOptions {
 			rec.WriteHeader(http.StatusNoContent)
 			return
@@ -355,6 +373,13 @@ func verifyAPIKey(r *http.Request, expected string) bool {
 }
 
 func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {
+	return decodeParseRequestWithLimit(r, DefaultMaxParseBodyBytes)
+}
+
+func decodeParseRequestWithLimit(r *http.Request, maxBodyLimit int64) (*registry.ParseRequest, error) {
+	if maxBodyLimit <= 0 {
+		maxBodyLimit = DefaultMaxParseBodyBytes
+	}
 	params := make(map[string]string)
 
 	for k, vals := range r.URL.Query() {
@@ -374,7 +399,7 @@ func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {
 
 	var rawTextBody string
 	if r.Method == http.MethodPost && r.Body != nil {
-		body, err := httpx.ReadBodyLimit(r.Body, maxParseBodyBytes)
+		body, err := httpx.ReadBodyLimit(r.Body, maxBodyLimit)
 		if err != nil {
 			return nil, contract.ErrBadRequest("请求体过大或读取失败")
 		}
@@ -383,15 +408,16 @@ func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {
 			ct := strings.ToLower(r.Header.Get("Content-Type"))
 			switch {
 			case strings.Contains(ct, "application/json") || (ct == "" && trimmed[0] == '{'):
-				dec := json.NewDecoder(bytes.NewReader(trimmed))
-				dec.UseNumber()
-				var m map[string]any
-				if err := dec.Decode(&m); err != nil {
+				var rawMap map[string]json.RawMessage
+				if err := json.Unmarshal(trimmed, &rawMap); err != nil {
 					return nil, contract.ErrBadRequest("JSON 请求体格式不正确")
 				}
-				for k, v := range m {
+				for k, rawVal := range rawMap {
 					key := strings.ToLower(strings.TrimSpace(k))
-					if s := stringifyJSONScalar(v); s != "" {
+					if key == "" {
+						continue
+					}
+					if s := decodeJSONParamValue(key, rawVal); s != "" {
 						params[key] = s
 					}
 				}
@@ -442,6 +468,15 @@ func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {
 		params["token_supplement"] = tokenSupp
 	}
 
+	if rednoteCookie := firstNonEmpty(
+		r.Header.Get("X-Rednote-Cookie"),
+		params["rednote_cookie"],
+		params["x-rednote-cookie"],
+	); rednoteCookie != "" {
+		params["rednote_cookie"] = rednoteCookie
+	}
+	delete(params, "x-rednote-cookie")
+
 	cookie := strings.TrimSpace(r.Header.Get("X-Platform-Cookie"))
 	if cookie == "" {
 		cookie = strings.TrimSpace(r.Header.Get("X-Cookie"))
@@ -465,10 +500,592 @@ func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {
 	}, nil
 }
 
+func decodeJSONParamValue(key string, rawVal json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawVal)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if key == "initial_state" && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var compactBuf bytes.Buffer
+		if err := json.Compact(&compactBuf, trimmed); err == nil {
+			return compactBuf.String()
+		}
+		return string(trimmed)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return ""
+	}
+	return stringifyJSONScalar(val)
+}
+
+type batchParseRequest struct {
+	URLs        []string
+	Text        string
+	URL         string
+	ExtractOnly bool
+	Quality     string
+	Cookie      string
+	Mode        string
+	Params      map[string]string
+}
+
+type batchExtractItem struct {
+	Index    int    `json:"index"`
+	Raw      string `json:"raw"`
+	URL      string `json:"url"`
+	Platform string `json:"platform"`
+	IsShort  bool   `json:"is_short"`
+}
+
+type batchParseItemResult struct {
+	Index    int    `json:"index"`
+	InputURL string `json:"input_url"`
+	Platform string `json:"platform"`
+	Code     int    `json:"code"`
+	Msg      string `json:"msg"`
+	Data     any    `json:"data"`
+}
+
+type batchTask struct {
+	inputURL string
+	parseURL string
+	platform string
+	valid    bool
+	errMsg   string
+}
+
+func (s *Server) handleBatchParse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 POST 请求"))
+		return
+	}
+
+	batchReq, err := s.decodeBatchRequest(r)
+	if err != nil {
+		writeJSON(w, http.StatusOK, contract.FromError(err))
+		return
+	}
+
+	if batchReq.ExtractOnly {
+		s.serveBatchExtractOnly(w, batchReq)
+		return
+	}
+
+	var tasks []batchTask
+	seenCanonical := make(map[string]struct{})
+	anyUnsupportedHTTP := false
+
+	for _, rawElem := range batchReq.URLs {
+		elem := strings.TrimSpace(rawElem)
+		if elem == "" {
+			continue
+		}
+		if isSingleURLWithBackslash(elem) {
+			tasks = append(tasks, batchTask{
+				inputURL: elem,
+				valid:    false,
+				errMsg:   "不支持您输入的链接平台",
+			})
+			continue
+		}
+		segLinks, hasBadHTTP := s.extractOrderedSegmentLinks(elem)
+		if len(segLinks) == 0 {
+			errMsg := "请输入有效的链接"
+			if hasBadHTTP || strings.Contains(elem, "://") {
+				errMsg = "不支持您输入的链接平台"
+			}
+			badInput := elem
+			if firstHTTP := httpx.ExtractFirstURL(elem); firstHTTP != "" {
+				badInput = firstHTTP
+			}
+			tasks = append(tasks, batchTask{
+				inputURL: badInput,
+				valid:    false,
+				errMsg:   errMsg,
+			})
+			continue
+		}
+		for _, link := range segLinks {
+			if _, dup := seenCanonical[link.URL]; dup {
+				continue
+			}
+			seenCanonical[link.URL] = struct{}{}
+			tasks = append(tasks, batchTask{
+				inputURL: link.Raw,
+				parseURL: link.URL,
+				platform: link.Platform,
+				valid:    true,
+			})
+		}
+	}
+
+	for _, seg := range uniqueNonEmptySegments(batchReq.Text, batchReq.URL) {
+		if isSingleURLWithBackslash(seg) {
+			anyUnsupportedHTTP = true
+			continue
+		}
+		segLinks, hasBadHTTP := s.extractOrderedSegmentLinks(seg)
+		if hasBadHTTP || strings.Contains(seg, "://") {
+			if len(segLinks) == 0 {
+				anyUnsupportedHTTP = true
+			}
+		}
+		for _, link := range segLinks {
+			if _, dup := seenCanonical[link.URL]; dup {
+				continue
+			}
+			seenCanonical[link.URL] = struct{}{}
+			tasks = append(tasks, batchTask{
+				inputURL: link.Raw,
+				parseURL: link.URL,
+				platform: link.Platform,
+				valid:    true,
+			})
+		}
+	}
+
+	if len(tasks) == 0 {
+		if anyUnsupportedHTTP {
+			writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "不支持您输入的链接平台"))
+			return
+		}
+		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "未在输入中识别到受支持的平台链接"))
+		return
+	}
+
+	if len(tasks) > maxBatchParseItems {
+		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "单次批量解析最多支持 10 条链接"))
+		return
+	}
+
+	results := make([]batchParseItemResult, len(tasks))
+	sem := make(chan struct{}, batchParseConcurrency)
+	var wg sync.WaitGroup
+
+	for idx, task := range tasks {
+		if !task.valid {
+			results[idx] = batchParseItemResult{
+				Index:    idx,
+				InputURL: task.inputURL,
+				Platform: "",
+				Code:     contract.CodeBadRequest,
+				Msg:      task.errMsg,
+				Data:     []any{},
+			}
+			continue
+		}
+
+		wg.Add(1)
+		go func(i int, t batchTask) {
+			defer wg.Done()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				failResp := contract.FromError(r.Context().Err())
+				results[i] = batchParseItemResult{
+					Index:    i,
+					InputURL: t.inputURL,
+					Platform: t.platform,
+					Code:     failResp.Code,
+					Msg:      failResp.Msg,
+					Data:     []any{},
+				}
+				return
+			}
+
+			itemParams := make(map[string]string, len(batchReq.Params)+1)
+			for k, v := range batchReq.Params {
+				itemParams[k] = v
+			}
+
+			itemReq := &registry.ParseRequest{
+				URL:     t.parseURL,
+				RawText: t.parseURL,
+				Quality: batchReq.Quality,
+				Cookie:  batchReq.Cookie,
+				Mode:    batchReq.Mode,
+				Params:  itemParams,
+			}
+
+			itemCtx, cancel := context.WithTimeout(r.Context(), s.cfg.ParseTimeout)
+			defer cancel()
+
+			parseRes, parseErr := s.reg.ParseAuto(itemCtx, itemReq)
+			var resp contract.Response
+			if parseErr != nil {
+				resp = contract.FromError(parseErr)
+			} else {
+				resp = parseRes.ToResponse()
+			}
+
+			itemData := resp.Data
+			if resp.Code != contract.CodeOK || itemData == nil {
+				itemData = []any{}
+			} else if md, ok := itemData.(*contract.MediaData); ok && md != nil {
+				cp := *md
+				cp.Normalize()
+				itemData = &cp
+			} else if mdVal, ok := itemData.(contract.MediaData); ok {
+				mdVal.Normalize()
+				itemData = mdVal
+			}
+
+			results[i] = batchParseItemResult{
+				Index:    i,
+				InputURL: t.inputURL,
+				Platform: t.platform,
+				Code:     resp.Code,
+				Msg:      resp.Msg,
+				Data:     itemData,
+			}
+		}(idx, task)
+	}
+
+	wg.Wait()
+
+	succeeded := 0
+	for _, item := range results {
+		if item.Code == contract.CodeOK {
+			succeeded++
+		}
+	}
+	failed := len(results) - succeeded
+
+	writeJSON(w, http.StatusOK, contract.OK(map[string]any{
+		"total":     len(results),
+		"succeeded": succeeded,
+		"failed":    failed,
+		"items":     results,
+	}, "批量解析完成"))
+}
+
+func (s *Server) serveBatchExtractOnly(w http.ResponseWriter, batchReq *batchParseRequest) {
+	var extracted []batchExtractItem
+	seenCanonical := make(map[string]struct{})
+
+	appendFromSegment := func(seg string) {
+		if isSingleURLWithBackslash(seg) {
+			return
+		}
+		segLinks, _ := s.extractOrderedSegmentLinks(seg)
+		for _, link := range segLinks {
+			if _, dup := seenCanonical[link.URL]; dup {
+				continue
+			}
+			seenCanonical[link.URL] = struct{}{}
+			extracted = append(extracted, batchExtractItem{
+				Index:    len(extracted),
+				Raw:      link.Raw,
+				URL:      link.URL,
+				Platform: link.Platform,
+				IsShort:  link.IsShort,
+			})
+		}
+	}
+
+	for _, rawElem := range batchReq.URLs {
+		if elem := strings.TrimSpace(rawElem); elem != "" {
+			appendFromSegment(elem)
+		}
+	}
+	for _, seg := range uniqueNonEmptySegments(batchReq.Text, batchReq.URL) {
+		appendFromSegment(seg)
+	}
+
+	if len(extracted) == 0 {
+		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "未在输入中识别到受支持的平台链接"))
+		return
+	}
+	if len(extracted) > maxBatchExtractItems {
+		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "单次批量提取最多支持 50 条链接"))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, contract.OK(map[string]any{
+		"count": len(extracted),
+		"items": extracted,
+	}, "链接提取成功"))
+}
+
+func (s *Server) decodeBatchRequest(r *http.Request) (*batchParseRequest, error) {
+	params := make(map[string]string)
+	var urlList []string
+
+	for k, vals := range r.URL.Query() {
+		key := strings.ToLower(strings.TrimSpace(k))
+		if key == "urls" || key == "urls[]" {
+			for _, v := range vals {
+				if sv := strings.TrimSpace(v); sv != "" {
+					urlList = append(urlList, sv)
+				}
+			}
+			continue
+		}
+		if len(vals) > 0 {
+			params[key] = strings.TrimSpace(vals[0])
+		}
+	}
+
+	var rawTextBody string
+	if r.Body != nil {
+		body, err := httpx.ReadBodyLimit(r.Body, s.maxBodyBytes())
+		if err != nil {
+			return nil, contract.ErrBadRequest("请求体过大或读取失败")
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 {
+			ct := strings.ToLower(r.Header.Get("Content-Type"))
+			switch {
+			case strings.Contains(ct, "application/json") || (ct == "" && trimmed[0] == '{'):
+				var rawMap map[string]json.RawMessage
+				if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+					return nil, contract.ErrBadRequest("JSON 请求体格式不正确")
+				}
+				for k, rawVal := range rawMap {
+					key := strings.ToLower(strings.TrimSpace(k))
+					if key == "" {
+						continue
+					}
+					if key == "urls" {
+						tv := bytes.TrimSpace(rawVal)
+						if len(tv) == 0 || bytes.Equal(tv, []byte("null")) {
+							continue
+						}
+						var arr []string
+						if err := json.Unmarshal(tv, &arr); err != nil {
+							return nil, contract.ErrBadRequest("urls 字段必须为字符串数组")
+						}
+						urlList = append(urlList, arr...)
+						continue
+					}
+					if val := decodeJSONParamValue(key, rawVal); val != "" {
+						params[key] = val
+					}
+				}
+			case strings.Contains(ct, "application/x-www-form-urlencoded"):
+				vals, err := url.ParseQuery(string(trimmed))
+				if err != nil {
+					return nil, contract.ErrBadRequest("表单请求体格式不正确")
+				}
+				for k, list := range vals {
+					key := strings.ToLower(strings.TrimSpace(k))
+					if key == "urls" || key == "urls[]" {
+						urlList = append(urlList, list...)
+						continue
+					}
+					if len(list) > 0 {
+						params[key] = strings.TrimSpace(list[0])
+					}
+				}
+			default:
+				if vals, err := url.ParseQuery(string(trimmed)); err == nil && (vals.Get("url") != "" || vals.Get("text") != "" || len(vals["urls"]) > 0 || len(vals["urls[]"]) > 0) {
+					for k, list := range vals {
+						key := strings.ToLower(strings.TrimSpace(k))
+						if key == "urls" || key == "urls[]" {
+							urlList = append(urlList, list...)
+							continue
+						}
+						if len(list) > 0 {
+							params[key] = strings.TrimSpace(list[0])
+						}
+					}
+				} else {
+					rawTextBody = string(trimmed)
+				}
+			}
+		}
+	}
+
+	if tokenSupp := firstNonEmpty(
+		r.Header.Get("X-Tt-Token-Supplement"),
+		r.Header.Get("X-Doubao-Token-Supplement"),
+		params["token_supplement"],
+		params["x-tt-token-supplement"],
+	); tokenSupp != "" {
+		params["token_supplement"] = tokenSupp
+	}
+
+	if rednoteCookie := firstNonEmpty(
+		r.Header.Get("X-Rednote-Cookie"),
+		params["rednote_cookie"],
+		params["x-rednote-cookie"],
+	); rednoteCookie != "" {
+		params["rednote_cookie"] = rednoteCookie
+	}
+
+	cookie := firstNonEmpty(
+		r.Header.Get("X-Platform-Cookie"),
+		r.Header.Get("X-Cookie"),
+		params["cookie"],
+	)
+	extractOnly := parseBoolFlag(params["extract_only"])
+	quality := firstNonEmpty(params["quality"], params["level"], params["qn"])
+	mode := params["mode"]
+	textVal := firstNonEmpty(params["text"], rawTextBody)
+	urlVal := params["url"]
+
+	// Clean control/meta keys before forwarding shared params to sub-requests
+	forwarded := make(map[string]string)
+	for _, allowedKey := range []string{
+		"codec", "image_format", "include_comments", "resolve_red_id", "probe_size",
+		"rednote_cookie", "token_supplement", "level", "qn",
+	} {
+		if v := strings.TrimSpace(params[allowedKey]); v != "" {
+			forwarded[allowedKey] = v
+		}
+	}
+
+	return &batchParseRequest{
+		URLs:        urlList,
+		Text:        textVal,
+		URL:         urlVal,
+		ExtractOnly: extractOnly,
+		Quality:     quality,
+		Cookie:      cookie,
+		Mode:        mode,
+		Params:      forwarded,
+	}, nil
+}
+
+type positionedParsedURL struct {
+	pos    int
+	seq    int
+	parsed *shareurl.ParsedURL
+}
+
+func (s *Server) extractOrderedSegmentLinks(segment string) ([]*shareurl.ParsedURL, bool) {
+	if strings.TrimSpace(segment) == "" {
+		return nil, false
+	}
+
+	httpURLs := httpx.ExtractAllURLs(segment)
+	bareURLs := shareurl.ExtractAllBareURLs(segment, "")
+
+	var items []positionedParsedURL
+	hasUnsupportedHTTP := false
+	seq := 0
+
+	cursor := 0
+	for _, u := range httpURLs {
+		pos := len(segment)
+		if idx := strings.Index(segment[cursor:], u); idx >= 0 {
+			pos = cursor + idx
+			cursor = pos + len(u)
+		} else if idx := strings.Index(segment, u); idx >= 0 {
+			pos = idx
+		}
+
+		if parsed, err := shareurl.Parse(u); err == nil && parsed != nil {
+			if _, registered := s.reg.Get(parsed.Platform); registered {
+				cp := *parsed
+				cp.Raw = u
+				items = append(items, positionedParsedURL{pos: pos, seq: seq, parsed: &cp})
+				seq++
+				continue
+			}
+		}
+
+		if p, _, ok := s.reg.Detect(u); ok && p != nil {
+			items = append(items, positionedParsedURL{
+				pos: pos,
+				seq: seq,
+				parsed: &shareurl.ParsedURL{
+					Platform: p.Info().Name,
+					Raw:      u,
+					URL:      u,
+					IsShort:  false,
+				},
+			})
+			seq++
+			continue
+		}
+
+		hasUnsupportedHTTP = true
+	}
+
+	bCursor := 0
+	for _, b := range bareURLs {
+		if b == nil {
+			continue
+		}
+		if _, registered := s.reg.Get(b.Platform); !registered {
+			continue
+		}
+		pos := len(segment)
+		if idx := strings.Index(segment[bCursor:], b.Raw); idx >= 0 {
+			pos = bCursor + idx
+			bCursor = pos + len(b.Raw)
+		} else if idx := strings.Index(segment, b.Raw); idx >= 0 {
+			pos = idx
+		}
+		cp := *b
+		items = append(items, positionedParsedURL{pos: pos, seq: seq, parsed: &cp})
+		seq++
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].pos != items[j].pos {
+			return items[i].pos < items[j].pos
+		}
+		return items[i].seq < items[j].seq
+	})
+
+	out := make([]*shareurl.ParsedURL, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if _, dup := seen[it.parsed.URL]; dup {
+			continue
+		}
+		seen[it.parsed.URL] = struct{}{}
+		out = append(out, it.parsed)
+	}
+	return out, hasUnsupportedHTTP
+}
+
+func uniqueNonEmptySegments(a, b string) []string {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	switch {
+	case ta != "" && tb != "" && ta != tb:
+		return []string{ta, tb}
+	case ta != "":
+		return []string{ta}
+	case tb != "":
+		return []string{tb}
+	default:
+		return nil
+	}
+}
+
+func isSingleURLWithBackslash(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") || !strings.Contains(s, "\\") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func parseBoolFlag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 var knownOuterParamKeys = map[string]bool{
 	"url": true, "text": true, "id": true, "ids": true, "share_id": true, "aweme_id": true, "item_id": true,
 	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
-	"page": true, "p": true, "count": true, "cookie": true, "token_supplement": true, "x-tt-token-supplement": true,
+	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
+	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true,
+	"codec": true, "image_format": true, "include_comments": true, "resolve_red_id": true, "probe_size": true,
 	"mode": true, "type": true, "key": true,
 }
 
@@ -499,7 +1116,10 @@ func recoverUnencodedQueryURL(rawQuery string) string {
 		}
 	}
 
-	for _, marker := range []string{"&key=", "&quality=", "&level=", "&qn=", "&page=", "&count=", "&cookie=", "&mode="} {
+	for _, marker := range []string{
+		"&key=", "&quality=", "&level=", "&qn=", "&page=", "&count=", "&cookie=", "&rednote_cookie=",
+		"&mode=", "&codec=", "&image_format=", "&include_comments=", "&resolve_red_id=", "&probe_size=",
+	} {
 		if mIdx := strings.Index(tail, marker); mIdx >= 0 {
 			tail = tail[:mIdx]
 		}

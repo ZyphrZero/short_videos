@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -231,29 +232,52 @@ func (reg *Registry) List() []PlatformInfo {
 	return out
 }
 
-// Detect extracts the first HTTP(S) URL from input and matches it against registered parsers.
+// Detect extracts the first supported platform URL from input (scanning HTTP(S) URLs in appearance
+// order first, and falling back to scheme-less allowlisted bare platform URLs only when no HTTP(S) URL exists)
+// and matches it against registered parsers.
 // Built-in platforms match strictly via shareurl's exact host allowlist (never bare keyword substrings
 // or media CDNs); custom non-built-in parsers support custom Matcher and exact multi-label domains.
 func (reg *Registry) Detect(input string) (Parser, string, bool) {
-	extracted, ok := httpx.ExtractURL(input)
-	if !ok {
+	httpURLs := httpx.ExtractAllURLs(input)
+	if len(httpURLs) > 0 {
+		reg.mu.RLock()
+		defer reg.mu.RUnlock()
+
+		for _, candidate := range httpURLs {
+			if p, ok := reg.matchExtractedURLLocked(candidate); ok && p != nil {
+				return p, candidate, true
+			}
+		}
+		return nil, httpURLs[0], false
+	}
+
+	bare, ok := shareurl.ExtractBareURL(input, "")
+	if !ok || bare == nil {
 		return nil, "", false
 	}
-	parsed, err := url.Parse(extracted)
-	if err != nil || parsed.Hostname() == "" {
-		return nil, extracted, false
-	}
-	host := strings.ToLower(parsed.Hostname())
-	path := strings.ToLower(parsed.EscapedPath())
 
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
+
+	if p, matched := reg.matchExtractedURLLocked(bare.URL); matched && p != nil {
+		return p, bare.URL, true
+	}
+	return nil, bare.URL, false
+}
+
+func (reg *Registry) matchExtractedURLLocked(extracted string) (Parser, bool) {
+	parsed, err := url.Parse(extracted)
+	if err != nil || parsed.Hostname() == "" {
+		return nil, false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	path := strings.ToLower(parsed.EscapedPath())
 
 	// Pass 1: Built-in platforms strictly use shareurl's authoritative allowlist + optional Matcher.
 	if platName, matched := shareurl.MatchPlatform(extracted); matched {
 		if p, exists := reg.parsers[platName]; exists {
 			if m, hasMatcher := p.(Matcher); !hasMatcher || m.Match(extracted) {
-				return p, extracted, true
+				return p, true
 			}
 		}
 		for _, name := range reg.order {
@@ -265,7 +289,7 @@ func (reg *Registry) Detect(input string) (Parser, string, bool) {
 			}
 			p := reg.parsers[name]
 			if m, hasMatcher := p.(Matcher); !hasMatcher || m.Match(extracted) {
-				return p, extracted, true
+				return p, true
 			}
 		}
 	}
@@ -278,13 +302,13 @@ func (reg *Registry) Detect(input string) (Parser, string, bool) {
 		p := reg.parsers[name]
 		if m, hasMatcher := p.(Matcher); hasMatcher {
 			if m.Match(extracted) {
-				return p, extracted, true
+				return p, true
 			}
 			continue
 		}
 		for _, dom := range p.Info().Domains {
 			if matchHostPathPattern(host, path, dom) {
-				return p, extracted, true
+				return p, true
 			}
 		}
 	}
@@ -304,12 +328,12 @@ func (reg *Registry) Detect(input string) (Parser, string, bool) {
 				continue
 			}
 			if matchHostPattern(host, d) {
-				return p, extracted, true
+				return p, true
 			}
 		}
 	}
 
-	return nil, extracted, false
+	return nil, false
 }
 
 func matchHostPathPattern(host, path, pattern string) bool {
@@ -339,15 +363,16 @@ func (reg *Registry) ParseAuto(ctx context.Context, req *ParseRequest) (*ParseRe
 	if req == nil {
 		return nil, contract.ErrBadRequest("请输入有效的链接")
 	}
-	input := req.URL
-	if strings.TrimSpace(input) == "" {
-		input = req.RawText
-	}
-	if strings.TrimSpace(input) == "" {
+	scanSource := selectScanSource(req.URL, req.RawText)
+	if scanSource == "" {
 		return nil, contract.ErrBadRequest("请输入有效的链接")
 	}
 
-	p, extracted, ok := reg.Detect(input)
+	if isSingleTokenWithBackslash(scanSource) {
+		return nil, contract.ErrBadRequest("不支持您输入的链接平台")
+	}
+
+	p, extracted, ok := reg.Detect(scanSource)
 	if extracted == "" {
 		return nil, contract.ErrBadRequest("请输入有效的链接")
 	}
@@ -355,11 +380,17 @@ func (reg *Registry) ParseAuto(ctx context.Context, req *ParseRequest) (*ParseRe
 		return nil, contract.ErrBadRequest("不支持您输入的链接平台")
 	}
 
+	detectedCount := reg.countDetectedPlatformURLs(scanSource, "")
+	if detectedCount < 1 {
+		detectedCount = 1
+	}
+
 	cp := cloneRequest(req)
 	cp.URL = extracted
 	if cp.RawText == "" {
-		cp.RawText = input
+		cp.RawText = scanSource
 	}
+	setRequestParam(cp, "detected_url_count", strconv.Itoa(detectedCount))
 	return invokeParser(ctx, p, cp)
 }
 
@@ -379,27 +410,203 @@ func (reg *Registry) ParsePlatform(ctx context.Context, platform string, req *Pa
 	if cp.RawText == "" && cp.URL != "" {
 		cp.RawText = cp.URL
 	}
-	if cp.URL != "" {
-		if extracted, found := httpx.ExtractURL(cp.URL); found {
-			cp.URL = extracted
-		} else if !strings.HasPrefix(strings.ToLower(cp.URL), "http") && cp.ID == "" {
-			// Some callers pass a bare ID (e.g. BV number or song ID) in the `url` parameter.
-			// Keep RawText intact and clear URL only if it's not an HTTP(S) URL.
-			cp.URL = ""
+
+	if !shareurl.HasPlatform(canonicalName) {
+		if cp.URL != "" {
+			if extracted, found := httpx.ExtractURL(cp.URL); found {
+				cp.URL = extracted
+			} else if !strings.HasPrefix(strings.ToLower(cp.URL), "http") && cp.ID == "" {
+				cp.URL = ""
+			}
+		} else if cp.RawText != "" {
+			if extracted, found := httpx.ExtractURL(cp.RawText); found {
+				cp.URL = extracted
+			}
 		}
-	} else if cp.RawText != "" {
-		if extracted, found := httpx.ExtractURL(cp.RawText); found {
-			cp.URL = extracted
-		}
+		return invokeParser(ctx, p, cp)
 	}
 
-	if cp.URL != "" && shareurl.HasPlatform(canonicalName) {
+	scanSource := selectScanSource(req.URL, cp.RawText)
+	if isSingleTokenWithBackslash(scanSource) {
+		return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+	}
+
+	httpURLs := httpx.ExtractAllURLs(scanSource)
+	if len(httpURLs) > 0 {
+		matchedURL := ""
+		seenValid := make(map[string]struct{})
+		for _, candidate := range httpURLs {
+			parsed, err := shareurl.ParseForPlatform(candidate, canonicalName)
+			if err != nil || parsed == nil {
+				continue
+			}
+			if matchedURL == "" {
+				matchedURL = candidate
+			}
+			seenValid[parsed.URL] = struct{}{}
+		}
+		if matchedURL == "" {
+			return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+		}
+		for _, bare := range shareurl.ExtractAllBareURLs(scanSource, canonicalName) {
+			seenValid[bare.URL] = struct{}{}
+		}
+		cp.URL = matchedURL
+		setRequestParam(cp, "detected_url_count", strconv.Itoa(len(seenValid)))
+		return invokeParser(ctx, p, cp)
+	}
+
+	if cp.URL != "" && strings.Contains(cp.URL, "://") {
+		return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+	}
+	if strings.Contains(scanSource, "://") {
+		return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+	}
+
+	if bare, bareOK := shareurl.ExtractBareURL(scanSource, canonicalName); bareOK && bare != nil {
+		cp.URL = bare.URL
+		allBares := shareurl.ExtractAllBareURLs(scanSource, canonicalName)
+		count := len(allBares)
+		if count < 1 {
+			count = 1
+		}
+		setRequestParam(cp, "detected_url_count", strconv.Itoa(count))
+		return invokeParser(ctx, p, cp)
+	}
+
+	// Reject cross-platform bare URLs or spoofed/foreign bare domain/path links before invoking the parser.
+	if otherBare, otherOK := shareurl.ExtractBareURL(scanSource, ""); otherOK && otherBare != nil {
+		return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+	}
+	if looksLikeForeignBareDomainURL(scanSource) {
+		return nil, contract.ErrBadRequest("不支持的平台链接或域名")
+	}
+
+	if cp.URL != "" && !strings.HasPrefix(strings.ToLower(cp.URL), "http") && cp.ID == "" {
+		// Some callers pass a bare ID (e.g. BV number or song ID) in the `url` parameter.
+		// Keep RawText intact and clear URL only if it's not an HTTP(S) URL.
+		cp.URL = ""
+	}
+	if cp.URL != "" {
 		if _, err := shareurl.ParseForPlatform(cp.URL, canonicalName); err != nil {
 			return nil, contract.ErrBadRequest("不支持的平台链接或域名")
 		}
 	}
 
 	return invokeParser(ctx, p, cp)
+}
+
+func (reg *Registry) countDetectedPlatformURLs(text, targetPlatform string) int {
+	if strings.TrimSpace(text) == "" {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	httpURLs := httpx.ExtractAllURLs(text)
+
+	reg.mu.RLock()
+	for _, u := range httpURLs {
+		if targetPlatform != "" {
+			if parsed, err := shareurl.ParseForPlatform(u, targetPlatform); err == nil && parsed != nil {
+				seen[parsed.URL] = struct{}{}
+			}
+			continue
+		}
+		if p, ok := reg.matchExtractedURLLocked(u); ok && p != nil {
+			key := u
+			if parsed, err := shareurl.Parse(u); err == nil && parsed != nil {
+				key = parsed.URL
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	for _, bare := range shareurl.ExtractAllBareURLs(text, targetPlatform) {
+		if targetPlatform != "" {
+			seen[bare.URL] = struct{}{}
+			continue
+		}
+		if p, ok := reg.matchExtractedURLLocked(bare.URL); ok && p != nil {
+			seen[bare.URL] = struct{}{}
+		}
+	}
+	reg.mu.RUnlock()
+
+	return len(seen)
+}
+
+func selectScanSource(rawURL, rawText string) string {
+	u := strings.TrimSpace(rawURL)
+	t := strings.TrimSpace(rawText)
+	if u != "" && (t == "" || !strings.Contains(t, u)) {
+		return u
+	}
+	if t != "" {
+		return t
+	}
+	return u
+}
+
+func isSingleTokenWithBackslash(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") || !strings.Contains(s, "\\") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func looksLikeForeignBareDomainURL(text string) bool {
+	for _, token := range strings.Fields(text) {
+		token = strings.Trim(token, "\"'<>()[]{}.,;:!?")
+		slash := strings.IndexByte(token, '/')
+		if slash <= 0 || slash+1 >= len(token) {
+			continue
+		}
+		host := token[:slash]
+		if colon := strings.IndexByte(host, ':'); colon > 0 {
+			host = host[:colon]
+		}
+		dot := strings.LastIndexByte(host, '.')
+		if dot <= 0 || dot+1 >= len(host) {
+			continue
+		}
+		validHost := true
+		for i := 0; i < len(host); i++ {
+			c := host[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+				validHost = false
+				break
+			}
+		}
+		if !validHost {
+			continue
+		}
+		tld := host[dot+1:]
+		if len(tld) < 2 || len(tld) > 24 {
+			continue
+		}
+		allAlpha := true
+		for i := 0; i < len(tld); i++ {
+			c := tld[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				allAlpha = false
+				break
+			}
+		}
+		if allAlpha {
+			return true
+		}
+	}
+	return false
+}
+
+func setRequestParam(req *ParseRequest, key, value string) {
+	if req == nil || key == "" || value == "" {
+		return
+	}
+	if req.Params == nil {
+		req.Params = make(map[string]string, 1)
+	}
+	req.Params[key] = value
 }
 
 func invokeParser(ctx context.Context, p Parser, req *ParseRequest) (*ParseResult, error) {

@@ -239,11 +239,115 @@ func TestParsePlatform_PreGateBlocksInvalidDomainsWithoutCallingParser(t *testin
 	if err != nil || !strings.HasPrefix(resID.Media.Title, "bilibili|") {
 		t.Fatalf("expected bare ID av170001 to pass pre-gate, got res=%+v err=%v", resID, err)
 	}
+	// Explicit ID without URL to pass pre-gate
 	resExplicitID, err := reg.ParsePlatform(ctx, "douyin", &ParseRequest{ID: "7350000000000000001"})
 	if err != nil || resExplicitID.Media.Title != "douyin|7350000000000000001|" {
 		t.Fatalf("expected explicit ID without URL to pass pre-gate, got res=%+v err=%v", resExplicitID, err)
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("expected 2 parser calls for bare/explicit IDs, got %d", got)
+	}
+}
+
+func TestRegistryMultiLinkAndSchemeLessBareURLRouting(t *testing.T) {
+	var calls atomic.Int32
+	var lastDetectedCount string
+
+	newInspectStub := func(name string) *stubParser {
+		return &stubParser{
+			info: PlatformInfo{
+				Name:    name,
+				Label:   name,
+				Domains: nil,
+			},
+			handler: func(ctx context.Context, req *ParseRequest) (*ParseResult, error) {
+				calls.Add(1)
+				lastDetectedCount = req.Param("detected_url_count", "")
+				m := contract.NewMediaData()
+				m.Title = name + "|" + req.URL + "|cnt=" + lastDetectedCount
+				m.URL = "https://cdn.example.com/" + name + ".mp4"
+				return NewMediaResult(m), nil
+			},
+		}
+	}
+
+	reg := New()
+	reg.MustRegister(
+		newInspectStub("douyin"),
+		newInspectStub("xiaohongshu"),
+		newInspectStub("bilibili"),
+	)
+	reg.RegisterAlias("rednote", "xiaohongshu")
+
+	ctx := context.Background()
+
+	// 1. Multi-URL copywriting: skips leading non-platform URL and dispatches to first valid platform URL while counting total platform URLs.
+	resMulti, err := reg.ParseAuto(ctx, &ParseRequest{
+		RawText: "先看活动说明 https://example.com/intro 再看笔记 https://www.xhslink.cn/a/FirstNote 和 https://www.rednote.com/explore/66112233445566778899aabb",
+	})
+	if err != nil {
+		t.Fatalf("ParseAuto multi-URL failed: %v", err)
+	}
+	wantMultiTitle := "xiaohongshu|https://www.xhslink.cn/a/FirstNote|cnt=2"
+	if resMulti.Media.Title != wantMultiTitle {
+		t.Fatalf("ParseAuto multi-URL got %q, want %q", resMulti.Media.Title, wantMultiTitle)
+	}
+
+	// 2. Multi-URL copywriting where ALL HTTP(S) URLs are unsupported must still fail with 400 and 0 calls (even if bare text appears later).
+	before := calls.Load()
+	_, err = reg.ParseAuto(ctx, &ParseRequest{
+		RawText: "https://example.com/one https://evil-rednote.org/explore/66112233445566778899aabb",
+	})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected 400 BadRequest for all-foreign HTTP URLs, got %v", err)
+	}
+	if calls.Load() != before {
+		t.Fatalf("expected 0 parser calls for foreign multi-URLs")
+	}
+
+	// 3. Scheme-less bare platform URLs in Detect / ParseAuto.
+	resBareAuto, err := reg.ParseAuto(ctx, &ParseRequest{
+		RawText: "小红书分享 xhslink.cn/o/BareAuto1 还有 www.rednote.com/explore/66112233445566778899aabb 复制打开",
+	})
+	if err != nil {
+		t.Fatalf("ParseAuto bare URL failed: %v", err)
+	}
+	if resBareAuto.Media.Title != "xiaohongshu|https://xhslink.cn/o/BareAuto1|cnt=2" {
+		t.Fatalf("unexpected ParseAuto bare result: %q", resBareAuto.Media.Title)
+	}
+
+	// 4. Spoofed bare domains & unsupported schemes must fail with 400 and 0 calls.
+	before = calls.Load()
+	for _, bad := range []string{
+		"evil-xhslink.cn/o/abc",
+		"sub.xhslink.cn/o/abc",
+		"myrednote.com/explore/66112233445566778899aabb",
+		"ftp://www.xiaohongshu.com/explore/66112233445566778899aabb",
+	} {
+		if _, err := reg.ParseAuto(ctx, &ParseRequest{RawText: bad}); !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Errorf("ParseAuto(%q) = %v, want 400", bad, err)
+		}
+		if _, err := reg.ParsePlatform(ctx, "xiaohongshu", &ParseRequest{RawText: bad}); !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Errorf("ParsePlatform(%q) = %v, want 400", bad, err)
+		}
+	}
+	if calls.Load() != before {
+		t.Fatalf("expected 0 parser calls for spoofed bare URLs, got %d", calls.Load()-before)
+	}
+
+	// 5. ParsePlatform with rednote alias: skips leading non-target URL to pick first valid xiaohongshu URL, and supports bare URLs.
+	resPlatMulti, err := reg.ParsePlatform(ctx, "rednote", &ParseRequest{
+		RawText: "参考 https://example.com/help 正文 https://m.rednote.com/explore/66112233445566778899aabb",
+	})
+	if err != nil || resPlatMulti.Media.Title != "xiaohongshu|https://m.rednote.com/explore/66112233445566778899aabb|cnt=1" {
+		t.Fatalf("ParsePlatform multi-URL failed: res=%+v err=%v", resPlatMulti, err)
+	}
+
+	resPlatBare, err := reg.ParsePlatform(ctx, "rednote", &ParseRequest{
+		RawText: "快看 www.rednote.com/explore/66112233445566778899aabb",
+	})
+	if err != nil || resPlatBare.Media.Title != "xiaohongshu|https://www.rednote.com/explore/66112233445566778899aabb|cnt=1" {
+		t.Fatalf("ParsePlatform bare URL failed: res=%+v err=%v", resPlatBare, err)
 	}
 }

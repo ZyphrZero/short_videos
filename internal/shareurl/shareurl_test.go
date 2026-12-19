@@ -1088,3 +1088,148 @@ func TestResolve_CollectsAnonymousSessionCookiesWithoutSendingCookies(t *testing
 		t.Fatalf("expected empty session cookies when disabled, got %+v", resNoCookie.SessionCookies)
 	}
 }
+
+func TestRedNoteXhslinkCnAndCrossTLDCredentialScope(t *testing.T) {
+	// 1. rednote.com / www.rednote.com / m.rednote.com and www.xhslink.cn routing
+	domainCases := []struct {
+		raw       string
+		wantHost  string
+		wantShort bool
+		wantURL   string
+	}{
+		{
+			raw:       "http://rednote.com/explore/66112233445566778899aabb?xsec_token=tok",
+			wantHost:  "rednote.com",
+			wantShort: false,
+			wantURL:   "https://rednote.com/explore/66112233445566778899aabb?xsec_token=tok",
+		},
+		{
+			raw:       "https://www.rednote.com/explore/66112233445566778899aabb",
+			wantHost:  "www.rednote.com",
+			wantShort: false,
+			wantURL:   "https://www.rednote.com/explore/66112233445566778899aabb",
+		},
+		{
+			raw:       "https://m.rednote.com/discovery/item/66112233445566778899aabb",
+			wantHost:  "m.rednote.com",
+			wantShort: false,
+			wantURL:   "https://m.rednote.com/discovery/item/66112233445566778899aabb",
+		},
+		{
+			raw:       "http://www.xhslink.cn/o/AbCd123",
+			wantHost:  "www.xhslink.cn",
+			wantShort: true,
+			wantURL:   "https://www.xhslink.cn/o/AbCd123",
+		},
+	}
+
+	for _, tc := range domainCases {
+		p, err := Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("Parse(%q) failed: %v", tc.raw, err)
+		}
+		if p.Platform != "xiaohongshu" || p.Host != tc.wantHost || p.IsShort != tc.wantShort || p.URL != tc.wantURL {
+			t.Fatalf("Parse(%q) = %+v, want xiaohongshu host=%q short=%v url=%q", tc.raw, p, tc.wantHost, tc.wantShort, tc.wantURL)
+		}
+	}
+
+	// 2. Cross-TLD credential isolation: AllowsCredentials MUST stay false for rednote.com (preventing XIAOHONGSHU_COOKIE leak),
+	// while IsContentHost is true and CredentialScope separates "xiaohongshu.com" from "rednote.com".
+	scopeCases := []struct {
+		raw             string
+		wantAllowsCreds bool
+		wantContentHost bool
+		wantScope       string
+	}{
+		{"https://www.xiaohongshu.com/explore/6611", true, true, "xiaohongshu.com"},
+		{"https://xiaohongshu.com/explore/6611", true, true, "xiaohongshu.com"},
+		{"https://m.xiaohongshu.com/explore/6611", true, true, "xiaohongshu.com"},
+		{"http://www.xiaohongshu.com/explore/6611", false, false, ""},
+		{"https://www.rednote.com/explore/6611", false, true, "rednote.com"},
+		{"https://rednote.com/explore/6611", false, true, "rednote.com"},
+		{"https://m.rednote.com/explore/6611", false, true, "rednote.com"},
+		{"http://www.rednote.com/explore/6611", false, false, ""},
+		{"https://xhslink.cn/o/abc", false, false, ""},
+		{"https://www.xhslink.cn/a/abc", false, false, ""},
+		{"https://xhslink.com/a/abc", false, false, ""},
+		{"https://xhs.com/a/abc", false, false, ""},
+	}
+
+	for _, tc := range scopeCases {
+		if got := AllowsCredentials("xiaohongshu", tc.raw); got != tc.wantAllowsCreds {
+			t.Errorf("AllowsCredentials(xiaohongshu, %q) = %v, want %v", tc.raw, got, tc.wantAllowsCreds)
+		}
+		if got := IsContentHost("xiaohongshu", tc.raw); got != tc.wantContentHost {
+			t.Errorf("IsContentHost(xiaohongshu, %q) = %v, want %v", tc.raw, got, tc.wantContentHost)
+		}
+		if got := CredentialScope("xiaohongshu", tc.raw); got != tc.wantScope {
+			t.Errorf("CredentialScope(xiaohongshu, %q) = %q, want %q", tc.raw, got, tc.wantScope)
+		}
+	}
+}
+
+func TestExtractBareURLAndExtractAllBareURLs(t *testing.T) {
+	// 1. Valid scheme-less bare URLs across platforms
+	text := "1) 😆小红书分享 xhslink.cn/o/Abc_123，复制打开！\n" +
+		"2) 国际版 (www.rednote.com/explore/66112233445566778899aabb?xsec_token=tok1).\n" +
+		"3) 已带协议不重复提取 https://www.xhslink.cn/a/WithScheme?ref=xhslink.cn/o/innerIgnored\n" +
+		"4) 重复裸链 xhslink.cn/o/Abc_123\n" +
+		"5) 网易云 music.163.com/#/song?id=1901371647\n" +
+		"6) 归一化短链 xhs.com/a/ShortXhs"
+
+	first, ok := ExtractBareURL(text, "")
+	if !ok || first == nil {
+		t.Fatal("ExtractBareURL expected match")
+	}
+	if first.Platform != "xiaohongshu" || first.Raw != "xhslink.cn/o/Abc_123" || first.URL != "https://xhslink.cn/o/Abc_123" || !first.IsShort {
+		t.Fatalf("unexpected first bare URL: %+v", first)
+	}
+
+	all := ExtractAllBareURLs(text, "")
+	wantURLs := []string{
+		"https://xhslink.cn/o/Abc_123",
+		"https://www.rednote.com/explore/66112233445566778899aabb?xsec_token=tok1",
+		"https://music.163.com/#/song?id=1901371647",
+		"https://xhslink.com/a/ShortXhs",
+	}
+	if len(all) != len(wantURLs) {
+		t.Fatalf("ExtractAllBareURLs count = %d, want %d (%+v)", len(all), len(wantURLs), all)
+	}
+	for i, want := range wantURLs {
+		if all[i].URL != want {
+			t.Errorf("all[%d].URL = %q, want %q", i, all[i].URL, want)
+		}
+	}
+	if all[3].Raw != "xhs.com/a/ShortXhs" {
+		t.Errorf("expected normalized xhs.com to preserve Raw=%q, got %q", "xhs.com/a/ShortXhs", all[3].Raw)
+	}
+
+	// 2. Platform-filtered bare URL extraction
+	neOnly, ok := ExtractBareURL(text, "netease")
+	if !ok || neOnly.URL != "https://music.163.com/#/song?id=1901371647" {
+		t.Fatalf("ExtractBareURL(netease) = %+v, ok=%v", neOnly, ok)
+	}
+
+	// 3. Hostile / non-bare inputs MUST NOT be laundered into valid platform URLs
+	rejected := []string{
+		"evil.xhslink.cn/o/abc",
+		"evil-xhslink.cn/o/abc",
+		"my_xhslink.cn/o/abc",
+		"myxhs.com/a/123",
+		"evil.rednote.com/explore/66112233445566778899aabb",
+		"ftp://www.douyin.com/video/7350000000000000001",
+		"javascript:www.xiaohongshu.com/explore/6611",
+		"https:www.douyin.com/video/7350000000000000001",
+		"//www.douyin.com/video/7350000000000000001",
+		"user:pass@xhslink.cn/o/abc",
+		"evil.com/xhslink.cn/o/abc",
+		"来自 xiaohongshu.com 和 rednote.com/ 的文本",
+		"xhslink.cn/a/../secret",
+		"www.xiaohongshu.com:8443/explore/66112233445566778899aabb",
+	}
+	for _, bad := range rejected {
+		if got, found := ExtractBareURL(bad, ""); found {
+			t.Errorf("ExtractBareURL(%q) unexpectedly matched %+v", bad, got)
+		}
+	}
+}

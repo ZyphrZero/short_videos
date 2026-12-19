@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/registry"
@@ -382,3 +383,327 @@ func TestServerSinglePlatformRoutesRejectInvalidDomainsBeforeParser(t *testing.T
 	}
 }
 
+func TestServerRednoteAliasInitialStatePassthroughAndBodyLimit(t *testing.T) {
+	var (
+		capturedInitialState string
+		capturedRedCookie    string
+		capturedPlatCookie   string
+		capturedCodec        string
+		capturedImageFormat  string
+		capturedDetectedCnt  string
+		capturedURL          string
+	)
+
+	reg := registry.New()
+	reg.MustRegister(&mockPlatform{
+		name:    "xiaohongshu",
+		domains: []string{"xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"},
+		fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+			capturedInitialState = req.Param("initial_state", "")
+			capturedRedCookie = req.Param("rednote_cookie", "")
+			capturedPlatCookie = req.Cookie
+			capturedCodec = req.Param("codec", "")
+			capturedImageFormat = req.Param("image_format", "")
+			capturedDetectedCnt = req.Param("detected_url_count", "")
+			capturedURL = req.URL
+
+			md := contract.NewMediaData()
+			md.Title = "xhs_state_ok"
+			md.URL = "https://sns-video-bd.xhscdn.com/test.mp4"
+			return registry.NewMediaResult(md), nil
+		},
+	})
+	reg.RegisterAlias("rednote", "xiaohongshu")
+
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Root "/" advertises /api/v1/parse/batch and CORS exposes X-Rednote-Cookie
+	rootReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	rootRec := httptest.NewRecorder()
+	h.ServeHTTP(rootRec, rootReq)
+	if !strings.Contains(rootRec.Body.String(), `"/api/v1/parse/batch"`) {
+		t.Fatalf("expected root endpoints to include /api/v1/parse/batch, got %s", rootRec.Body.String())
+	}
+	if !strings.Contains(rootRec.Header().Get("Access-Control-Allow-Headers"), "X-Rednote-Cookie") {
+		t.Fatalf("expected CORS allow headers to include X-Rednote-Cookie, got %q", rootRec.Header().Get("Access-Control-Allow-Headers"))
+	}
+
+	// 2. POST > 64 KiB nested JSON initial_state object via /api/v1/parse/rednote alias + X-Rednote-Cookie
+	largePad := strings.Repeat("A", 90*1024) // ~90 KiB > old 64 KiB cap, < 1 MiB new default cap
+	payload := `{"url":"www.rednote.com/explore/66112233445566778899aabb","codec":"h264","image_format":"original","initial_state":{"note":{"noteId":"66112233445566778899aabb","pad":"` + largePad + `"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/parse/rednote", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Platform-Cookie", "a1=xhs_cookie")
+	req.Header.Set("X-Rednote-Cookie", "web_session=rednote_sess_1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code":200`) {
+		t.Fatalf("POST /api/v1/parse/rednote with 90KiB initial_state failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if capturedURL != "https://www.rednote.com/explore/66112233445566778899aabb" {
+		t.Errorf("unexpected capturedURL: %q", capturedURL)
+	}
+	if !strings.HasPrefix(capturedInitialState, `{"note":{"noteId":"66112233445566778899aabb"`) || len(capturedInitialState) < 90*1024 {
+		t.Errorf("initial_state JSON object was not preserved accurately (len=%d)", len(capturedInitialState))
+	}
+	if capturedRedCookie != "web_session=rednote_sess_1" || capturedPlatCookie != "a1=xhs_cookie" {
+		t.Errorf("cookie headers mismatch: plat=%q rednote=%q", capturedPlatCookie, capturedRedCookie)
+	}
+	if capturedCodec != "h264" || capturedImageFormat != "original" || capturedDetectedCnt != "1" {
+		t.Errorf("params mismatch: codec=%q fmt=%q cnt=%q", capturedCodec, capturedImageFormat, capturedDetectedCnt)
+	}
+
+	// 3. Verify DefaultRegistry keeps platform count == 13 while registering "rednote" alias
+	defReg := NewDefaultRegistry(nil)
+	if len(defReg.List()) != 13 {
+		t.Fatalf("expected 13 canonical platforms, got %d", len(defReg.List()))
+	}
+	if p, ok := defReg.Get("rednote"); !ok || p == nil || p.Info().Name != "xiaohongshu" {
+		t.Fatalf("expected 'rednote' alias to resolve to xiaohongshu, got ok=%v p=%v", ok, p)
+	}
+
+	// 4. Custom MaxParseBodyBytes cap enforced cleanly with 400 + data:[]
+	smallSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0, MaxParseBodyBytes: 1024},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("smallSrv New failed: %v", err)
+	}
+	overReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/rednote", strings.NewReader(payload))
+	overReq.Header.Set("Content-Type", "application/json")
+	overRec := httptest.NewRecorder()
+	smallSrv.Handler().ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusOK || !strings.Contains(overRec.Body.String(), `"code":400`) || !strings.Contains(overRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected oversized body to fail with code:400 and data:[], got %d %s", overRec.Code, overRec.Body.String())
+	}
+}
+
+func TestServerBatchParseExtractOnlyConcurrencyLimitsAndAuth(t *testing.T) {
+	var (
+		parserCalls atomic.Int32
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+
+	recordConcurrency := func() func() {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+		return func() {
+			inFlight.Add(-1)
+		}
+	}
+
+	reg := registry.New()
+	reg.MustRegister(
+		&mockPlatform{
+			name:    "xiaohongshu",
+			domains: []string{"xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"},
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				parserCalls.Add(1)
+				done := recordConcurrency()
+				defer done()
+				md := contract.NewMediaData()
+				md.Title = "xhs|" + req.Quality + "|" + req.Param("codec", "") + "|" + req.Param("image_format", "") + "|" + req.Param("rednote_cookie", "")
+				md.URL = "https://sns-video-bd.xhscdn.com/xhs.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+		&mockPlatform{
+			name:    "bilibili",
+			domains: []string{"bilibili.com", "b23.tv"},
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				parserCalls.Add(1)
+				done := recordConcurrency()
+				defer done()
+				if strings.Contains(req.URL, "BV1missing00") {
+					return nil, contract.ErrNotFound("稿件不存在")
+				}
+				md := contract.NewMediaData()
+				md.Title = "bili_ok"
+				md.URL = "https://upos-sz-mirrorcos.bilivideo.com/bili.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+		&mockPlatform{
+			name:    "douyin",
+			domains: []string{"douyin.com", "v.douyin.com"},
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				parserCalls.Add(1)
+				done := recordConcurrency()
+				defer done()
+				md := contract.NewMediaData()
+				md.Title = "dy_ok|" + req.Cookie
+				md.URL = "https://v3-web.douyinvod.com/dy.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+	)
+
+	srv, err := New(Dependencies{
+		Config: Config{
+			APIKey:       "batch-secret",
+			RateLimitRPS: 0,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. Missing API key rejected by middleware with 401 + data:[]
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", strings.NewReader(`{"text":"https://xhslink.com/a/1"}`))
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if !strings.Contains(unauthRec.Body.String(), `"code":401`) || !strings.Contains(unauthRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected 401 for unauthenticated batch call, got %s", unauthRec.Body.String())
+	}
+
+	// 2. Non-POST rejected with 400 + data:[]
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/parse/batch", nil)
+	getReq.Header.Set("X-API-Key", "batch-secret")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if !strings.Contains(getRec.Body.String(), `"code":400`) || !strings.Contains(getRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected GET /api/v1/parse/batch to return code:400, got %s", getRec.Body.String())
+	}
+
+	// 3. extract_only: true performs 0 parser calls, preserves appearance order across urls[] + bare/http text, and deduplicates canonical URLs
+	extractPayload := `{
+		"extract_only": true,
+		"urls": ["http://xhs.com/a/short1"],
+		"text": "第一条裸链 xhslink.cn/o/bare1 重复短链 https://xhslink.com/a/short1 海外 www.rednote.com/explore/66112233445566778899aabb B站 https://b23.tv/BV1xx411c7mD"
+	}`
+	extReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", strings.NewReader(extractPayload))
+	extReq.Header.Set("Content-Type", "application/json")
+	extReq.Header.Set("X-API-Key", "batch-secret")
+	extRec := httptest.NewRecorder()
+	h.ServeHTTP(extRec, extReq)
+
+	if parserCalls.Load() != 0 {
+		t.Fatalf("extract_only must perform 0 parser calls, got %d", parserCalls.Load())
+	}
+	var extEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Count int                `json:"count"`
+			Items []batchExtractItem `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(extRec.Body.Bytes(), &extEnv); err != nil || extEnv.Code != contract.CodeOK {
+		t.Fatalf("extract_only response invalid: err=%v body=%s", err, extRec.Body.String())
+	}
+	if extEnv.Data.Count != 4 || len(extEnv.Data.Items) != 4 {
+		t.Fatalf("expected 4 deduplicated extracted items, got count=%d items=%+v", extEnv.Data.Count, extEnv.Data.Items)
+	}
+	wantURLs := []string{
+		"https://xhslink.com/a/short1",
+		"https://xhslink.cn/o/bare1",
+		"https://www.rednote.com/explore/66112233445566778899aabb",
+		"https://b23.tv/BV1xx411c7mD",
+	}
+	wantShorts := []bool{true, true, false, true}
+	for i := range wantURLs {
+		if extEnv.Data.Items[i].Index != i || extEnv.Data.Items[i].URL != wantURLs[i] || extEnv.Data.Items[i].IsShort != wantShorts[i] {
+			t.Fatalf("item[%d] = %+v, want url=%q isShort=%v", i, extEnv.Data.Items[i], wantURLs[i], wantShorts[i])
+		}
+	}
+
+	// 4. Over-10-items cap fails fast with 400 and 0 parser calls
+	var eleven []string
+	for i := 0; i < 11; i++ {
+		eleven = append(eleven, "https://xhslink.com/a/item"+strings.Repeat("x", i+1))
+	}
+	overCapBody, _ := json.Marshal(map[string]any{"urls": eleven})
+	capReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", bytes.NewReader(overCapBody))
+	capReq.Header.Set("Content-Type", "application/json")
+	capReq.Header.Set("X-API-Key", "batch-secret")
+	capRec := httptest.NewRecorder()
+	h.ServeHTTP(capRec, capReq)
+	if !strings.Contains(capRec.Body.String(), `"code":400`) || !strings.Contains(capRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected >10 batch items to fail with 400 + data:[], got %s", capRec.Body.String())
+	}
+	if parserCalls.Load() != 0 {
+		t.Fatalf("expected 0 parser calls when exceeding 10-item cap, got %d", parserCalls.Load())
+	}
+
+	// 5. Concurrent batch execution: mixed successes, 404 item, invalid domain in urls[], semaphore <= 3, and shared params inheritance
+	batchPayload := `{
+		"urls": [
+			"https://www.xhslink.cn/a/ok1",
+			"https://evil.example.com/steal",
+			"https://www.bilibili.com/video/BV1missing00",
+			"www.rednote.com/explore/66112233445566778899aabb",
+			"https://v.douyin.com/iY123abc/",
+			"https://www.bilibili.com/video/BV1xx411c7mD"
+		],
+		"quality": "1080p",
+		"codec": "h264",
+		"image_format": "original"
+	}`
+	bReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", strings.NewReader(batchPayload))
+	bReq.Header.Set("Content-Type", "application/json")
+	bReq.Header.Set("X-API-Key", "batch-secret")
+	bReq.Header.Set("X-Platform-Cookie", "plat_ck=1")
+	bReq.Header.Set("X-Rednote-Cookie", "rn_ck=2")
+	bRec := httptest.NewRecorder()
+	h.ServeHTTP(bRec, bReq)
+
+	var batchEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Total     int `json:"total"`
+			Succeeded int `json:"succeeded"`
+			Failed    int `json:"failed"`
+			Items     []struct {
+				Index    int             `json:"index"`
+				InputURL string          `json:"input_url"`
+				Platform string          `json:"platform"`
+				Code     int             `json:"code"`
+				Msg      string          `json:"msg"`
+				Data     json.RawMessage `json:"data"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(bRec.Body.Bytes(), &batchEnv); err != nil || batchEnv.Code != contract.CodeOK {
+		t.Fatalf("batch parse failed: err=%v body=%s", err, bRec.Body.String())
+	}
+	if batchEnv.Data.Total != 6 || batchEnv.Data.Succeeded != 4 || batchEnv.Data.Failed != 2 {
+		t.Fatalf("unexpected batch counts: %+v", batchEnv.Data)
+	}
+	if gotMax := maxInFlight.Load(); gotMax > batchParseConcurrency {
+		t.Fatalf("batch concurrency exceeded semaphore %d: maxInFlight=%d", batchParseConcurrency, gotMax)
+	}
+	// Evil URL at index 1 and missing Bilibili at index 2 must serialize data strictly as []
+	if batchEnv.Data.Items[1].Code != contract.CodeBadRequest || strings.TrimSpace(string(batchEnv.Data.Items[1].Data)) != "[]" {
+		t.Fatalf("expected item[1] evil URL code=400 data=[], got code=%d data=%s", batchEnv.Data.Items[1].Code, string(batchEnv.Data.Items[1].Data))
+	}
+	if batchEnv.Data.Items[2].Code != contract.CodeNotFound || strings.TrimSpace(string(batchEnv.Data.Items[2].Data)) != "[]" {
+		t.Fatalf("expected item[2] missing video code=404 data=[], got code=%d data=%s", batchEnv.Data.Items[2].Code, string(batchEnv.Data.Items[2].Data))
+	}
+	// Successful items carry inherited params and full 3.0 MediaData
+	if !strings.Contains(string(batchEnv.Data.Items[0].Data), `"title":"xhs|1080p|h264|original|rn_ck=2"`) {
+		t.Fatalf("expected item[0] to inherit shared params, got %s", string(batchEnv.Data.Items[0].Data))
+	}
+	if !strings.Contains(string(batchEnv.Data.Items[4].Data), `"title":"dy_ok|plat_ck=1"`) {
+		t.Fatalf("expected item[4] to inherit platform cookie, got %s", string(batchEnv.Data.Items[4].Data))
+	}
+}

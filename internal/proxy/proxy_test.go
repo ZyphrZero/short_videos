@@ -1,8 +1,11 @@
 package proxy
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,11 +14,14 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/ssrf"
 )
@@ -289,7 +295,7 @@ func TestProxyHardeningTransportMultiLocationAndSchemePortMismatch(t *testing.T)
 	h := NewHandler(Config{Guard: guard})
 
 	// Multi-Location: fetchWithManualRedirects returns ErrMultipleLocations and ServeHTTP rejects with 502.
-	if _, _, err := h.fetchWithManualRedirects(context.Background(), http.MethodGet, "http://upos-sz-mirrorcos.bilivideo.com/multi-loc", presets["bilibili"], "video", http.Header{}); !errors.Is(err, httpx.ErrMultipleLocations) {
+	if _, _, err := h.fetchWithManualRedirects(context.Background(), nil, http.MethodGet, "http://upos-sz-mirrorcos.bilivideo.com/multi-loc", presets["bilibili"], "video", http.Header{}); !errors.Is(err, httpx.ErrMultipleLocations) {
 		t.Errorf("fetchWithManualRedirects multi-Location: expected ErrMultipleLocations, got %v", err)
 	}
 	reqMulti := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorcos.bilivideo.com/multi-loc"), nil)
@@ -317,5 +323,623 @@ func TestProxyHardeningTransportMultiLocationAndSchemePortMismatch(t *testing.T)
 
 	if forbiddenTargetHits.Load() != 0 {
 		t.Errorf("expected /should-not-hit to receive 0 requests, got %d", forbiddenTargetHits.Load())
+	}
+}
+
+func makeBMFFPayload(major string, compat []string, extraBody string) []byte {
+	boxSize := uint32(16 + 4*len(compat))
+	buf := make([]byte, boxSize)
+	binary.BigEndian.PutUint32(buf[0:4], boxSize)
+	copy(buf[4:8], "ftyp")
+	copy(buf[8:12], major)
+	binary.BigEndian.PutUint32(buf[12:16], 0)
+	for i, c := range compat {
+		copy(buf[16+4*i:20+4*i], c)
+	}
+	return append(buf, []byte(extraBody)...)
+}
+
+func newMockProxyHandler(t *testing.T, upstream *httptest.Server, allowlist *ssrf.Allowlist, idleTimeout time.Duration) *Handler {
+	t.Helper()
+	upstreamAddr := upstream.Listener.Addr().String()
+	guard := ssrf.NewGuard(ssrf.Config{
+		Allowlist: allowlist,
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", upstreamAddr)
+		},
+	})
+	return NewHandler(Config{
+		Guard:       guard,
+		IdleTimeout: idleTimeout,
+	})
+}
+
+func TestXiaohongshuAndRedNoteWhitelistAndReferer(t *testing.T) {
+	whitelistPath := filepath.Join("..", "..", "download_whitelist.txt")
+
+	// 1. Verify download_whitelist.txt remains strictly sorted without duplicates or main web domains.
+	f, err := os.Open(whitelistPath)
+	if err != nil {
+		t.Fatalf("open download_whitelist.txt: %v", err)
+	}
+	defer f.Close()
+
+	var prev string
+	lineNo := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			t.Errorf("unexpected blank line at download_whitelist.txt:%d", lineNo)
+			continue
+		}
+		if prev != "" && line <= prev {
+			t.Errorf("download_whitelist.txt not strictly sorted/deduplicated at line %d: %q after %q", lineNo, line, prev)
+		}
+		prev = line
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan download_whitelist.txt: %v", err)
+	}
+
+	al, err := ssrf.LoadWhitelistFile(whitelistPath)
+	if err != nil {
+		t.Fatalf("LoadWhitelistFile failed: %v", err)
+	}
+
+	allowedCDNHosts := []string{
+		"sns-img-bd.xhscdn.com",
+		"sns-img-hw.xhscdn.com",
+		"sns-img-qc.xhscdn.com",
+		"sns-img-al.xhscdn.com",
+		"sns-img-ak.xhscdn.com",
+		"sns-avatar-qc.xhscdn.com",
+		"sns-avatar-hw.xhscdn.com",
+		"sns-avatar-bd.xhscdn.com",
+		"sns-webpic-qc.xhscdn.com",
+		"sns-video-bd.xhscdn.com",
+		"sns-new-edge99.xhscdn.com",
+		"sns-web-i10.rednotecdn.com",
+		"sns-img-hw.rednotecdn.com",
+		"sns-video-bd.rednotecdn.com",
+		"ci.xiaohongshu.com",
+		"ci.rednote.com",
+		"qimg.xiaohongshu.com",
+		"picasso-static.xiaohongshu.com",
+		"v.xiaohongshu.com",
+		"store.xiaohongshu.com",
+	}
+	for _, host := range allowedCDNHosts {
+		if !al.Allows(host) {
+			t.Errorf("expected download_whitelist.txt to allow media CDN host %q", host)
+		}
+	}
+
+	blockedWebHosts := []string{
+		"xiaohongshu.com",
+		"www.xiaohongshu.com",
+		"m.xiaohongshu.com",
+		"rednote.com",
+		"www.rednote.com",
+		"m.rednote.com",
+		"xhslink.com",
+		"www.xhslink.com",
+		"xhslink.cn",
+		"www.xhslink.cn",
+	}
+	for _, host := range blockedWebHosts {
+		if al.Allows(host) {
+			t.Errorf("download_whitelist.txt MUST NOT allow main web/short-link host %q", host)
+		}
+	}
+
+	// 2. Verify ResolvePreset & outbound Referer isolation between Xiaohongshu and RedNote CDNs.
+	if p := ResolvePreset("auto", "sns-web-i10.rednotecdn.com"); p.Referer != "https://www.rednote.com/" || p.Label != "xiaohongshu" {
+		t.Errorf("unexpected preset for rednotecdn.com: %+v", p)
+	}
+	if p := ResolvePreset("rednote", "cdn.example.com"); p.Referer != "https://www.rednote.com/" || p.Label != "xiaohongshu" {
+		t.Errorf("unexpected preset for explicit type=rednote: %+v", p)
+	}
+	if p := ResolvePreset("auto", "sns-img-bd.xhscdn.com"); p.Referer != "https://www.xiaohongshu.com/" || p.Label != "xiaohongshu" {
+		t.Errorf("unexpected preset for xhscdn.com: %+v", p)
+	}
+
+	// 3. Verify Accept header defaults and HEIC / QuickTime additions.
+	if got := acceptHeaderFor(""); got != "*/*" {
+		t.Errorf("acceptHeaderFor(\"\") = %q, want */*", got)
+	}
+	if got := acceptHeaderFor("image"); !strings.Contains(got, "image/heic") || !strings.Contains(got, "image/heif") {
+		t.Errorf("acceptHeaderFor(\"image\") missing heic/heif: %q", got)
+	}
+	if got := acceptHeaderFor("video"); !strings.Contains(got, "video/quicktime") {
+		t.Errorf("acceptHeaderFor(\"video\") missing video/quicktime: %q", got)
+	}
+
+	// 4. End-to-end proxy request through whitelist: RedNote CDN gets RedNote Referer; main web host blocked with 0 hits.
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.Host {
+		case "sns-web-i10.rednotecdn.com":
+			if got := r.Header.Get("Referer"); got != "https://www.rednote.com/" {
+				http.Error(w, "wrong referer: "+got, http.StatusForbidden)
+				return
+			}
+		case "sns-img-bd.xhscdn.com":
+			if got := r.Header.Get("Referer"); got != "https://www.xiaohongshu.com/" {
+				http.Error(w, "wrong referer: "+got, http.StatusForbidden)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1})
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, al, 0)
+
+	for _, blockedURL := range []string{
+		"https://www.xiaohongshu.com/explore/66112233445566778899aabb",
+		"https://www.rednote.com/explore/66112233445566778899aabb",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(blockedURL), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Fatalf("expected 400 block for web host %q, got %d: %s", blockedURL, rec.Code, rec.Body.String())
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits for blocked web hosts, got %d", upstreamHits.Load())
+	}
+
+	for _, okURL := range []string{
+		"http://sns-web-i10.rednotecdn.com/oss-sg/notes_pre_post/img1",
+		"http://sns-img-bd.xhscdn.com/c/notes_pre_post/img2",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(okURL)+"&type=auto", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for %q, got %d: %s", okURL, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestMagicSniffingExtensionlessHEICMOVAVIFAndCIFormat(t *testing.T) {
+	heicBytes := makeBMFFPayload("heic", []string{"mif1", "heic"}, strings.Repeat("HEIC_PIXEL_DATA_", 8))
+	movBytes := makeBMFFPayload("qt  ", []string{"qt  "}, strings.Repeat("MOV_VIDEO_ATOMS_", 8))
+	avifCompatBytes := makeBMFFPayload("mif1", []string{"mif1", "miaf", "avif"}, strings.Repeat("AVIF_OBU_STREAM_", 6))
+	mp4Bytes := makeBMFFPayload("isom", []string{"isom", "iso2", "avc1", "mp41"}, strings.Repeat("MP4_H264_STREAM_", 6))
+	pngBytes := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, []byte(strings.Repeat("PNG_CHUNK_", 8))...)
+	jpegBytes := append([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x18, 'E', 'x', 'i', 'f', 0x00, 0x00}, []byte(strings.Repeat("JPEG_SCAN_", 8))...)
+	gifBytes := append([]byte("GIF89a\x10\x00\x10\x00\x80\x00\x00"), []byte(strings.Repeat("GIF_LZW_", 8))...)
+	webpBytes := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 "), []byte(strings.Repeat("WEBP_DATA_", 6))...)
+	webmBytes := append([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81}, []byte("WEBM_CLUSTER_PAYLOAD")...)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/c/notes_pre_post/token_heic":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(heicBytes)
+			}
+		case "/spectrum/origin_mov":
+			// Simulate object storage omitting Content-Type completely
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(movBytes)
+			}
+		case "/notes_uhdr/token_avif":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(avifCompatBytes)
+		case "/stream/origin_mp4":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(mp4Bytes)
+		case "/raw_png":
+			w.Header().Set("Content-Type", "binary/octet-stream")
+			_, _ = w.Write(pngBytes)
+		case "/raw_jpg":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(jpegBytes)
+		case "/raw_gif":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(gifBytes)
+		case "/raw_webp":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(webpBytes)
+		case "/raw_webm":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(webmBytes)
+		case "/explicit_heic":
+			w.Header().Set("Content-Type", "image/heic ; charset=binary")
+			_, _ = w.Write(heicBytes)
+		case "/ci_token":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			// Short 8-byte stub (<12B) to verify CI query param `/format/png` fallback when magic isn't triggered
+			_, _ = w.Write([]byte("SHORTPNG"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+
+	cases := []struct {
+		name      string
+		targetURL string
+		wantCT    string
+		wantProxy string
+		wantExt   string
+		wantBody  []byte
+	}{
+		{
+			name:      "extensionless octet-stream HEIC sniffed to image/heic (.heic)",
+			targetURL: "http://sns-img-bd.xhscdn.com/c/notes_pre_post/token_heic",
+			wantCT:    "image/heic",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".heic",
+			wantBody:  heicBytes,
+		},
+		{
+			name:      "extensionless empty Content-Type QuickTime MOV sniffed to video/quicktime (.mov)",
+			targetURL: "http://sns-video-bd.xhscdn.com/spectrum/origin_mov",
+			wantCT:    "video/quicktime",
+			wantProxy: "xiaohongshu-video-proxy",
+			wantExt:   ".mov",
+			wantBody:  movBytes,
+		},
+		{
+			name:      "extensionless compatible-brand AVIF sniffed within 64-byte ftyp box (.avif)",
+			targetURL: "http://sns-img-bd.xhscdn.com/notes_uhdr/token_avif",
+			wantCT:    "image/avif",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".avif",
+			wantBody:  avifCompatBytes,
+		},
+		{
+			name:      "extensionless ISO-BMFF MP4 sniffed to video/mp4 (.mp4)",
+			targetURL: "http://sns-video-bd.xhscdn.com/stream/origin_mp4",
+			wantCT:    "video/mp4",
+			wantProxy: "xiaohongshu-video-proxy",
+			wantExt:   ".mp4",
+			wantBody:  mp4Bytes,
+		},
+		{
+			name:      "extensionless PNG sniffed (.png)",
+			targetURL: "http://sns-img-hw.xhscdn.com/raw_png",
+			wantCT:    "image/png",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".png",
+			wantBody:  pngBytes,
+		},
+		{
+			name:      "extensionless JPEG sniffed (.jpg)",
+			targetURL: "http://sns-img-bd.xhscdn.com/raw_jpg",
+			wantCT:    "image/jpeg",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".jpg",
+			wantBody:  jpegBytes,
+		},
+		{
+			name:      "extensionless GIF sniffed (.gif)",
+			targetURL: "http://sns-img-bd.xhscdn.com/raw_gif",
+			wantCT:    "image/gif",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".gif",
+			wantBody:  gifBytes,
+		},
+		{
+			name:      "extensionless WebP sniffed (.webp)",
+			targetURL: "http://sns-img-qc.xhscdn.com/raw_webp",
+			wantCT:    "image/webp",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".webp",
+			wantBody:  webpBytes,
+		},
+		{
+			name:      "extensionless WebM sniffed (.webm)",
+			targetURL: "http://sns-video-hw.xhscdn.com/raw_webm",
+			wantCT:    "video/webm",
+			wantProxy: "xiaohongshu-video-proxy",
+			wantExt:   ".webm",
+			wantBody:  webmBytes,
+		},
+		{
+			name:      "explicit image/heic Content-Type with whitespace before semicolon",
+			targetURL: "http://sns-img-bd.xhscdn.com/explicit_heic",
+			wantCT:    "image/heic ; charset=binary",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".heic",
+			wantBody:  heicBytes,
+		},
+		{
+			name:      "ci.xiaohongshu.com imageView2/2/w/0/format/png query extension inference",
+			targetURL: "http://ci.xiaohongshu.com/ci_token?imageView2/2/w/0/format/png",
+			wantCT:    "application/octet-stream",
+			wantProxy: "xiaohongshu-image-proxy",
+			wantExt:   ".png",
+			wantBody:  []byte("SHORTPNG"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(tc.targetURL)+"&dl=1", nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if gotCT := rec.Header().Get("Content-Type"); gotCT != tc.wantCT {
+				t.Errorf("Content-Type = %q, want %q", gotCT, tc.wantCT)
+			}
+			if gotProxy := rec.Header().Get("X-Proxy"); gotProxy != tc.wantProxy {
+				t.Errorf("X-Proxy = %q, want %q", gotProxy, tc.wantProxy)
+			}
+			disp := rec.Header().Get("Content-Disposition")
+			if !strings.HasSuffix(disp, tc.wantExt+`"`) {
+				t.Errorf("Content-Disposition = %q, want filename ending with %s", disp, tc.wantExt)
+			}
+			if !bytes.Equal(rec.Body.Bytes(), tc.wantBody) {
+				t.Errorf("streamed body mismatch: got %d bytes, want %d bytes", rec.Body.Len(), len(tc.wantBody))
+			}
+		})
+	}
+
+	// Verify inline image request sets 24h Cache-Control and HEAD on sns-img-bd classifies as image without body.
+	reqInline := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-img-bd.xhscdn.com/c/notes_pre_post/token_heic"), nil)
+	recInline := httptest.NewRecorder()
+	h.ServeHTTP(recInline, reqInline)
+	if recInline.Code != http.StatusOK || recInline.Header().Get("Cache-Control") != "public, max-age=86400" {
+		t.Errorf("expected inline HEIC image to get Cache-Control max-age=86400, got code=%d cc=%q", recInline.Code, recInline.Header().Get("Cache-Control"))
+	}
+
+	reqHeadImg := httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://sns-img-bd.xhscdn.com/c/notes_pre_post/token_heic"), nil)
+	recHeadImg := httptest.NewRecorder()
+	h.ServeHTTP(recHeadImg, reqHeadImg)
+	if recHeadImg.Code != http.StatusOK || recHeadImg.Header().Get("X-Proxy") != "xiaohongshu-image-proxy" {
+		t.Errorf("expected HEAD on sns-img-bd to classify as image, got code=%d X-Proxy=%q", recHeadImg.Code, recHeadImg.Header().Get("X-Proxy"))
+	}
+
+	// Unit-check direct suffix inference for .heic, .heif, .mov, .avif, .jpeg
+	suffixChecks := []struct {
+		u    string
+		kind string
+		want string
+	}{
+		{"https://sns-img-bd.xhscdn.com/photo.heic", "image", "heic"},
+		{"https://sns-img-bd.xhscdn.com/photo.heif", "image", "heic"},
+		{"https://sns-img-bd.xhscdn.com/photo.jpeg", "image", "jpg"},
+		{"https://sns-img-bd.xhscdn.com/photo.avif", "image", "avif"},
+		{"https://sns-video-bd.xhscdn.com/clip.mov", "video", "mov"},
+	}
+	for _, sc := range suffixChecks {
+		if got := inferFileExtension("application/octet-stream", sc.kind, sc.u); got != sc.want {
+			t.Errorf("inferFileExtension(%q) = %q, want %q", sc.u, got, sc.want)
+		}
+	}
+}
+
+func TestRangeExemptions416ValidatorPassthroughAndNonMedia502Blocking(t *testing.T) {
+	// Deliberately craft mid-stream slice starting with "<!DOCTYPE html>" to prove offset>0 206 skips magic/HTML sniffing.
+	midStreamBytes := []byte("<!DOCTYPE html>MID_STREAM_BINARY_COINCIDENCE_PAYLOAD")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/resumable.bin":
+			rng := r.Header.Get("Range")
+			switch rng {
+			case "bytes=1024-":
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Range", "bytes 1024-1075/2048")
+				w.Header().Set("ETag", `"etag-resumable-v1"`)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(midStreamBytes)
+			case "bytes=0-0":
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Range", "bytes 0-0/2048")
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte{'<'})
+			case "bytes=2048-":
+				w.Header().Set("Content-Range", "bytes */2048")
+				w.Header().Set("ETag", `"etag-resumable-v1"`)
+				w.Header().Set("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		case "/html-error-200":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><body>Risk Control Login Page</body></html>"))
+		case "/json-error-200":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":403,"msg":"signature expired"}`))
+		case "/disguised-html-as-jpeg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("  \r\n<!DOCTYPE html><html><body>403</body></html>"))
+		case "/disguised-json-as-octet":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"error":"access_denied","status":403}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+
+	// 1. Mid-stream Range: bytes=1024- (206) MUST bypass leading-byte sniffing and pass through intact.
+	reqMid := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-video-bd.xhscdn.com/resumable.bin"), nil)
+	reqMid.Header.Set("Range", "bytes=1024-")
+	recMid := httptest.NewRecorder()
+	h.ServeHTTP(recMid, reqMid)
+	if recMid.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content for mid-stream Range, got %d: %s", recMid.Code, recMid.Body.String())
+	}
+	if !bytes.Equal(recMid.Body.Bytes(), midStreamBytes) {
+		t.Fatalf("mid-stream payload altered: got %q", recMid.Body.String())
+	}
+
+	// 2. 1-byte probe Range: bytes=0-0 (<12B) MUST NOT be false-positived as NON_MEDIA.
+	reqProbe1B := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-img-bd.xhscdn.com/resumable.bin"), nil)
+	reqProbe1B.Header.Set("Range", "bytes=0-0")
+	recProbe1B := httptest.NewRecorder()
+	h.ServeHTTP(recProbe1B, reqProbe1B)
+	if recProbe1B.Code != http.StatusPartialContent || recProbe1B.Body.String() != "<" || recProbe1B.Header().Get("Content-Range") != "bytes 0-0/2048" {
+		t.Fatalf("1-byte Range probe failed: code=%d cr=%q body=%q", recProbe1B.Code, recProbe1B.Header().Get("Content-Range"), recProbe1B.Body.String())
+	}
+
+	// 3. 416 Range Not Satisfiable MUST preserve Content-Range, ETag, Last-Modified, and Accept-Ranges for Android ResumableTransfer.
+	req416 := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-video-bd.xhscdn.com/resumable.bin"), nil)
+	req416.Header.Set("Range", "bytes=2048-")
+	rec416 := httptest.NewRecorder()
+	h.ServeHTTP(rec416, req416)
+	if rec416.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("expected HTTP 416, got %d", rec416.Code)
+	}
+	if got := rec416.Header().Get("Content-Range"); got != "bytes */2048" {
+		t.Errorf("416 missing Content-Range: got %q, want %q", got, "bytes */2048")
+	}
+	if got := rec416.Header().Get("ETag"); got != `"etag-resumable-v1"` {
+		t.Errorf("416 missing ETag: got %q", got)
+	}
+	if got := rec416.Header().Get("Last-Modified"); got != "Wed, 01 Jan 2025 00:00:00 GMT" {
+		t.Errorf("416 missing Last-Modified: got %q", got)
+	}
+	if got := rec416.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Errorf("416 missing Accept-Ranges: got %q", got)
+	}
+
+	// 4. Pseudo-media 200 OK responses (HTML/JSON headers or disguised HTML/JSON bodies) MUST be blocked with HTTP 502 and zero Cache-Control.
+	for _, badPath := range []string{
+		"/html-error-200",
+		"/json-error-200",
+		"/disguised-html-as-jpeg",
+		"/disguised-json-as-octet",
+	} {
+		target := "http://sns-img-bd.xhscdn.com" + badPath
+		reqBad := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(target)+"&mediatype=image", nil)
+		recBad := httptest.NewRecorder()
+		h.ServeHTTP(recBad, reqBad)
+
+		if recBad.Code != http.StatusBadGateway {
+			t.Errorf("%s: expected HTTP 502 Bad Gateway, got %d (%s)", badPath, recBad.Code, recBad.Body.String())
+		}
+		if cc := recBad.Header().Get("Cache-Control"); cc != "" {
+			t.Errorf("%s: pseudo-media error response must NOT set Cache-Control, got %q", badPath, cc)
+		}
+		var env struct {
+			Code int   `json:"code"`
+			Data []any `json:"data"`
+		}
+		if err := json.Unmarshal(recBad.Body.Bytes(), &env); err != nil || env.Code != contract.CodeInternalError || env.Data == nil || len(env.Data) != 0 {
+			t.Errorf("%s: expected 3.0 failure JSON (code=500, data=[]), got %s (err=%v)", badPath, recBad.Body.String(), err)
+		}
+	}
+}
+
+func TestIdleTimeoutAllowsFlowingStreamAndAbortsStalledUpstream(t *testing.T) {
+	mp4Chunk := makeBMFFPayload("isom", []string{"isom"}, "CHUNK0_")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flowing.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write(mp4Chunk)
+			if fl != nil {
+				fl.Flush()
+			}
+			// Total duration 5 * 25ms = 125ms > IdleTimeout (70ms), but each chunk arrives well within 70ms.
+			for i := 0; i < 5; i++ {
+				time.Sleep(25 * time.Millisecond)
+				_, _ = w.Write([]byte("ACTIVE_DATA_BLOCK_"))
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		case "/stalled-headers.mp4":
+			select {
+			case <-time.After(300 * time.Millisecond):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+				return
+			}
+		case "/stalled-midbody.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat(mp4Chunk, 4))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-time.After(400 * time.Millisecond):
+				_, _ = w.Write([]byte("TOO_LATE"))
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 70*time.Millisecond)
+
+	// 1. Actively flowing stream exceeding single IdleTimeout window succeeds completely.
+	reqFlow := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-video-bd.xhscdn.com/flowing.mp4"), nil)
+	recFlow := httptest.NewRecorder()
+	h.ServeHTTP(recFlow, reqFlow)
+	if recFlow.Code != http.StatusOK {
+		t.Fatalf("expected actively flowing stream to succeed with 200, got %d: %s", recFlow.Code, recFlow.Body.String())
+	}
+	wantLen := len(mp4Chunk) + 5*len("ACTIVE_DATA_BLOCK_")
+	if recFlow.Body.Len() != wantLen {
+		t.Errorf("flowing stream length = %d, want %d", recFlow.Body.Len(), wantLen)
+	}
+
+	// 2. Stalled upstream connection aborts promptly with 504 Gateway Timeout (code: 504, data: []).
+	reqStall := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-video-bd.xhscdn.com/stalled-headers.mp4"), nil)
+	recStall := httptest.NewRecorder()
+	h.ServeHTTP(recStall, reqStall)
+	if recStall.Code != http.StatusGatewayTimeout || !strings.Contains(recStall.Body.String(), `"code":504`) || !strings.Contains(recStall.Body.String(), `"data":[]`) {
+		t.Fatalf("expected stalled upstream to return HTTP 504 with code:504 data:[], got %d: %s", recStall.Code, recStall.Body.String())
+	}
+
+	// 3. Mid-body stall aborts promptly without hanging for minutes, and short StreamTimeout clamps IdleTimeout automatically.
+	upstreamAddr := upstream.Listener.Addr().String()
+	shortStreamHandler := NewHandler(Config{
+		Guard: ssrf.NewGuard(ssrf.Config{
+			LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			},
+			RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upstreamAddr)
+			},
+		}),
+		StreamTimeout: 60 * time.Millisecond,
+	})
+	start := time.Now()
+	reqMidStall := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://sns-video-bd.xhscdn.com/stalled-midbody.mp4"), nil)
+	recMidStall := httptest.NewRecorder()
+	shortStreamHandler.ServeHTTP(recMidStall, reqMidStall)
+	if elapsed := time.Since(start); elapsed >= 300*time.Millisecond {
+		t.Errorf("expected mid-body stall to abort quickly (~60ms), took %v", elapsed)
+	}
+	if strings.Contains(recMidStall.Body.String(), "TOO_LATE") {
+		t.Errorf("stalled tail chunk should not have been delivered")
 	}
 }

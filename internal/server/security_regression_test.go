@@ -245,6 +245,8 @@ func TestSecurityE2E_CredentialIsolationKuaishouAndXiaohongshu(t *testing.T) {
 		ksMainSawCreds          atomic.Bool
 		xhsComNormalizedNoCreds atomic.Bool
 		xhsCnNoCreds            atomic.Bool
+		xhsWwwCnNoCreds         atomic.Bool
+		rednoteSawNoXhsCreds    atomic.Int32
 		xhsMainHitsWithCreds    atomic.Int32
 	)
 
@@ -305,6 +307,23 @@ func TestSecurityE2E_CredentialIsolationKuaishouAndXiaohongshu(t *testing.T) {
 			}
 			http.Redirect(w, r, "https://www.xiaohongshu.com/explore/"+xhsNoteID+"?xsec_token=e2e_tok", http.StatusFound)
 
+		case origHost == "www.xhslink.cn" && r.URL.Path == "/a/xhs_short3":
+			if cookie != "" {
+				t.Errorf("www.xhslink.cn leaked XIAOHONGSHU_COOKIE: %q", cookie)
+			} else {
+				xhsWwwCnNoCreds.Store(true)
+			}
+			http.Redirect(w, r, "https://www.rednote.com/explore/"+xhsNoteID+"?xsec_token=e2e_tok", http.StatusFound)
+
+		case origHost == "www.rednote.com" && r.URL.Path == "/explore/"+xhsNoteID:
+			if strings.Contains(cookie, "xhs_e2e_secret") || strings.Contains(cookie, "xhs_sess_99") {
+				t.Errorf("www.rednote.com leaked cross-TLD XIAOHONGSHU_COOKIE: %q", cookie)
+			} else {
+				rednoteSawNoXhsCreds.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(xhsHTML))
+
 		case origHost == "www.xiaohongshu.com" && r.URL.Path == "/explore/"+xhsNoteID:
 			if strings.Contains(cookie, "a1=xhs_e2e_secret") && strings.Contains(cookie, "web_session=xhs_sess_99") {
 				xhsMainHitsWithCreds.Add(1)
@@ -347,9 +366,71 @@ func TestSecurityE2E_CredentialIsolationKuaishouAndXiaohongshu(t *testing.T) {
 		t.Fatalf("xiaohongshu xhslink.cn E2E failed: code=%d data=%s", xhsRes2.Code, string(xhsRes2.Data))
 	}
 
-	if !xhsComNormalizedNoCreds.Load() || !xhsCnNoCreds.Load() || xhsMainHitsWithCreds.Load() != 2 {
-		t.Fatalf("xiaohongshu credential isolation mismatch: xhsCom=%v xhsCn=%v mainHits=%d",
-			xhsComNormalizedNoCreds.Load(), xhsCnNoCreds.Load(), xhsMainHitsWithCreds.Load())
+	// 5. www.xhslink.cn -> zero cookie -> www.rednote.com (MUST NOT leak XIAOHONGSHU_COOKIE across TLDs!)
+	xhsRes3 := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse?url="+url.QueryEscape("https://www.xhslink.cn/a/xhs_short3"), nil)
+	if xhsRes3.Code != contract.CodeOK {
+		t.Fatalf("www.xhslink.cn -> www.rednote.com E2E failed: code=%d msg=%q data=%s", xhsRes3.Code, xhsRes3.Msg, string(xhsRes3.Data))
+	}
+
+	// 6. Bare scheme-less www.rednote.com link via /api/v1/parse/rednote alias -> zero XIAOHONGSHU_COOKIE leak
+	xhsRes4 := doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/rednote", []byte(`{"url":"快看 www.rednote.com/explore/`+xhsNoteID+`?xsec_token=e2e_tok"}`))
+	if xhsRes4.Code != contract.CodeOK {
+		t.Fatalf("bare www.rednote.com via /api/v1/parse/rednote failed: code=%d msg=%q data=%s", xhsRes4.Code, xhsRes4.Msg, string(xhsRes4.Data))
+	}
+
+	if !xhsComNormalizedNoCreds.Load() || !xhsCnNoCreds.Load() || !xhsWwwCnNoCreds.Load() || xhsMainHitsWithCreds.Load() != 2 || rednoteSawNoXhsCreds.Load() != 2 {
+		t.Fatalf("xiaohongshu credential isolation mismatch: xhsCom=%v xhsCn=%v xhsWwwCn=%v mainHits=%d rednoteNoLeakHits=%d",
+			xhsComNormalizedNoCreds.Load(), xhsCnNoCreds.Load(), xhsWwwCnNoCreds.Load(), xhsMainHitsWithCreds.Load(), rednoteSawNoXhsCreds.Load())
+	}
+}
+
+func TestSecurityE2E_BatchEndpointGuardrailsZeroUpstreamOnHostileAndExtractOnly(t *testing.T) {
+	var upstreamHits atomic.Int32
+	h := newFullStackSecurityServer(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		t.Errorf("unexpected upstream request: %s %s%s", r.Method, r.Header.Get(httpxtest.HeaderOriginalHost), r.URL.RequestURI())
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	// 1. Hostile / spoofed bare / media CDN inputs in POST /api/v1/parse/batch text -> 400 + data:[] + 0 upstream hits
+	for _, badBody := range []string{
+		`{"text":"https://evil.com/1 https://fake-rednote.org/explore/66112233445566778899aabb"}`,
+		`{"text":"evil-xhslink.cn/o/abc sub.xhslink.cn/a/123 https://sns-img-bd.xhscdn.com/notes_pre_post/key"}`,
+		`{"extract_only":true,"text":"https://evil.com/1 evil-xhslink.cn/o/abc"}`,
+	} {
+		assertFail400(t, "POST /api/v1/parse/batch "+badBody,
+			doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/batch", []byte(badBody)))
+	}
+
+	// 2. extract_only: true on real platform links -> 200 OK + 0 upstream hits
+	extEnv := doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/batch",
+		[]byte(`{"extract_only":true,"text":"xhslink.cn/o/abc1 和 www.rednote.com/explore/66112233445566778899aabb 和 https://b23.tv/BV1mqyAzSEcp"}`))
+	if extEnv.Code != contract.CodeOK || !strings.Contains(string(extEnv.Data), `"count":3`) {
+		t.Fatalf("batch extract_only failed: code=%d data=%s", extEnv.Code, string(extEnv.Data))
+	}
+
+	// 3. Full-stack offline initial_state JSON object POST to /api/v1/parse/xiaohongshu -> 200 OK + 0 upstream hits!
+	const offlineNoteID = "66112233445566778899aabb"
+	offlinePayload := `{
+		"url": "https://www.xiaohongshu.com/explore/` + offlineNoteID + `?xsec_token=offline_tok",
+		"initial_state": {
+			"note": {
+				"noteId": "` + offlineNoteID + `",
+				"type": "normal",
+				"title": "全栈WebView离线State直解",
+				"user": {"userId": "5f0011223344556677889900", "nickname": "测试作者"},
+				"imageList": [{"fileId": "c/notes_pre_post/1040g00831offline_key", "width": 1080, "height": 1440}]
+			},
+			"url": "https://www.xiaohongshu.com/explore/` + offlineNoteID + `?xsec_token=offline_tok"
+		}
+	}`
+	offlineEnv := doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/xiaohongshu", []byte(offlinePayload))
+	if offlineEnv.Code != contract.CodeOK || !strings.Contains(string(offlineEnv.Data), "全栈WebView离线State直解") {
+		t.Fatalf("full-stack offline initial_state POST failed: code=%d msg=%q data=%s", offlineEnv.Code, offlineEnv.Msg, string(offlineEnv.Data))
+	}
+
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream hits across hostile, extract_only, and offline initial_state E2E tests, got %d", got)
 	}
 }
 

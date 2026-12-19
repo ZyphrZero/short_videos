@@ -66,23 +66,27 @@ func (p *ParsedURL) RequestURL() string {
 }
 
 type platformRule struct {
-	name              string
-	hosts             []string
-	shortHosts        []string
-	shortPathPrefixes []string
-	credentialHosts   []string
-	normalizeHost     func(host, path, escapedPath string) string
-	matchAuto         func(u *url.URL, host string, isShort bool) bool
+	name                  string
+	hosts                 []string
+	shortHosts            []string
+	shortPathPrefixes     []string
+	credentialHosts       []string
+	defaultScope          string
+	extraCredentialScopes map[string]string
+	normalizeHost         func(host, path, escapedPath string) string
+	matchAuto             func(u *url.URL, host string, isShort bool) bool
 
-	hostSet           map[string]struct{}
-	shortHostSet      map[string]struct{}
-	credentialHostSet map[string]struct{}
-	allHosts          []string
+	hostSet            map[string]struct{}
+	shortHostSet       map[string]struct{}
+	credentialHostSet  map[string]struct{}
+	credentialScopeMap map[string]string
+	allHosts           []string
 }
 
 var (
-	platformRules  []*platformRule
-	platformByName map[string]*platformRule
+	platformRules     []*platformRule
+	platformByName    map[string]*platformRule
+	allKnownBareHosts map[string]struct{}
 )
 
 func init() {
@@ -145,11 +149,20 @@ func init() {
 			},
 		},
 		{
-			name:       "xiaohongshu",
-			hosts:      []string{"xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com"},
-			shortHosts: []string{"xhslink.com", "www.xhslink.com", "xhslink.cn", "xhs.com"},
-			// Strictly limited to primary Xiaohongshu web domains; excludes xhslink.* and xhs.com.
+			name: "xiaohongshu",
+			hosts: []string{
+				"xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com",
+				"rednote.com", "www.rednote.com", "m.rednote.com",
+			},
+			shortHosts: []string{"xhslink.com", "www.xhslink.com", "xhslink.cn", "www.xhslink.cn", "xhs.com"},
+			// Default credentialHosts strictly limited to xiaohongshu.com TLD so XIAOHONGSHU_COOKIE never leaks to rednote.com or short hosts.
 			credentialHosts: []string{"xiaohongshu.com", "www.xiaohongshu.com", "m.xiaohongshu.com"},
+			defaultScope:    "xiaohongshu.com",
+			extraCredentialScopes: map[string]string{
+				"rednote.com":     "rednote.com",
+				"www.rednote.com": "rednote.com",
+				"m.rednote.com":   "rednote.com",
+			},
 			normalizeHost: func(host, _, _ string) string {
 				if host == "xhs.com" {
 					return "xhslink.com"
@@ -240,16 +253,24 @@ func init() {
 
 	platformRules = make([]*platformRule, 0, len(rawRules))
 	platformByName = make(map[string]*platformRule, len(rawRules))
+	allKnownBareHosts = make(map[string]struct{}, 64)
 
 	for _, r := range rawRules {
 		r.hostSet = make(map[string]struct{}, len(r.hosts))
 		r.shortHostSet = make(map[string]struct{}, len(r.shortHosts))
 		r.credentialHostSet = make(map[string]struct{}, len(r.credentialHosts))
+		r.credentialScopeMap = make(map[string]string, len(r.credentialHosts)+len(r.extraCredentialScopes))
+
+		defScope := r.defaultScope
+		if defScope == "" {
+			defScope = r.name
+		}
 
 		seenAll := make(map[string]struct{}, len(r.hosts)+len(r.shortHosts))
 		for _, h := range r.hosts {
 			lh := strings.ToLower(h)
 			r.hostSet[lh] = struct{}{}
+			allKnownBareHosts[lh] = struct{}{}
 			if _, ok := seenAll[lh]; !ok {
 				seenAll[lh] = struct{}{}
 				r.allHosts = append(r.allHosts, lh)
@@ -258,13 +279,22 @@ func init() {
 		for _, h := range r.shortHosts {
 			lh := strings.ToLower(h)
 			r.shortHostSet[lh] = struct{}{}
+			allKnownBareHosts[lh] = struct{}{}
 			if _, ok := seenAll[lh]; !ok {
 				seenAll[lh] = struct{}{}
 				r.allHosts = append(r.allHosts, lh)
 			}
 		}
 		for _, h := range r.credentialHosts {
-			r.credentialHostSet[strings.ToLower(h)] = struct{}{}
+			lh := strings.ToLower(h)
+			r.credentialHostSet[lh] = struct{}{}
+			r.credentialScopeMap[lh] = defScope
+		}
+		for h, scope := range r.extraCredentialScopes {
+			lh := strings.ToLower(h)
+			if scope != "" {
+				r.credentialScopeMap[lh] = scope
+			}
 		}
 
 		platformRules = append(platformRules, r)
@@ -345,7 +375,7 @@ func MatchPlatform(rawURL string) (string, bool) {
 }
 
 // AllowsCredentials reports whether rawURL is an HTTPS URL whose host is explicitly
-// permitted to receive platform credentials (e.g. Cookie / auth tokens) for platform.
+// permitted to receive default platform credentials (e.g. Cookie / auth tokens) for platform.
 func AllowsCredentials(platform, rawURL string) bool {
 	rule, ok := platformByName[normalizePlatformName(platform)]
 	if !ok || len(rule.credentialHostSet) == 0 {
@@ -357,6 +387,232 @@ func AllowsCredentials(platform, rawURL string) bool {
 	}
 	_, allowed := rule.credentialHostSet[host]
 	return allowed
+}
+
+// IsContentHost reports whether rawURL is a valid HTTPS non-short content URL belonging to platform
+// (e.g. both www.xiaohongshu.com and www.rednote.com for "xiaohongshu", excluding short hosts/paths).
+func IsContentHost(platform, rawURL string) bool {
+	_, _, scheme, err := parseAndValidateBaseURL(rawURL)
+	if err != nil || scheme != "https" {
+		return false
+	}
+	parsed, err := ParseForPlatform(rawURL, platform)
+	if err != nil || parsed == nil || parsed.IsShort {
+		return false
+	}
+	return true
+}
+
+// CredentialScope returns the isolated credential bucket identifier for an HTTPS URL belonging to platform
+// (for example, "xiaohongshu.com" vs "rednote.com"), or "" when credentials must not be sent to rawURL.
+func CredentialScope(platform, rawURL string) string {
+	rule, ok := platformByName[normalizePlatformName(platform)]
+	if !ok || len(rule.credentialScopeMap) == 0 {
+		return ""
+	}
+	_, host, scheme, err := parseAndValidateBaseURL(rawURL)
+	if err != nil || scheme != "https" {
+		return ""
+	}
+	return rule.credentialScopeMap[host]
+}
+
+// ExtractBareURL scans text for the first scheme-less share/short URL matching an exact allowlisted
+// platform host (or strictly targetPlatform when non-empty) and returns its normalized HTTPS ParsedURL.
+func ExtractBareURL(text, targetPlatform string) (*ParsedURL, bool) {
+	all := extractBareURLsInternal(text, targetPlatform, true)
+	if len(all) == 0 {
+		return nil, false
+	}
+	return all[0], true
+}
+
+// ExtractAllBareURLs scans text for all scheme-less share/short URLs matching exact allowlisted
+// platform hosts (or strictly targetPlatform when non-empty), deduplicated by canonical HTTPS URL in order.
+// Substrings already covered by an explicit `scheme://...` URI token are never re-extracted as bare URLs.
+func ExtractAllBareURLs(text, targetPlatform string) []*ParsedURL {
+	return extractBareURLsInternal(text, targetPlatform, false)
+}
+
+func extractBareURLsInternal(text, targetPlatform string, firstOnly bool) []*ParsedURL {
+	if text == "" {
+		return nil
+	}
+	target := normalizePlatformName(targetPlatform)
+	if target != "" && !HasPlatform(target) {
+		return nil
+	}
+
+	schemeSpans := findExplicitSchemeSpans(text)
+	spanIdx := 0
+
+	var out []*ParsedURL
+	var seen map[string]struct{}
+	n := len(text)
+
+	for i := 0; i < n; i++ {
+		for spanIdx < len(schemeSpans) && i >= schemeSpans[spanIdx][1] {
+			spanIdx++
+		}
+		if spanIdx < len(schemeSpans) && i >= schemeSpans[spanIdx][0] && i < schemeSpans[spanIdx][1] {
+			i = schemeSpans[spanIdx][1] - 1
+			continue
+		}
+
+		b := text[i]
+		if !isASCIIAlphaNum(b) {
+			continue
+		}
+		if i > 0 && isForbiddenBareLeftBoundary(text[i-1]) {
+			continue
+		}
+
+		maxEnd := n
+		if spanIdx < len(schemeSpans) && schemeSpans[spanIdx][0] < maxEnd {
+			maxEnd = schemeSpans[spanIdx][0]
+		}
+		end := i
+		for end < maxEnd && !isBareTokenStopByte(text[end]) {
+			end++
+		}
+
+		rawToken := text[i:end]
+		trimmed := trimTrailingBareURLPunct(rawToken)
+		slashIdx := strings.IndexByte(trimmed, '/')
+		if slashIdx <= 0 || slashIdx+1 >= len(trimmed) {
+			continue
+		}
+
+		hostPart := strings.ToLower(trimmed[:slashIdx])
+		if colon := strings.IndexByte(hostPart, ':'); colon >= 0 {
+			if hostPart[colon+1:] != "443" {
+				continue
+			}
+			hostPart = hostPart[:colon]
+		}
+		if !strings.Contains(hostPart, ".") {
+			continue
+		}
+		if _, known := allKnownBareHosts[hostPart]; !known && !kuaishouRotatingHostRe.MatchString(hostPart) {
+			continue
+		}
+
+		var (
+			parsed *ParsedURL
+			err    error
+		)
+		fullCandidate := "https://" + trimmed
+		if target != "" {
+			parsed, err = ParseForPlatform(fullCandidate, target)
+		} else {
+			parsed, err = Parse(fullCandidate)
+		}
+		if err != nil || parsed == nil {
+			continue
+		}
+
+		parsed.Raw = trimmed
+		if firstOnly {
+			return []*ParsedURL{parsed}
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[parsed.URL]; !dup {
+			seen[parsed.URL] = struct{}{}
+			out = append(out, parsed)
+		}
+		i = end - 1
+	}
+
+	return out
+}
+
+func findExplicitSchemeSpans(text string) [][2]int {
+	var spans [][2]int
+	n := len(text)
+	offset := 0
+	for offset < n {
+		idx := strings.Index(text[offset:], "://")
+		if idx < 0 {
+			break
+		}
+		colonPos := offset + idx
+		sStart := colonPos
+		for sStart > 0 && isSchemeChar(text[sStart-1]) {
+			sStart--
+		}
+		if sStart < colonPos && isASCIIAlpha(text[sStart]) {
+			sEnd := colonPos + 3
+			for sEnd < n && !isBareTokenStopByte(text[sEnd]) {
+				sEnd++
+			}
+			spans = append(spans, [2]int{sStart, sEnd})
+			offset = sEnd
+			continue
+		}
+		offset = colonPos + 3
+	}
+	return spans
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return isASCIIAlpha(b) || (b >= '0' && b <= '9')
+}
+
+func isSchemeChar(b byte) bool {
+	return isASCIIAlphaNum(b) || b == '+' || b == '-' || b == '.'
+}
+
+func isForbiddenBareLeftBoundary(prev byte) bool {
+	if isASCIIAlphaNum(prev) {
+		return true
+	}
+	switch prev {
+	case '-', '_', '.', '/', ':', '@', '\\', '%', '$':
+		return true
+	default:
+		return false
+	}
+}
+
+func isBareTokenStopByte(b byte) bool {
+	return b <= 0x20 || b >= 0x7f || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' || b == '\\'
+}
+
+func trimTrailingBareURLPunct(s string) string {
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		switch last {
+		case '.', ',', ';', ':', '!', '?':
+			s = s[:len(s)-1]
+		case ')':
+			if strings.Count(s, "(") < strings.Count(s, ")") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		case ']':
+			if strings.Count(s, "[") < strings.Count(s, "]") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		case '}':
+			if strings.Count(s, "{") < strings.Count(s, "}") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		default:
+			return s
+		}
+	}
+	return s
 }
 
 // HasPlatform reports whether platform is one of the built-in canonical platforms

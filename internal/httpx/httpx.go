@@ -546,19 +546,59 @@ func ExtractFirstURL(text string) string {
 
 // ExtractURL extracts the first HTTP(S) URL from text and reports whether a valid URL was found.
 func ExtractURL(text string) (string, bool) {
-	lower := strings.ToLower(text)
+	u, _, ok := extractURLFromOffset(text, 0)
+	return u, ok
+}
+
+// ExtractAllURLs extracts all valid HTTP(S) URLs from text in appearance order, deduplicating exact repeats.
+func ExtractAllURLs(text string) []string {
+	if text == "" {
+		return nil
+	}
+	var out []string
+	var seen map[string]struct{}
+	offset := 0
+	for offset < len(text) {
+		u, nextOffset, ok := extractURLFromOffset(text, offset)
+		if nextOffset <= offset {
+			break
+		}
+		offset = nextOffset
+		if !ok || u == "" {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func extractURLFromOffset(text string, offset int) (candidate string, nextOffset int, ok bool) {
+	if offset < 0 || offset >= len(text) {
+		return "", len(text), false
+	}
+	sub := text[offset:]
+	lower := strings.ToLower(sub)
 	start := -1
+	prefixLen := 0
 	for _, prefix := range []string{"https://", "http://"} {
 		idx := strings.Index(lower, prefix)
 		if idx >= 0 && (start == -1 || idx < start) {
 			start = idx
+			prefixLen = len(prefix)
 		}
 	}
 	if start < 0 {
-		return "", false
+		return "", len(text), false
 	}
 
-	rest := text[start:]
+	rest := sub[start:]
 	end := len(rest)
 	for i, r := range rest {
 		// Valid URI characters are printable ASCII excluding whitespace, quotes, and angle brackets.
@@ -567,12 +607,30 @@ func ExtractURL(text string) (string, bool) {
 			break
 		}
 	}
-	candidate := trimTrailingURLPunct(rest[:end])
-	parsed, err := url.Parse(candidate)
-	if err != nil || parsed.Hostname() == "" {
-		return "", false
+	// If another http(s):// was glued directly onto the path without whitespace (and not as a `?key=https://...` query value), stop before it.
+	if end > prefixLen {
+		lowerToken := lower[start : start+end]
+		for _, prefix := range []string{"https://", "http://"} {
+			if glueIdx := strings.Index(lowerToken[prefixLen:], prefix); glueIdx >= 0 {
+				candEnd := prefixLen + glueIdx
+				if candEnd < end && rest[candEnd-1] != '=' && !strings.Contains(rest[:candEnd], "?") {
+					end = candEnd
+				}
+			}
+		}
 	}
-	return candidate, true
+
+	nextOffset = offset + start + end
+	if end <= prefixLen {
+		return "", offset + start + prefixLen, false
+	}
+
+	trimmed := trimTrailingURLPunct(rest[:end])
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" {
+		return "", nextOffset, false
+	}
+	return trimmed, nextOffset, true
 }
 
 func trimTrailingURLPunct(s string) string {

@@ -52,6 +52,7 @@ func NewDefaultRegistry(client *httpx.Client) *registry.Registry {
 		"ksjx":          "kuaishou",
 		"xhs":           "xiaohongshu",
 		"xhsjx":         "xiaohongshu",
+		"rednote":       "xiaohongshu",
 		"bili":          "bilibili",
 		"b23":           "bilibili",
 		"bili2233":      "bilibili",

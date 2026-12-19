@@ -4,10 +4,12 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +29,9 @@ import (
 const (
 	defaultMaxRedirects  = 10
 	defaultStreamTimeout = 5 * time.Minute
+	defaultIdleTimeout   = 30 * time.Second
+	magicSniffMaxBytes   = 64
+	magicSniffMinBytes   = 12
 )
 
 var copyBufPool = sync.Pool{
@@ -46,6 +51,7 @@ var presets = map[string]platformPreset{
 	"weibo":       {Label: "weibo", Referer: "https://weibo.com/"},
 	"bilibili":    {Label: "bilibili", Referer: "https://www.bilibili.com/"},
 	"xiaohongshu": {Label: "xiaohongshu", Referer: "https://www.xiaohongshu.com/"},
+	"rednote":     {Label: "xiaohongshu", Referer: "https://www.rednote.com/"},
 	"kuaishou":    {Label: "kuaishou", Referer: "https://www.kuaishou.com/"},
 	"toutiao":     {Label: "toutiao", Referer: "https://www.toutiao.com/"},
 	"pipixia":     {Label: "pipixia", Referer: "https://h5.pipix.com/"},
@@ -63,8 +69,13 @@ type Config struct {
 	Transport http.RoundTripper
 	// MaxRedirects sets the maximum 3xx redirect hops followed manually (default 10).
 	MaxRedirects int
-	// StreamTimeout caps total upstream transfer duration (default 5m).
+	// StreamTimeout sets the fallback transfer timeout budget (default 5m). When set to a duration
+	// shorter than IdleTimeout without an explicit IdleTimeout, IdleTimeout clamps to StreamTimeout.
 	StreamTimeout time.Duration
+	// IdleTimeout bounds maximum inactivity between upstream data reads (default 30s).
+	// Each received header or body chunk resets the idle timer so multi-GB streams are never
+	// truncated mid-flight while stalled connections abort promptly.
+	IdleTimeout time.Duration
 	// UserAgent sets the upstream User-Agent header (default httpx.DesktopUA).
 	UserAgent string
 }
@@ -75,6 +86,7 @@ type Handler struct {
 	client        *http.Client
 	maxRedirects  int
 	streamTimeout time.Duration
+	idleTimeout   time.Duration
 	userAgent     string
 }
 
@@ -91,6 +103,13 @@ func NewHandler(cfg Config) *Handler {
 	timeout := cfg.StreamTimeout
 	if timeout <= 0 {
 		timeout = defaultStreamTimeout
+	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+		if cfg.StreamTimeout > 0 && cfg.StreamTimeout < idleTimeout {
+			idleTimeout = cfg.StreamTimeout
+		}
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
@@ -129,6 +148,7 @@ func NewHandler(cfg Config) *Handler {
 		client:        client,
 		maxRedirects:  maxRedir,
 		streamTimeout: timeout,
+		idleTimeout:   idleTimeout,
 		userAgent:     ua,
 	}
 }
@@ -184,15 +204,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mediaHint := strings.ToLower(strings.TrimSpace(params["mediatype"]))
 	wantDownload := parseDownloadFlag(params["dl"], params["download"])
 
-	ctx, cancel := context.WithTimeout(r.Context(), h.streamTimeout)
-	defer cancel()
+	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
+	defer wd.Stop()
 
 	upstreamMethod := http.MethodGet
 	if r.Method == http.MethodHead {
 		upstreamMethod = http.MethodHead
 	}
 
-	resp, finalURL, err := h.fetchWithManualRedirects(ctx, upstreamMethod, parsedTarget.String(), preset, mediaHint, r.Header)
+	resp, finalURL, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, parsedTarget.String(), preset, mediaHint, r.Header)
 	if err != nil {
 		if errors.Is(err, ssrf.ErrBlockedIP) || errors.Is(err, ssrf.ErrDisallowedPort) || errors.Is(err, ssrf.ErrDisallowedScheme) || errors.Is(err, ssrf.ErrInvalidURL) {
 			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
@@ -202,7 +222,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标域名不在白名单内")
 			return
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if isUpstreamTimeout(ctx, r.Context(), err) {
 			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
 			return
 		}
@@ -218,8 +238,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if probeHdr.Get("Range") == "" {
 			probeHdr.Set("Range", "bytes=0-0")
 		}
-		resp, finalURL, err = h.fetchWithManualRedirects(ctx, http.MethodGet, parsedTarget.String(), preset, mediaHint, probeHdr)
+		resp, finalURL, err = h.fetchWithManualRedirects(ctx, wd, http.MethodGet, parsedTarget.String(), preset, mediaHint, probeHdr)
 		if err != nil {
+			if isUpstreamTimeout(ctx, r.Context(), err) {
+				writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
+				return
+			}
 			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游媒体探测失败")
 			return
 		}
@@ -228,6 +252,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusNotModified {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			for _, hdr := range []string{"Content-Range", "ETag", "Last-Modified", "Accept-Ranges"} {
+				if v := resp.Header.Get(hdr); v != "" {
+					w.Header().Set(hdr, v)
+				}
+			}
+		}
 		msg := fmt.Sprintf("请求失败，HTTP状态码: %d", resp.StatusCode)
 		if resp.StatusCode == http.StatusForbidden {
 			msg += "（上游防盗链拒绝或直链签名已过期）"
@@ -245,7 +276,55 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if resp.StatusCode == http.StatusNotModified {
+		for _, hdr := range []string{"ETag", "Last-Modified", "Cache-Control", "Accept-Ranges"} {
+			if v := resp.Header.Get(hdr); v != "" {
+				w.Header().Set(hdr, v)
+			}
+		}
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	baseCT := baseMediaType(contentType)
+	if isNonMediaContentType(baseCT) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
+		return
+	}
+
+	var streamReader io.Reader = &activityReader{r: resp.Body, wd: wd}
+
+	// Zero-copy 64-byte magic sniffing on offset-0 streams (strictly skipped for HEAD and mid-stream 206 ranges).
+	if r.Method != http.MethodHead && shouldSniffLeadingBytes(resp.StatusCode, resp.Header.Get("Content-Range"), r.Header.Get("Range")) {
+		var peekBuf [magicSniffMaxBytes]byte
+		n, peekErr := readLeadingBytes(streamReader, peekBuf[:])
+		if peekErr != nil {
+			if isUpstreamTimeout(ctx, r.Context(), peekErr) {
+				writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
+				return
+			}
+			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游媒体读取失败")
+			return
+		}
+		peeked := peekBuf[:n]
+		if looksLikeNonMediaPayload(peeked, baseCT) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回伪媒体错误页（可能触发防盗链或风控拦截）")
+			return
+		}
+		if len(peeked) >= magicSniffMinBytes && isGenericBinaryContentType(baseCT) {
+			if sniffedMIME, ok := sniffMediaMagic(peeked); ok {
+				contentType = sniffedMIME
+				baseCT = sniffedMIME
+			}
+		}
+		if len(peeked) > 0 {
+			streamReader = io.MultiReader(bytes.NewReader(peeked), streamReader)
+		}
+	}
+
 	resolvedMedia := detectMediaKind(contentType, mediaHint, finalURL)
 	if contentType == "" {
 		if resolvedMedia == "image" {
@@ -293,11 +372,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
-	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+	_, _ = io.CopyBuffer(w, streamReader, *bufPtr)
 }
 
 func (h *Handler) fetchWithManualRedirects(
 	ctx context.Context,
+	wd *idleWatchdog,
 	method string,
 	initialURL string,
 	preset platformPreset,
@@ -329,10 +409,12 @@ func (h *Handler) fetchWithManualRedirects(
 			req.Header.Set("If-Range", ifRng)
 		}
 
+		wd.Touch()
 		resp, err := h.client.Do(req)
 		if err != nil {
 			return nil, current, err
 		}
+		wd.Touch()
 
 		if httpx.IsRedirectStatus(resp.StatusCode) {
 			locs := resp.Header.Values("Location")
@@ -422,6 +504,8 @@ func ResolvePreset(typeParam, hostname string) platformPreset {
 	switch key {
 	case "xhs":
 		key = "xiaohongshu"
+	case "rednote":
+		key = "rednote"
 	case "bili":
 		key = "bilibili"
 	case "ks":
@@ -441,6 +525,8 @@ func ResolvePreset(typeParam, hostname string) platformPreset {
 		return presets["weibo"]
 	case containsAny(h, "bilivideo", "bilibili", "hdslb", "b23"):
 		return presets["bilibili"]
+	case containsAny(h, "rednotecdn", "rednote"):
+		return presets["rednote"]
 	case containsAny(h, "xhscdn", "xiaohongshu"):
 		return presets["xiaohongshu"]
 	case containsAny(h, "kwimgs", "kwaicdn", "yximgs", "kuaishou", "kwai", "wsukwai", "oskwai"):
@@ -474,18 +560,18 @@ func containsAny(s string, subs ...string) bool {
 func acceptHeaderFor(mediaHint string) string {
 	switch mediaHint {
 	case "image":
-		return "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+		return "image/heic,image/heif,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
 	case "audio":
 		return "audio/*,*/*;q=0.8"
 	case "video":
-		return "video/mp4,video/x-m4v,video/*;q=0.9,*/*;q=0.8"
+		return "video/mp4,video/quicktime,video/x-m4v,video/*;q=0.9,*/*;q=0.8"
 	default:
 		return "*/*"
 	}
 }
 
 func detectMediaKind(contentType, mediaHint, finalURL string) string {
-	ct := strings.ToLower(contentType)
+	ct := baseMediaType(contentType)
 	switch {
 	case strings.HasPrefix(ct, "image/"):
 		return "image"
@@ -497,13 +583,39 @@ func detectMediaKind(contentType, mediaHint, finalURL string) string {
 	if mediaHint == "image" || mediaHint == "video" || mediaHint == "audio" {
 		return mediaHint
 	}
+
+	if u, err := url.Parse(finalURL); err == nil {
+		if ciExt := extractCIFormatExt(u.RawQuery); ciExt != "" {
+			return "image"
+		}
+		p := strings.ToLower(u.Path)
+		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".heif"} {
+			if strings.HasSuffix(p, ext) {
+				return "image"
+			}
+		}
+		for _, ext := range []string{".mp3", ".flac", ".m4a", ".ogg", ".wav", ".aac"} {
+			if strings.HasSuffix(p, ext) {
+				return "audio"
+			}
+		}
+		for _, ext := range []string{".mp4", ".mov", ".webm", ".m4v"} {
+			if strings.HasSuffix(p, ext) {
+				return "video"
+			}
+		}
+		if isImageCDNHost(strings.ToLower(u.Hostname())) {
+			return "image"
+		}
+	}
+
 	uLower := strings.ToLower(finalURL)
-	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"} {
+	for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".heif"} {
 		if strings.Contains(uLower, ext) {
 			return "image"
 		}
 	}
-	for _, ext := range []string{".mp3", ".flac", ".m4a", ".ogg", ".wav"} {
+	for _, ext := range []string{".mp3", ".flac", ".m4a", ".ogg", ".wav", ".aac"} {
 		if strings.Contains(uLower, ext) {
 			return "audio"
 		}
@@ -512,7 +624,7 @@ func detectMediaKind(contentType, mediaHint, finalURL string) string {
 }
 
 func inferFileExtension(contentType, mediaKind, finalURL string) string {
-	ct := strings.ToLower(strings.Split(contentType, ";")[0])
+	ct := baseMediaType(contentType)
 	switch ct {
 	case "image/jpeg", "image/jpg":
 		return "jpg"
@@ -524,20 +636,41 @@ func inferFileExtension(contentType, mediaKind, finalURL string) string {
 		return "gif"
 	case "image/avif":
 		return "avif"
-	case "audio/flac":
+	case "image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence":
+		return "heic"
+	case "audio/flac", "audio/x-flac":
 		return "flac"
 	case "audio/mpeg", "audio/mp3":
 		return "mp3"
-	case "audio/mp4", "audio/x-m4a":
+	case "audio/mp4", "audio/x-m4a", "audio/m4a":
 		return "m4a"
+	case "audio/ogg":
+		return "ogg"
+	case "audio/wav", "audio/x-wav":
+		return "wav"
+	case "audio/aac":
+		return "aac"
+	case "video/quicktime":
+		return "mov"
 	case "video/webm":
 		return "webm"
+	case "video/x-m4v":
+		return "m4v"
 	case "video/mp4":
 		return "mp4"
 	}
 	if u, err := url.Parse(finalURL); err == nil {
+		if ciExt := extractCIFormatExt(u.RawQuery); ciExt != "" {
+			return ciExt
+		}
 		p := strings.ToLower(u.Path)
-		for _, ext := range []string{"mp4", "webm", "flac", "mp3", "m4a", "webp", "png", "jpg", "gif"} {
+		switch {
+		case strings.HasSuffix(p, ".jpeg"):
+			return "jpg"
+		case strings.HasSuffix(p, ".heif"):
+			return "heic"
+		}
+		for _, ext := range []string{"mp4", "mov", "webm", "m4v", "flac", "mp3", "m4a", "ogg", "wav", "aac", "heic", "avif", "webp", "png", "jpg", "gif"} {
 			if strings.HasSuffix(p, "."+ext) {
 				return ext
 			}
@@ -551,6 +684,286 @@ func inferFileExtension(contentType, mediaKind, finalURL string) string {
 	default:
 		return "mp4"
 	}
+}
+
+func baseMediaType(contentType string) string {
+	ct := contentType
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = ct[:semi]
+	}
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+func isNonMediaContentType(baseCT string) bool {
+	if baseCT == "" {
+		return false
+	}
+	if strings.HasPrefix(baseCT, "text/") {
+		return true
+	}
+	switch baseCT {
+	case "application/json", "application/xml", "application/xhtml+xml":
+		return true
+	}
+	return strings.HasSuffix(baseCT, "+json") || strings.HasSuffix(baseCT, "+xml")
+}
+
+func isGenericBinaryContentType(baseCT string) bool {
+	switch baseCT {
+	case "", "application/octet-stream", "binary/octet-stream":
+		return true
+	default:
+		return false
+	}
+}
+
+func isImageCDNHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(host, "sns-img-") ||
+		strings.HasPrefix(host, "sns-webpic-") ||
+		strings.HasPrefix(host, "sns-avatar-") ||
+		strings.HasPrefix(host, "sns-na-i") ||
+		strings.HasPrefix(host, "sns-web-i") {
+		return true
+	}
+	switch host {
+	case "ci.xiaohongshu.com", "ci.rednote.com", "qimg.xiaohongshu.com", "picasso-static.xiaohongshu.com":
+		return true
+	default:
+		return false
+	}
+}
+
+// extractCIFormatExt extracts normalized image extensions from Data Infinite / ImageView2 query parameters
+// such as `?imageView2/2/w/0/format/png` or `?imageView2/format/heic`.
+func extractCIFormatExt(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	q := strings.ToLower(rawQuery)
+	if !strings.Contains(q, "imageview2") && !strings.Contains(q, "image_process") {
+		return ""
+	}
+	const marker = "/format/"
+	idx := strings.LastIndex(q, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := q[idx+len(marker):]
+	end := len(rest)
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			end = i
+			break
+		}
+	}
+	switch rest[:end] {
+	case "jpg", "jpeg":
+		return "jpg"
+	case "png":
+		return "png"
+	case "webp":
+		return "webp"
+	case "gif":
+		return "gif"
+	case "avif":
+		return "avif"
+	case "heic", "heif":
+		return "heic"
+	default:
+		return ""
+	}
+}
+
+func shouldSniffLeadingBytes(statusCode int, contentRange, reqRange string) bool {
+	if statusCode == http.StatusOK {
+		return true
+	}
+	if statusCode != http.StatusPartialContent {
+		return false
+	}
+	cr := strings.ToLower(strings.TrimSpace(contentRange))
+	if cr != "" {
+		return strings.HasPrefix(cr, "bytes 0-") || strings.HasPrefix(cr, "bytes=0-")
+	}
+	rr := strings.ToLower(strings.TrimSpace(reqRange))
+	return rr == "" || strings.HasPrefix(rr, "bytes=0-")
+}
+
+func readLeadingBytes(r io.Reader, buf []byte) (int, error) {
+	n, err := io.ReadFull(r, buf)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return n, nil
+	}
+	return n, err
+}
+
+func looksLikeNonMediaPayload(peeked []byte, baseCT string) bool {
+	trimmed := trimLeadingSpaceAndBOM(peeked)
+	if len(trimmed) < 5 {
+		return false
+	}
+	for _, prefix := range []string{"<!doctype", "<html", "<?xml", "<error"} {
+		if hasASCIIFoldPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	if !strings.HasPrefix(baseCT, "image/") && !strings.HasPrefix(baseCT, "video/") && !strings.HasPrefix(baseCT, "audio/") {
+		if bytes.HasPrefix(trimmed, []byte(`{"`)) {
+			lower := strings.ToLower(string(trimmed))
+			for _, key := range []string{`"code"`, `"error"`, `"msg"`, `"message"`, `"status"`} {
+				if strings.Contains(lower, key) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func trimLeadingSpaceAndBOM(b []byte) []byte {
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		b = b[3:]
+	}
+	for len(b) > 0 {
+		switch b[0] {
+		case ' ', '\t', '\r', '\n':
+			b = b[1:]
+		default:
+			return b
+		}
+	}
+	return b
+}
+
+func hasASCIIFoldPrefix(b []byte, lowerPrefix string) bool {
+	if len(b) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// sniffMediaMagic inspects up to 64 leading bytes (aligned with Android MediaFileType)
+// to determine the exact MIME type for extensionless / application/octet-stream CDN objects.
+func sniffMediaMagic(peeked []byte) (string, bool) {
+	if len(peeked) < magicSniffMinBytes {
+		return "", false
+	}
+	switch {
+	case peeked[0] == 0xFF && peeked[1] == 0xD8 && peeked[2] == 0xFF:
+		return "image/jpeg", true
+	case bytes.HasPrefix(peeked, []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}):
+		return "image/png", true
+	case bytes.HasPrefix(peeked, []byte("GIF87a")) || bytes.HasPrefix(peeked, []byte("GIF89a")):
+		return "image/gif", true
+	case bytes.Equal(peeked[0:4], []byte("RIFF")) && bytes.Equal(peeked[8:12], []byte("WEBP")):
+		return "image/webp", true
+	case bytes.Equal(peeked[4:8], []byte("ftyp")):
+		major := string(peeked[8:12])
+		ftypEnd := len(peeked)
+		if boxSize := binary.BigEndian.Uint32(peeked[0:4]); boxSize >= 12 && int(boxSize) < ftypEnd {
+			ftypEnd = int(boxSize)
+		}
+		if major == "avif" || major == "avis" || bytes.Contains(peeked[8:ftypEnd], []byte("avif")) {
+			return "image/avif", true
+		}
+		switch major {
+		case "heic", "heix", "hevc", "hevx", "mif1", "msf1":
+			return "image/heic", true
+		case "qt  ":
+			return "video/quicktime", true
+		case "M4A ":
+			return "audio/mp4", true
+		default:
+			return "video/mp4", true
+		}
+	case bytes.HasPrefix(peeked, []byte{0x1A, 0x45, 0xDF, 0xA3}):
+		return "video/webm", true
+	default:
+		return "", false
+	}
+}
+
+type idleWatchdog struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+	stopped bool
+}
+
+func startIdleWatchdog(parent context.Context, idleTimeout time.Duration) (context.Context, *idleWatchdog) {
+	ctx, cancel := context.WithCancelCause(parent)
+	wd := &idleWatchdog{
+		timeout: idleTimeout,
+		cancel:  cancel,
+	}
+	wd.mu.Lock()
+	wd.timer = time.AfterFunc(idleTimeout, func() {
+		cancel(context.DeadlineExceeded)
+	})
+	wd.mu.Unlock()
+	return ctx, wd
+}
+
+func (wd *idleWatchdog) Touch() {
+	if wd == nil {
+		return
+	}
+	wd.mu.Lock()
+	if !wd.stopped && wd.timer != nil {
+		wd.timer.Reset(wd.timeout)
+	}
+	wd.mu.Unlock()
+}
+
+func (wd *idleWatchdog) Stop() {
+	if wd == nil {
+		return
+	}
+	wd.mu.Lock()
+	wd.stopped = true
+	if wd.timer != nil {
+		wd.timer.Stop()
+	}
+	cancel := wd.cancel
+	wd.mu.Unlock()
+	if cancel != nil {
+		cancel(nil)
+	}
+}
+
+func isUpstreamTimeout(ctx context.Context, parentCtx context.Context, err error) bool {
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return errors.Is(parentCtx.Err(), context.DeadlineExceeded)
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(ctx), context.DeadlineExceeded)
+}
+
+type activityReader struct {
+	r  io.Reader
+	wd *idleWatchdog
+}
+
+func (ar *activityReader) Read(p []byte) (int, error) {
+	ar.wd.Touch()
+	n, err := ar.r.Read(p)
+	if n > 0 {
+		ar.wd.Touch()
+	}
+	return n, err
 }
 
 func parseDownloadFlag(dlParam, downloadParam string) bool {
@@ -665,7 +1078,7 @@ func setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Range, If-Range")
-	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Proxy")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Disposition, X-Proxy")
 }
 
 func writeProxyError(w http.ResponseWriter, httpStatus int, code int, msg string) {

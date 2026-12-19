@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+// DefaultMaxParseBodyBytes is the default 1 MiB body limit for POST /api/v1/parse* endpoints
+// (accommodating client WebView pre-extracted initial_state JSON payloads).
+const DefaultMaxParseBodyBytes int64 = 1 << 20
+
 // Config holds runtime HTTP server, security, rate-limit, and proxy configuration.
 type Config struct {
 	// Addr is the TCP listen address (env: PORT or LISTEN_ADDR, default ":8080").
@@ -20,6 +24,8 @@ type Config struct {
 	ParseTimeout time.Duration
 	// ProxyTimeout bounds single-request media streaming time (env: PROXY_TIMEOUT_SEC, default 300s).
 	ProxyTimeout time.Duration
+	// MaxParseBodyBytes caps POST body size on parse endpoints (env: MAX_PARSE_BODY_BYTES, default 1 MiB).
+	MaxParseBodyBytes int64
 	// RateLimitRPS sets per-IP token refill rate per second; <= 0 disables rate limiting (env: RATE_LIMIT_RPS, default 30).
 	RateLimitRPS float64
 	// RateLimitBurst sets per-IP maximum token burst (env: RATE_LIMIT_BURST, default 60).
@@ -52,6 +58,10 @@ func ConfigFromEnv() Config {
 
 	parseTimeout := envDurationSeconds("PARSE_TIMEOUT_SEC", 25*time.Second)
 	proxyTimeout := envDurationSeconds("PROXY_TIMEOUT_SEC", 300*time.Second)
+	maxParseBody := envInt64("MAX_PARSE_BODY_BYTES", DefaultMaxParseBodyBytes)
+	if maxParseBody <= 0 {
+		maxParseBody = DefaultMaxParseBodyBytes
+	}
 	rps := envFloat("RATE_LIMIT_RPS", 30.0)
 	burst := envInt("RATE_LIMIT_BURST", 60)
 	trustProxy := envBool("TRUST_PROXY_HEADERS", false)
@@ -70,12 +80,25 @@ func ConfigFromEnv() Config {
 		APIKey:               strings.TrimSpace(os.Getenv("API_KEY")),
 		ParseTimeout:         parseTimeout,
 		ProxyTimeout:         proxyTimeout,
+		MaxParseBodyBytes:    maxParseBody,
 		RateLimitRPS:         rps,
 		RateLimitBurst:       burst,
 		TrustProxyHeaders:    trustProxy,
 		ProxyWhitelistFile:   strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
 		ProxyAllowedSuffixes: suffixes,
 	}
+}
+
+func envInt64(key string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return v
 }
 
 func envDurationSeconds(key string, fallback time.Duration) time.Duration {

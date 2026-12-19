@@ -58,6 +58,58 @@ func TestExtractFirstURL(t *testing.T) {
 	}
 }
 
+func TestExtractAllURLs(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "multiple share links separated by Chinese copywriting and newlines and deduplicated",
+			in:   "第一篇 https://xhslink.com/a/noteOne，快来看！\n第二篇 https://www.rednote.com/explore/66112233445566778899aabb?xsec_token=tok1 重复 https://xhslink.com/a/noteOne。",
+			want: []string{
+				"https://xhslink.com/a/noteOne",
+				"https://www.rednote.com/explore/66112233445566778899aabb?xsec_token=tok1",
+			},
+		},
+		{
+			name: "nested redirect query param preserved as single URL",
+			in:   "跳转 https://www.xiaohongshu.com/login?redirectPath=https://www.xiaohongshu.com/explore/66112233445566778899aabb 之后 https://b23.tv/AbCdEf",
+			want: []string{
+				"https://www.xiaohongshu.com/login?redirectPath=https://www.xiaohongshu.com/explore/66112233445566778899aabb",
+				"https://b23.tv/AbCdEf",
+			},
+		},
+		{
+			name: "glued urls without space",
+			in:   "https://xhslink.cn/o/abc1https://xhslink.cn/o/abc2",
+			want: []string{
+				"https://xhslink.cn/o/abc1",
+				"https://xhslink.cn/o/abc2",
+			},
+		},
+		{
+			name: "empty or no urls",
+			in:   "没有任何协议头的文本 xhslink.cn/o/abc",
+			want: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractAllURLs(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("ExtractAllURLs(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("ExtractAllURLs[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestClientRedirectAndBodyLimitAndProbe(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/short", func(w http.ResponseWriter, r *http.Request) {
