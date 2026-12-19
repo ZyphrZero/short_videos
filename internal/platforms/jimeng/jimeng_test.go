@@ -6,58 +6,42 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
-	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
-
-type hostRewriteTransport struct {
-	target *url.URL
-	base   http.RoundTripper
-}
-
-func (t *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header.Set("X-Original-Host", req.URL.Host)
-	clone.URL.Scheme = t.target.Scheme
-	clone.URL.Host = t.target.Host
-	return t.base.RoundTrip(clone)
-}
 
 func newMockJimengParser(t *testing.T, handler http.HandlerFunc) *Parser {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-
-	targetURL, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse server url: %v", err)
-	}
-	hc := &http.Client{
-		Transport: &hostRewriteTransport{
-			target: targetURL,
-			base:   srv.Client().Transport,
-		},
-	}
-	return New(httpx.NewTestClient(hc))
+	return New(httpxtest.NewHostRewriteClient(srv))
 }
 
 func TestParse_MultiHopShortLinkAndFull30VideoContract(t *testing.T) {
 	const itemID = "7401234567890123456"
 
 	parser := newMockJimengParser(t, func(w http.ResponseWriter, r *http.Request) {
-		origHost := r.Header.Get("X-Original-Host")
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
 		switch {
 		case origHost == "v.jimeng.aiseet.atry.com" && r.URL.Path == "/abcXYZ":
+			if ck := r.Header.Get("Cookie"); ck != "" {
+				t.Errorf("short link hop 1 must not send Cookie, got %q", ck)
+			}
 			// Non-/s/ short link with 307 redirect (failed in legacy Jimeng index.php)
 			w.Header().Set("Location", "https://jimeng.jianying.com/s/hop2")
 			w.WriteHeader(http.StatusTemporaryRedirect)
 
 		case origHost == "jimeng.jianying.com" && r.URL.Path == "/s/hop2":
+			if ck := r.Header.Get("Cookie"); ck != "" {
+				t.Errorf("short link hop 2 must not send Cookie, got %q", ck)
+			}
 			w.Header().Set("Location", "/ai-tool/work-detail?item_id="+itemID)
 			w.WriteHeader(http.StatusFound)
 
@@ -141,6 +125,7 @@ func TestParse_MultiHopShortLinkAndFull30VideoContract(t *testing.T) {
 
 	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
 		RawText: "我在即梦AI生成了一段视频：https://v.jimeng.aiseet.atry.com/abcXYZ，快来看看",
+		Cookie:  "session_secret=must_not_send_to_short_host",
 	})
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
@@ -234,6 +219,17 @@ func TestParse_ImageGalleryWorkAndBareID(t *testing.T) {
 	if res.Media.Images[0] != "https://p11-dreamina-sign.byteimg.com/art1.png" {
 		t.Errorf("unexpected image[0]: %s", res.Media.Images[0])
 	}
+
+	// Bare numeric ID passed in RawText must also succeed.
+	res, err = parser.Parse(context.Background(), &registry.ParseRequest{
+		RawText: imgItemID,
+	})
+	if err != nil {
+		t.Fatalf("bare numeric RawText Parse failed: %v", err)
+	}
+	if res.Media.Extra["item_id"] != imgItemID {
+		t.Errorf("unexpected bare numeric item_id: %+v", res.Media.Extra)
+	}
 }
 
 func TestRegistryAutoDetectAndErrorBoundaries(t *testing.T) {
@@ -244,14 +240,35 @@ func TestRegistryAutoDetectAndErrorBoundaries(t *testing.T) {
 	})
 	reg.MustRegister(p)
 
+	if got, want := p.Info().Domains, shareurl.PlatformHosts("jimeng"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Info().Domains = %v, want %v", got, want)
+	}
+	for _, d := range p.Info().Domains {
+		if d == "jimeng" {
+			t.Fatalf("Info().Domains must not contain bare keyword %q", d)
+		}
+	}
+
 	for _, u := range []string{
 		"https://jimeng.jianying.com/ai-tool/work/7401234567890123456",
 		"https://v.jimeng.aiseet.atry.com/xyz123",
 		"https://www.jimeng.com/s/abc",
+		"https://jimeng.com/s/abc",
 	} {
 		detected, _, ok := reg.Detect(u)
 		if !ok || detected.Info().Name != "jimeng" {
 			t.Errorf("expected registry to detect jimeng for %s, got ok=%v", u, ok)
+		}
+	}
+
+	// Bare-keyword fake domains must NOT be detected as jimeng.
+	for _, fake := range []string{
+		"https://jimeng-phishing.com/ai-tool/work/7401234567890123456",
+		"https://my-jimeng.org/s/abc",
+		"https://example.com/jimeng/7401234567890123456",
+	} {
+		if detected, _, ok := reg.Detect(fake); ok {
+			t.Errorf("expected bare-keyword fake domain %s to be rejected, but detected %q", fake, detected.Info().Name)
 		}
 	}
 
@@ -265,5 +282,70 @@ func TestRegistryAutoDetectAndErrorBoundaries(t *testing.T) {
 	wire, _ := contract.Marshal(contract.FromError(err))
 	if !strings.Contains(string(wire), `"data":[]`) {
 		t.Errorf("expected data:[], got %s", string(wire))
+	}
+}
+
+func TestShareURLSecurity_UnknownHostZeroRequestsAndOffPlatformRedirectBlocked(t *testing.T) {
+	var hits int32
+	parser := newMockJimengParser(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "v.jimeng.aiseet.atry.com" && r.URL.Path == "/evil":
+			w.Header().Set("Location", "https://evil.com/ai-tool/work/7401234567890123456")
+			w.WriteHeader(http.StatusFound)
+		case origHost == "www.jimeng.com" && r.URL.Path == "/s/cross":
+			w.Header().Set("Location", "https://www.douyin.com/video/7401234567890123456")
+			w.WriteHeader(http.StatusFound)
+		default:
+			t.Errorf("unexpected outbound request to host=%s path=%s", origHost, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	})
+
+	// 1. Unknown hosts, bare-keyword fake domains, non-short URLs without ID, and evil URL+ID combos make ZERO requests.
+	zeroReqCases := []struct {
+		name string
+		req  *registry.ParseRequest
+	}{
+		{"unknown_host", &registry.ParseRequest{URL: "https://evil.com/ai-tool/work/7401234567890123456"}},
+		{"bare_keyword_fake_host", &registry.ParseRequest{URL: "https://jimeng-phishing.com/ai-tool/work/7401234567890123456"}},
+		{"unlisted_subdomain", &registry.ParseRequest{URL: "https://evil.jimeng.com/s/abc"}},
+		{"other_platform", &registry.ParseRequest{URL: "https://v.douyin.com/abc123"}},
+		{"non_short_without_id", &registry.ParseRequest{URL: "https://jimeng.jianying.com/ai-tool/home"}},
+		{"non_short_www_without_id", &registry.ParseRequest{URL: "https://www.jimeng.com/about"}},
+		{"evil_url_with_explicit_id", &registry.ParseRequest{URL: "https://evil.com/foo", ID: "7401234567890123456"}},
+	}
+
+	for _, tc := range zeroReqCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := atomic.LoadInt32(&hits)
+			_, err := parser.Parse(context.Background(), tc.req)
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Fatalf("expected 400 BadRequest, got %v", err)
+			}
+			if after := atomic.LoadInt32(&hits); after != before {
+				t.Fatalf("expected zero network requests, got %d", after-before)
+			}
+		})
+	}
+
+	// 2. Short links redirecting off-platform must be blocked immediately without contacting external host or API.
+	for _, shortURL := range []string{
+		"https://v.jimeng.aiseet.atry.com/evil",
+		"https://www.jimeng.com/s/cross",
+	} {
+		t.Run("redirect_block_"+shortURL, func(t *testing.T) {
+			before := atomic.LoadInt32(&hits)
+			_, err := parser.Parse(context.Background(), &registry.ParseRequest{URL: shortURL})
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Fatalf("expected 400 BadRequest for off-platform redirect %s, got %v", shortURL, err)
+			}
+			if after := atomic.LoadInt32(&hits); after-before != 1 {
+				t.Fatalf("expected exactly 1 short-link hop request before blocking, got %d", after-before)
+			}
+		})
 	}
 }

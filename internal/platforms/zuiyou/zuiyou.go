@@ -17,6 +17,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -26,7 +27,7 @@ const (
 
 var (
 	reNumericID  = regexp.MustCompile(`^\d{5,22}$`)
-	rePostPathID = regexp.MustCompile(`/(?:post|detail|p)/(\d{5,22})(?:[/?#]|$)`)
+	rePostPathID = regexp.MustCompile(`^/(?:post|detail|p)/(\d{5,22})/?$`)
 )
 
 // Parser implements registry.Parser for Zuiyou (最右).
@@ -51,7 +52,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "zuiyou",
 		Label:          "最右",
-		Domains:        []string{"izuiyou.com", "xiaochuankeji.cn"},
+		Domains:        shareurl.PlatformHosts("zuiyou"),
 		LegacyPaths:    []string{"/api/zuiyou.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
@@ -119,65 +120,86 @@ type detailRequest struct {
 }
 
 func (p *Parser) resolvePIDAndVID(ctx context.Context, req *registry.ParseRequest) (pid int64, vid string, err error) {
-	vid = req.Param("vid", "")
-	for _, c := range []string{req.Param("pid", ""), strings.TrimSpace(req.ID)} {
-		if reNumericID.MatchString(c) {
-			pid, _ = strconv.ParseInt(c, 10, 64)
-			if pid > 0 {
-				return pid, vid, nil
-			}
+	outerVID := req.Param("vid", "")
+
+	if rawURL := strings.TrimSpace(req.URL); rawURL != "" {
+		if pVal := parsePositiveNumericID(rawURL); pVal > 0 {
+			return pVal, outerVID, nil
+		}
+		return p.resolvePIDAndVIDFromURL(ctx, extractCandidateURL(rawURL), outerVID)
+	}
+
+	if trimmed := strings.TrimSpace(req.RawText); trimmed != "" {
+		if extracted, ok := httpx.ExtractURL(trimmed); ok {
+			return p.resolvePIDAndVIDFromURL(ctx, extracted, outerVID)
 		}
 	}
 
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		trimmed := strings.TrimSpace(req.RawText)
-		if reNumericID.MatchString(trimmed) {
-			pid, _ = strconv.ParseInt(trimmed, 10, 64)
-			return pid, vid, nil
+	for _, c := range []string{
+		req.Param("pid", ""),
+		strings.TrimSpace(req.ID),
+		strings.TrimSpace(req.RawText),
+	} {
+		if pVal := parsePositiveNumericID(c); pVal > 0 {
+			return pVal, outerVID, nil
 		}
-		rawURL = httpx.ExtractFirstURL(trimmed)
 	}
-	if rawURL == "" {
-		return 0, "", contract.ErrBadRequest("请输入有效的最右链接")
-	}
+	return 0, "", contract.ErrBadRequest("请输入有效的最右链接")
+}
 
-	if pVal, vVal := extractParamsFromURL(rawURL); pVal > 0 {
-		if vid == "" {
-			vid = vVal
-		}
-		return pVal, vid, nil
-	}
-
-	// Perform at most ONE redirect resolution for both pid and vid (eliminating legacy double HEAD requests).
-	resolved, rErr := p.client.ResolveRedirect(ctx, rawURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 5)
+func (p *Parser) resolvePIDAndVIDFromURL(ctx context.Context, rawURL, outerVID string) (int64, string, error) {
+	resolved, rErr := shareurl.Resolve(ctx, p.client, rawURL, "zuiyou", shareurl.ResolveOptions{
+		UserAgent: httpx.MobileUA,
+	})
 	if rErr != nil {
-		return 0, "", classifyError("最右短链解析失败", rErr)
+		return 0, "", classifyShareURLError("最右短链解析失败", rErr)
 	}
-	if pVal, vVal := extractParamsFromURL(resolved); pVal > 0 {
-		if vid == "" {
-			vid = vVal
+	if resolved != nil && resolved.Parsed != nil {
+		if pVal, vVal := extractParamsFromParsedURL(resolved.Parsed.Parsed); pVal > 0 {
+			if vVal == "" {
+				vVal = outerVID
+			}
+			return pVal, vVal, nil
 		}
-		return pVal, vid, nil
 	}
 	return 0, "", contract.ErrBadRequest("找不到有效的最右 pid 参数")
 }
 
-func extractParamsFromURL(raw string) (pid int64, vid string) {
-	u, err := url.Parse(raw)
-	if err != nil {
+func extractCandidateURL(raw string) string {
+	lower := strings.ToLower(raw)
+	if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t") {
+		return raw
+	}
+	if extracted, ok := httpx.ExtractURL(raw); ok {
+		return extracted
+	}
+	return raw
+}
+
+func parsePositiveNumericID(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if !reNumericID.MatchString(raw) {
+		return 0
+	}
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val <= 0 {
+		return 0
+	}
+	return val
+}
+
+func extractParamsFromParsedURL(u *url.URL) (pid int64, vid string) {
+	if u == nil {
 		return 0, ""
 	}
 	q := u.Query()
-	if pStr := strings.TrimSpace(q.Get("pid")); reNumericID.MatchString(pStr) {
-		pid, _ = strconv.ParseInt(pStr, 10, 64)
-	}
 	vid = strings.TrimSpace(q.Get("vid"))
-	if pid == 0 {
+	if rawPID := strings.TrimSpace(q.Get("pid")); rawPID != "" {
+		return parsePositiveNumericID(rawPID), vid
+	}
+	if u.Path == u.EscapedPath() {
 		if m := rePostPathID.FindStringSubmatch(u.Path); len(m) == 2 {
-			pid, _ = strconv.ParseInt(m[1], 10, 64)
+			pid = parsePositiveNumericID(m[1])
 		}
 	}
 	return pid, vid
@@ -578,10 +600,35 @@ func normalizeHTTPS(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
+	if strings.HasPrefix(raw, "http://") {
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func classifyShareURLError(msg string, err error) error {
+	var appErr *contract.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, msg+"（请求超时）", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的最右链接", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, msg, err)
 }
 
 func classifyError(msg string, err error) error {

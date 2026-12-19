@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
@@ -157,10 +159,29 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		t.Errorf("expected X-Tt-Token-Supplement injected into req.Params, got %q", capturedTokenSupp)
 	}
 
-	// 5. All legacy PHP/Python routes are mounted and dispatch with expected Mode
+	// 5. All legacy PHP/Python routes are mounted and dispatch with valid platform URLs & expected Mode
+	platformSampleURLs := map[string]string{
+		"douyin":      "https://www.douyin.com/video/7350000000000000001",
+		"douyinhome":  "https://www.douyin.com/user/MS4wLjABAAAA12345",
+		"kuaishou":    "https://www.kuaishou.com/short-video/3x9876543210987",
+		"xiaohongshu": "https://www.xiaohongshu.com/explore/66112233445566778899aabb",
+		"bilibili":    "https://www.bilibili.com/video/BV1xx411c7mD",
+		"weibo":       "https://weibo.com/tv/show/1034:5028912345678901",
+		"toutiao":     "https://www.toutiao.com/video/7421234567890123456",
+		"pipixia":     "https://h5.pipix.com/item/7330000000000000002",
+		"pipigx":      "https://h5.pipigx.com/pp/post/12345678",
+		"zuiyou":      "https://h5.izuiyou.com/post/66667777",
+		"netease":     "https://music.163.com/song?id=1901371647",
+		"doubao":      "https://www.doubao.com/thread/xfWrXeAkpf70HCdZq",
+		"jimeng":      "https://jimeng.jianying.com/ai-tool/work/7401234567890123456",
+	}
 	for _, lr := range DefaultLegacyRoutes {
-		req := httptest.NewRequest(http.MethodGet, lr.Path+"?url=https://example.com/item/1", nil)
-		req.RemoteAddr = "198.51.100.99:2000" // Separate IP per burst? Let's reset limiter below
+		sampleURL, ok := platformSampleURLs[lr.Platform]
+		if !ok {
+			t.Fatalf("missing sample URL for legacy route platform %q", lr.Platform)
+		}
+		req := httptest.NewRequest(http.MethodGet, lr.Path+"?url="+url.QueryEscape(sampleURL), nil)
+		req.RemoteAddr = "198.51.100.99:2000"
 		srvNoLimit, _ := New(Dependencies{
 			Config:   Config{RateLimitRPS: 0},
 			Registry: reg,
@@ -174,6 +195,12 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		var env map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env["code"] != float64(200) {
 			t.Errorf("legacy route %s unexpected payload: %s", lr.Path, rec.Body.String())
+		}
+		if lr.Mode != "" {
+			dataMap, _ := env["data"].(map[string]any)
+			if title, _ := dataMap["title"].(string); !strings.Contains(title, lr.Platform+"|"+lr.Mode+"|") {
+				t.Errorf("legacy route %s did not forward Mode=%q: title=%q", lr.Path, lr.Mode, title)
+			}
 		}
 	}
 
@@ -280,6 +307,78 @@ func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `"data":[]`) {
 			t.Errorf("endpoint %s failure response missing strict data:[]: %s", ep, rec.Body.String())
 		}
+	}
+}
+
+func TestServerSinglePlatformRoutesRejectInvalidDomainsBeforeParser(t *testing.T) {
+	var parserCalls atomic.Int32
+	reg := registry.New()
+	for _, name := range []string{"douyin", "bilibili", "pipigx", "weibo", "kuaishou"} {
+		platName := name
+		reg.MustRegister(&mockPlatform{
+			name: platName,
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				parserCalls.Add(1)
+				md := contract.NewMediaData()
+				md.Title = platName + ":" + req.ID + ":" + req.URL
+				md.URL = "https://cdn.example.com/" + platName + ".mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		})
+	}
+
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	blockedPaths := []string{
+		"/api/v1/parse/douyin?url=" + url.QueryEscape("https://example.com/item/1"),
+		"/api/v1/parse/douyin?url=" + url.QueryEscape("https://evil-bilibili.com/video/BV1xx411c7mD"),
+		"/api/bilibili/bilibili.php?url=" + url.QueryEscape("https://example.com/item/1"),
+		"/api/bilibili/bilibili.php?url=" + url.QueryEscape("https://evil-bilibili.com/video/BV1xx411c7mD"),
+		"/api/pipigx.php?url=" + url.QueryEscape("https://example.com/item/1") + "&pid=123456",
+		"/api/weibo.php?url=" + url.QueryEscape("https://f.video.weibocdn.com/0001.mp4"),
+		"/api/kuaishou/ksjx.php?url=" + url.QueryEscape("https://fake-kuaishou.net/short-video/3x123"),
+	}
+
+	for _, target := range blockedPaths {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s returned HTTP %d, want 200", target, rec.Code)
+		}
+		var env map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("GET %s invalid JSON: %v (%s)", target, err, rec.Body.String())
+		}
+		if env["code"] != float64(contract.CodeBadRequest) {
+			t.Errorf("GET %s code = %v, want 400 (body=%s)", target, env["code"], rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Errorf("GET %s expected data:[], got %s", target, rec.Body.String())
+		}
+	}
+
+	if got := parserCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 parser invocations for blocked domains, got %d", got)
+	}
+
+	// Explicit ID without URL must still reach the parser.
+	idReq := httptest.NewRequest(http.MethodGet, "/api/v1/parse/bilibili?id=BV1xx411c7mD", nil)
+	idRec := httptest.NewRecorder()
+	h.ServeHTTP(idRec, idReq)
+	if idRec.Code != http.StatusOK || !strings.Contains(idRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected bare ID request to succeed, got %d: %s", idRec.Code, idRec.Body.String())
+	}
+	if got := parserCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 parser call for bare ID request, got %d", got)
 	}
 }
 

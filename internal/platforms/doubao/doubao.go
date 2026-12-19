@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -109,7 +111,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "doubao",
 		Label:          "豆包 AI",
-		Domains:        []string{"doubao.com"},
+		Domains:        shareurl.PlatformHosts("doubao"),
 		LegacyPaths:    []string{"/api/doubao/api.php", "/api/doubao/video/api.php", "/api/doubao/duihua/duihua.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
@@ -211,14 +213,17 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	tokenSupplement := resolveTokenSupplement(req)
 	mode := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Mode, req.Param("mode", ""))))
 
-	targetURL, err := p.resolveInputToURL(ctx, req)
+	targetURL, isUserURL, err := p.resolveInputToURL(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	resolvedURL, err := p.resolveShortURL(ctx, targetURL)
-	if err != nil {
-		return nil, err
+	resolvedURL := targetURL
+	if isUserURL {
+		resolvedURL, err = p.resolveShortURL(ctx, targetURL)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	shareID, videoID, threadToken := parseShareURL(resolvedURL)
@@ -326,13 +331,13 @@ func wrapResult(media *contract.MediaData, images, videos []string, attachDuihua
 
 // ==================== Input & URL Resolution ====================
 
-func (p *Parser) resolveInputToURL(_ context.Context, req *registry.ParseRequest) (string, error) {
+func (p *Parser) resolveInputToURL(_ context.Context, req *registry.ParseRequest) (string, bool, error) {
 	// 1. Check HTTP(S) URL in req.URL or req.RawText.
 	for _, raw := range []string{req.URL, req.RawText} {
 		if u, ok := httpx.ExtractURL(raw); ok {
 			cleaned := strings.Trim(strings.TrimSpace(u), "'\"，。；,.;")
 			if cleaned != "" {
-				return cleaned, nil
+				return cleaned, true, nil
 			}
 		}
 	}
@@ -351,54 +356,60 @@ func (p *Parser) resolveInputToURL(_ context.Context, req *registry.ParseRequest
 
 	if shareID != "" && validShareIDRe.MatchString(shareID) {
 		if videoID != "" {
-			return p.baseURL + "/video-sharing?share_id=" + url.QueryEscape(shareID) + "&video_id=" + url.QueryEscape(videoID), nil
+			return p.baseURL + "/video-sharing?share_id=" + url.QueryEscape(shareID) + "&video_id=" + url.QueryEscape(videoID), false, nil
 		}
-		return p.baseURL + "/thread/" + url.PathEscape(shareID), nil
+		return p.baseURL + "/thread/" + url.PathEscape(shareID), false, nil
 	}
 
 	if strings.TrimSpace(req.URL) == "" && strings.TrimSpace(req.RawText) == "" && strings.TrimSpace(req.ID) == "" {
-		return "", contract.ErrBadRequest("请提供url参数")
+		return "", false, contract.ErrBadRequest("请提供url参数")
 	}
-	return "", contract.ErrBadRequest("未在文本中识别到有效豆包链接或 share_id")
+	return "", false, contract.ErrBadRequest("未在文本中识别到有效豆包链接或 share_id")
+}
+
+func hasDoubaoTarget(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	q := u.Query()
+	return threadPathRe.MatchString(u.Path) ||
+		strings.TrimSpace(q.Get("share_id")) != "" ||
+		strings.TrimSpace(q.Get("video_id")) != "" ||
+		strings.TrimSpace(q.Get("vid")) != ""
 }
 
 func (p *Parser) resolveShortURL(ctx context.Context, rawURL string) (string, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" {
-		return "", contract.ErrBadRequest("链接格式不正确")
+	res, err := shareurl.Resolve(ctx, p.client, rawURL, "doubao", shareurl.ResolveOptions{
+		UserAgent: httpx.DesktopUA,
+		Accept:    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		MaxHops:   4,
+		StopWhen:  hasDoubaoTarget,
+	})
+	if err != nil {
+		return "", mapShareURLError("解析豆包短链失败", err)
 	}
+	return res.FinalURL, nil
+}
 
-	q := u.Query()
-	alreadyDirect := isDoubaoHost(u.Hostname()) &&
-		(threadPathRe.MatchString(u.Path) || q.Get("share_id") != "" || q.Get("video_id") != "" || q.Get("vid") != "")
-	if alreadyDirect {
-		return rawURL, nil
-	}
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
 
-	current := rawURL
-	headers := map[string]string{
-		"User-Agent": httpx.DesktopUA,
-		"Accept":     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+func mapShareURLError(prefix string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, prefix+"（请求超时）", err)
 	}
-	for hop := 0; hop < 5; hop++ {
-		next, redirErr := p.client.GetRedirectLocation(ctx, current, headers)
-		if redirErr != nil || next == "" || next == current {
-			break
-		}
-		current = next
-		if cu, pErr := url.Parse(current); pErr == nil && isDoubaoHost(cu.Hostname()) {
-			cq := cu.Query()
-			if threadPathRe.MatchString(cu.Path) || cq.Get("share_id") != "" || cq.Get("video_id") != "" || cq.Get("vid") != "" {
-				break
-			}
-		}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "该链接不是有效的豆包链接", err)
 	}
-
-	finalParsed, err := url.Parse(current)
-	if err != nil || !isDoubaoHost(finalParsed.Hostname()) {
-		return "", contract.ErrBadRequest("该链接不是有效的豆包链接")
-	}
-	return current, nil
+	return contract.WrapError(contract.CodeInternalError, prefix, err)
 }
 
 func parseShareURL(rawURL string) (shareID, videoID, threadToken string) {
@@ -415,14 +426,9 @@ func parseShareURL(rawURL string) (shareID, videoID, threadToken string) {
 	return shareID, videoID, threadToken
 }
 
-func isDoubaoHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "doubao.com" || strings.HasSuffix(h, ".doubao.com")
-}
-
 func isDoubaoURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	return err == nil && isDoubaoHost(u.Hostname())
+	_, err := shareurl.ParseForPlatform(rawURL, "doubao")
+	return err == nil
 }
 
 func hasPotentialVideoHint(shareData map[string]any, sc *shareContext) bool {
@@ -597,7 +603,7 @@ func (p *Parser) fetchThreadPageData(ctx context.Context, pageURL, cookie string
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		"Accept-Language": "zh-CN,zh;q=0.9",
 	}
-	if cookie != "" {
+	if cookie != "" && shareurl.AllowsCredentials("doubao", pageURL) {
 		headers["Cookie"] = cookie
 	}
 	body, status, _, err := p.client.GetBytes(ctx, pageURL, headers, 8<<20)

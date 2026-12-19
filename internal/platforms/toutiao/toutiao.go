@@ -19,14 +19,14 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const defaultBaseURL = "https://www.toutiao.com"
 
 var (
 	reNumericWorkID = regexp.MustCompile(`^\d{10,22}$`)
-	reWorkPathID    = regexp.MustCompile(`/(?:video|article|w|item|group|i|a)/?(\d{10,22})(?:[/?#]|$)`)
-	reBarePathID    = regexp.MustCompile(`^/(\d{15,22})(?:[/?#]|$)`)
+	reWorkPathID    = regexp.MustCompile(`^/(?:video/|article/|w/|item/|group/|i|a)?(\d{10,22})/?$`)
 	reRenderData    = regexp.MustCompile(`(?is)<script[^>]*\bid=["']RENDER_DATA["'][^>]*>([\s\S]*?)</script>`)
 )
 
@@ -52,7 +52,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "toutiao",
 		Label:          "今日头条",
-		Domains:        []string{"toutiao.com", "toutiaocdn.com", "ixigua.com", "365yg.com"},
+		Domains:        shareurl.PlatformHosts("toutiao"),
 		LegacyPaths:    []string{"/api/toutiao.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
@@ -115,51 +115,61 @@ func resolveCookie(req *registry.ParseRequest) string {
 }
 
 func (p *Parser) resolveItemID(ctx context.Context, req *registry.ParseRequest) (string, error) {
+	if rawURL := strings.TrimSpace(req.URL); rawURL != "" {
+		if reNumericWorkID.MatchString(rawURL) {
+			return rawURL, nil
+		}
+		return p.resolveItemIDFromURL(ctx, extractCandidateURL(rawURL))
+	}
+
+	if trimmed := strings.TrimSpace(req.RawText); trimmed != "" {
+		if extracted, ok := httpx.ExtractURL(trimmed); ok {
+			return p.resolveItemIDFromURL(ctx, extracted)
+		}
+	}
+
 	for _, c := range []string{
 		strings.TrimSpace(req.ID),
 		req.Param("item_id", ""),
 		req.Param("group_id", ""),
 		req.Param("id", ""),
+		strings.TrimSpace(req.RawText),
 	} {
 		if reNumericWorkID.MatchString(c) {
 			return c, nil
 		}
 	}
+	return "", contract.ErrBadRequest("参数 url 不能为空")
+}
 
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		trimmed := strings.TrimSpace(req.RawText)
-		if reNumericWorkID.MatchString(trimmed) {
-			return trimmed, nil
-		}
-		rawURL = httpx.ExtractFirstURL(trimmed)
-	}
-	if rawURL == "" {
-		return "", contract.ErrBadRequest("参数 url 不能为空")
-	}
-	if reNumericWorkID.MatchString(rawURL) {
-		return rawURL, nil
-	}
-
-	if id := extractIDFromURL(rawURL); id != "" {
-		return id, nil
-	}
-
-	resolved, err := p.client.ResolveRedirect(ctx, rawURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 6)
+func (p *Parser) resolveItemIDFromURL(ctx context.Context, rawURL string) (string, error) {
+	resolved, err := shareurl.Resolve(ctx, p.client, rawURL, "toutiao", shareurl.ResolveOptions{
+		UserAgent: httpx.MobileUA,
+	})
 	if err != nil {
-		return "", classifyError("今日头条短链解析失败", err)
+		return "", classifyShareURLError("今日头条短链解析失败", err)
 	}
-	if id := extractIDFromURL(resolved); id != "" {
-		return id, nil
+	if resolved != nil && resolved.Parsed != nil {
+		if id := extractIDFromParsedURL(resolved.Parsed.Parsed); id != "" {
+			return id, nil
+		}
 	}
 	return "", contract.ErrBadRequest("无法从链接中解析今日头条作品 ID")
 }
 
-func extractIDFromURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+func extractCandidateURL(raw string) string {
+	lower := strings.ToLower(raw)
+	if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t") {
+		return raw
+	}
+	if extracted, ok := httpx.ExtractURL(raw); ok {
+		return extracted
+	}
+	return raw
+}
+
+func extractIDFromParsedURL(u *url.URL) string {
+	if u == nil {
 		return ""
 	}
 	q := u.Query()
@@ -168,10 +178,10 @@ func extractIDFromURL(raw string) string {
 			return val
 		}
 	}
-	if m := reWorkPathID.FindStringSubmatch(u.Path); len(m) == 2 {
-		return m[1]
+	if u.Path != u.EscapedPath() {
+		return ""
 	}
-	if m := reBarePathID.FindStringSubmatch(u.Path); len(m) == 2 {
+	if m := reWorkPathID.FindStringSubmatch(u.Path); len(m) == 2 {
 		return m[1]
 	}
 	return ""
@@ -596,10 +606,35 @@ func normalizeURL(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
+	if strings.HasPrefix(raw, "http://") {
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func classifyShareURLError(msg string, err error) error {
+	var appErr *contract.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, msg+"（请求超时）", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的今日头条链接", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, msg, err)
 }
 
 func classifyError(msg string, err error) error {

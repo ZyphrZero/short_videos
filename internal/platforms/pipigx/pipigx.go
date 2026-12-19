@@ -17,6 +17,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -26,7 +27,7 @@ const (
 
 var (
 	reNumericID  = regexp.MustCompile(`^\d{5,22}$`)
-	rePostPathID = regexp.MustCompile(`/(?:pp/)?post/(\d{5,22})(?:[/?#]|$)`)
+	rePostPathID = regexp.MustCompile(`^/(?:pp/)?post/(\d{5,22})/?$`)
 )
 
 // Parser implements registry.Parser for Pipigx (皮皮搞笑).
@@ -53,7 +54,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "pipigx",
 		Label:          "皮皮搞笑",
-		Domains:        []string{"pipigx.com", "ippzone.com"},
+		Domains:        shareurl.PlatformHosts("pipigx"),
 		LegacyPaths:    []string{"/api/pipigx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
@@ -125,72 +126,99 @@ type fetchPayload struct {
 }
 
 func (p *Parser) resolveParams(ctx context.Context, req *registry.ParseRequest) (pid int64, mid int64, err error) {
-	if rawMid := req.Param("mid", ""); reNumericID.MatchString(rawMid) {
-		mid, _ = strconv.ParseInt(rawMid, 10, 64)
+	if rawURL := extractRawInputURL(req); rawURL != "" {
+		resolved, rErr := shareurl.Resolve(ctx, p.client, rawURL, "pipigx", shareurl.ResolveOptions{
+			UserAgent: httpx.MobileUA,
+		})
+		if rErr != nil {
+			return 0, 0, classifyShareURLError("皮皮搞笑短链解析失败", rErr)
+		}
+
+		var u *url.URL
+		if resolved != nil && resolved.Parsed != nil {
+			u = resolved.Parsed.Parsed
+		}
+		pVal, mVal, hasInnerPID, hasInnerMID := extractPIDMidFromParsedURL(u)
+
+		// Prefer URL-internal pid/mid; fall back to outer req.Param only when absent inside the URL
+		// (preserving compatibility with unencoded `&pid=...&mid=...` direct calls).
+		if pVal == 0 && !hasInnerPID {
+			pVal = parsePositiveNumericID(req.Param("pid", ""))
+		}
+		if mVal == 0 && !hasInnerMID {
+			mVal = parsePositiveNumericID(req.Param("mid", ""))
+		}
+		if pVal > 0 {
+			return pVal, mVal, nil
+		}
+		return 0, 0, contract.ErrBadRequest("无法从链接中提取有效的 pid 参数")
 	}
-	for _, c := range []string{req.Param("pid", ""), strings.TrimSpace(req.ID)} {
-		if reNumericID.MatchString(c) {
-			pid, _ = strconv.ParseInt(c, 10, 64)
-			if pid > 0 {
-				return pid, mid, nil
+
+	// Pure explicit pid / req.ID / bare numeric mode (only when no URL was supplied).
+	mid = parsePositiveNumericID(req.Param("mid", ""))
+	for _, c := range []string{
+		req.Param("pid", ""),
+		strings.TrimSpace(req.ID),
+		strings.TrimSpace(req.RawText),
+	} {
+		if pVal := parsePositiveNumericID(c); pVal > 0 {
+			return pVal, mid, nil
+		}
+	}
+	return 0, 0, contract.ErrBadRequest("未提供有效的皮皮搞笑链接或 pid 参数")
+}
+
+func extractRawInputURL(req *registry.ParseRequest) string {
+	if raw := strings.TrimSpace(req.URL); raw != "" {
+		lower := strings.ToLower(raw)
+		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t") {
+			return raw
+		}
+		if extracted, ok := httpx.ExtractURL(raw); ok {
+			return extracted
+		}
+		return raw
+	}
+	if extracted, ok := httpx.ExtractURL(req.RawText); ok {
+		return extracted
+	}
+	return ""
+}
+
+func parsePositiveNumericID(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if !reNumericID.MatchString(raw) {
+		return 0
+	}
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val <= 0 {
+		return 0
+	}
+	return val
+}
+
+func extractPIDMidFromParsedURL(u *url.URL) (pid int64, mid int64, hasInnerPID bool, hasInnerMID bool) {
+	if u == nil {
+		return 0, 0, false, false
+	}
+	q := u.Query()
+	if rawPID := strings.TrimSpace(q.Get("pid")); rawPID != "" {
+		hasInnerPID = true
+		pid = parsePositiveNumericID(rawPID)
+	}
+	if rawMID := strings.TrimSpace(q.Get("mid")); rawMID != "" {
+		hasInnerMID = true
+		mid = parsePositiveNumericID(rawMID)
+	}
+	if pid == 0 && !hasInnerPID && u.Path == u.EscapedPath() {
+		if m := rePostPathID.FindStringSubmatch(u.Path); len(m) == 2 {
+			if pVal := parsePositiveNumericID(m[1]); pVal > 0 {
+				pid = pVal
+				hasInnerPID = true
 			}
 		}
 	}
-
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		trimmed := strings.TrimSpace(req.RawText)
-		if reNumericID.MatchString(trimmed) {
-			pid, _ = strconv.ParseInt(trimmed, 10, 64)
-			return pid, mid, nil
-		}
-		rawURL = httpx.ExtractFirstURL(trimmed)
-	}
-	if rawURL == "" {
-		return 0, 0, contract.ErrBadRequest("未提供有效的皮皮搞笑链接或 pid 参数")
-	}
-
-	if pVal, mVal := extractPIDMidFromURL(rawURL); pVal > 0 {
-		if mVal > 0 {
-			mid = mVal
-		}
-		return pVal, mid, nil
-	}
-
-	// Follow short links once if pid is not directly visible in the initial URL.
-	resolved, rErr := p.client.ResolveRedirect(ctx, rawURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 5)
-	if rErr != nil {
-		return 0, 0, classifyError("皮皮搞笑短链解析失败", rErr)
-	}
-	if pVal, mVal := extractPIDMidFromURL(resolved); pVal > 0 {
-		if mVal > 0 {
-			mid = mVal
-		}
-		return pVal, mid, nil
-	}
-	return 0, 0, contract.ErrBadRequest("无法从链接中提取有效的 pid 参数")
-}
-
-func extractPIDMidFromURL(raw string) (pid int64, mid int64) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return 0, 0
-	}
-	q := u.Query()
-	if pStr := strings.TrimSpace(q.Get("pid")); reNumericID.MatchString(pStr) {
-		pid, _ = strconv.ParseInt(pStr, 10, 64)
-	}
-	if mStr := strings.TrimSpace(q.Get("mid")); reNumericID.MatchString(mStr) {
-		mid, _ = strconv.ParseInt(mStr, 10, 64)
-	}
-	if pid == 0 {
-		if m := rePostPathID.FindStringSubmatch(u.Path); len(m) == 2 {
-			pid, _ = strconv.ParseInt(m[1], 10, 64)
-		}
-	}
-	return pid, mid
+	return pid, mid, hasInnerPID, hasInnerMID
 }
 
 type apiEnvelope struct {
@@ -546,10 +574,35 @@ func normalizeHTTPS(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
+	if strings.HasPrefix(raw, "http://") {
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func classifyShareURLError(msg string, err error) error {
+	var appErr *contract.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, msg+"（请求超时）", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的皮皮搞笑链接", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, msg, err)
 }
 
 func classifyError(msg string, err error) error {

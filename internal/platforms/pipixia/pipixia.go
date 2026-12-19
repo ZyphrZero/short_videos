@@ -15,13 +15,14 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const defaultAPIBaseURL = "https://h5.pipix.com"
 
 var (
 	reNumericID  = regexp.MustCompile(`^\d{8,24}$`)
-	reItemPathID = regexp.MustCompile(`/(?:item|cell)/(\d{8,24})(?:[/?#]|$)`)
+	reItemPathID = regexp.MustCompile(`^/(?:ppx/)?(?:item|cell)/(\d{8,24})/?$`)
 )
 
 // Parser implements registry.Parser for Pipixia (皮皮虾).
@@ -46,7 +47,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "pipixia",
 		Label:          "皮皮虾",
-		Domains:        []string{"pipix.com", "pipixia.com"},
+		Domains:        shareurl.PlatformHosts("pipixia"),
 		LegacyPaths:    []string{"/api/ppxia.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
@@ -106,58 +107,70 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 }
 
 func (p *Parser) resolveCellID(ctx context.Context, req *registry.ParseRequest) (string, error) {
+	if rawURL := strings.TrimSpace(req.URL); rawURL != "" {
+		if reNumericID.MatchString(rawURL) {
+			return rawURL, nil
+		}
+		return p.resolveCellIDFromURL(ctx, extractCandidateURL(rawURL))
+	}
+
+	if trimmed := strings.TrimSpace(req.RawText); trimmed != "" {
+		if extracted, ok := httpx.ExtractURL(trimmed); ok {
+			return p.resolveCellIDFromURL(ctx, extracted)
+		}
+	}
+
 	for _, c := range []string{
 		strings.TrimSpace(req.ID),
 		req.Param("cell_id", ""),
 		req.Param("item_id", ""),
+		strings.TrimSpace(req.RawText),
 	} {
 		if reNumericID.MatchString(c) {
 			return c, nil
 		}
 	}
-
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		trimmed := strings.TrimSpace(req.RawText)
-		if reNumericID.MatchString(trimmed) {
-			return trimmed, nil
-		}
-		rawURL = httpx.ExtractFirstURL(trimmed)
-	}
-	if rawURL == "" {
-		return "", contract.ErrBadRequest("链接不能为空")
-	}
-	if reNumericID.MatchString(rawURL) {
-		return rawURL, nil
-	}
-
-	// Avoid unnecessary network redirect when `/item/{id}` is already present in the input URL!
-	if id := extractCellIDFromURL(rawURL); id != "" {
-		return id, nil
-	}
-
-	// Single multi-hop redirect pass (eliminating legacy double getRedirectUrl network waste).
-	resolved, err := p.client.ResolveRedirect(ctx, rawURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 6)
-	if err != nil {
-		return "", classifyError("皮皮虾短链解析失败", err)
-	}
-	if id := extractCellIDFromURL(resolved); id != "" {
-		return id, nil
-	}
-	return "", contract.ErrNotFound("无法从 URL 中提取皮皮虾作品 ID")
+	return "", contract.ErrBadRequest("链接不能为空")
 }
 
-func extractCellIDFromURL(raw string) string {
-	u, err := url.Parse(raw)
+func (p *Parser) resolveCellIDFromURL(ctx context.Context, rawURL string) (string, error) {
+	resolved, err := shareurl.Resolve(ctx, p.client, rawURL, "pipixia", shareurl.ResolveOptions{
+		UserAgent: httpx.MobileUA,
+	})
 	if err != nil {
+		return "", classifyShareURLError("皮皮虾短链解析失败", err)
+	}
+	if resolved != nil && resolved.Parsed != nil {
+		if id := extractCellIDFromParsedURL(resolved.Parsed.Parsed); id != "" {
+			return id, nil
+		}
+	}
+	return "", contract.ErrBadRequest("无法从 URL 中提取皮皮虾作品 ID")
+}
+
+func extractCandidateURL(raw string) string {
+	lower := strings.ToLower(raw)
+	if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t") {
+		return raw
+	}
+	if extracted, ok := httpx.ExtractURL(raw); ok {
+		return extracted
+	}
+	return raw
+}
+
+func extractCellIDFromParsedURL(u *url.URL) string {
+	if u == nil {
 		return ""
 	}
+	q := u.Query()
 	for _, key := range []string{"cell_id", "item_id"} {
-		if v := strings.TrimSpace(u.Query().Get(key)); reNumericID.MatchString(v) {
+		if v := strings.TrimSpace(q.Get(key)); reNumericID.MatchString(v) {
 			return v
 		}
+	}
+	if u.Path != u.EscapedPath() {
+		return ""
 	}
 	if m := reItemPathID.FindStringSubmatch(u.Path); len(m) == 2 {
 		return m[1]
@@ -485,10 +498,35 @@ func normalizeHTTPS(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
+	if strings.HasPrefix(raw, "http://") {
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func classifyShareURLError(msg string, err error) error {
+	var appErr *contract.AppError
+	if errors.As(err, &appErr) {
+		return appErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, msg+"（请求超时）", err)
+	}
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的皮皮虾链接", err)
+	}
+	return contract.WrapError(contract.CodeInternalError, msg, err)
 }
 
 func classifyError(msg string, err error) error {

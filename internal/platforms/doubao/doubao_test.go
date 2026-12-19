@@ -12,45 +12,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
-	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
-
-type hostRewriteTransport struct {
-	target *url.URL
-	base   http.RoundTripper
-}
-
-func (t *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header.Set("X-Original-Host", req.URL.Host)
-	clone.URL.Scheme = t.target.Scheme
-	clone.URL.Host = t.target.Host
-	return t.base.RoundTrip(clone)
-}
 
 func newMockDoubaoParser(t *testing.T, handler http.HandlerFunc) *Parser {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-
-	targetURL, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse server url: %v", err)
-	}
-	hc := &http.Client{
-		Transport: &hostRewriteTransport{
-			target: targetURL,
-			base:   srv.Client().Transport,
-		},
-	}
-	return New(httpx.NewTestClient(hc))
+	return New(httpxtest.NewHostRewriteClient(srv))
 }
 
 // encryptQAABForTest builds a real qAAB token matching Doubao's SHA-512 + AES-128-CBC specification.
@@ -552,5 +529,167 @@ func TestExpiredShare_Returns404(t *testing.T) {
 	var appErr *contract.AppError
 	if !errors.As(err, &appErr) || appErr.Code != contract.CodeNotFound || !strings.Contains(appErr.Msg, "已失效") {
 		t.Fatalf("expected 404 expired share error, got %v", err)
+	}
+}
+
+func TestInfoDomainsMatchShareURL(t *testing.T) {
+	p := New(nil)
+	got := p.Info().Domains
+	want := shareurl.PlatformHosts("doubao")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Info().Domains = %v, want %v", got, want)
+	}
+}
+
+func TestShortLinkExpansion_SamePlatformAndDirectZeroRedirect(t *testing.T) {
+	t.Setenv("DOUBAO_COOKIE", "secret_env_cookie=must_not_leak")
+	t.Setenv("DOUBAO_TOKEN_SUPPLEMENT", "")
+
+	var shortHits int32
+	var threadGetHits int32
+	parser := newMockDoubaoParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "www.doubao.com" && r.URL.Path == "/s/short01":
+			atomic.AddInt32(&shortHits, 1)
+			if ck := r.Header.Get("Cookie"); ck != "" {
+				t.Errorf("short link hop 1 must not send Cookie, got %q", ck)
+			}
+			w.Header().Set("Location", "https://m.doubao.com/s/hop2")
+			w.WriteHeader(http.StatusFound)
+
+		case origHost == "m.doubao.com" && r.URL.Path == "/s/hop2":
+			atomic.AddInt32(&shortHits, 1)
+			if ck := r.Header.Get("Cookie"); ck != "" {
+				t.Errorf("short link hop 2 must not send Cookie, got %q", ck)
+			}
+			w.Header().Set("Location", "/thread/xfShortResolved01")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+
+		case r.URL.Path == "/thread/xfShortResolved01":
+			atomic.AddInt32(&threadGetHits, 1)
+			t.Errorf("direct/resolved thread URL should not be fetched for redirect expansion")
+			w.WriteHeader(http.StatusNotFound)
+
+		case r.URL.Path == "/im/message/share/get":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"code": 0,
+				"data": {
+					"share_info": {"share_id": "xfShortResolved01", "share_name": "短链展开原图"},
+					"message_snapshot": {
+						"message_list": [{
+							"content_block": [{
+								"gen_image_block": {
+									"images": [{
+										"image_ori_raw": {"url": "https://p26-flow-imagex-sign.byteimg.com/tos-cn-i-raw/short_art.png~tplv-noop.png"}
+									}]
+								}
+							}]
+						}]
+					}
+				}
+			}`))
+
+		default:
+			t.Fatalf("unexpected request: %s %s (host=%s)", r.Method, r.URL.String(), origHost)
+		}
+	})
+
+	// 1. Multi-hop same-platform short link expansion succeeds without leaking Cookie.
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		RawText: "豆包分享 https://www.doubao.com/s/short01 快来看看",
+		Cookie:  "req_cookie=must_not_leak",
+	})
+	if err != nil {
+		t.Fatalf("short link Parse failed: %v", err)
+	}
+	if res.Media.Type != contract.MediaTypeImage || len(res.Media.Images) != 1 || res.Media.Extra["share_id"] != "xfShortResolved01" {
+		t.Fatalf("unexpected short link media: %+v", res.Media)
+	}
+	if got := atomic.LoadInt32(&shortHits); got != 2 {
+		t.Fatalf("expected 2 short-link hops, got %d", got)
+	}
+	if got := atomic.LoadInt32(&threadGetHits); got != 0 {
+		t.Fatalf("expected 0 thread page redirect GETs, got %d", got)
+	}
+
+	// 2. Direct non-short URL issues zero redirect requests.
+	res, err = parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.doubao.com/thread/xfShortResolved01",
+	})
+	if err != nil {
+		t.Fatalf("direct URL Parse failed: %v", err)
+	}
+	if res.Media.Extra["share_id"] != "xfShortResolved01" {
+		t.Fatalf("unexpected direct media: %+v", res.Media)
+	}
+	if got := atomic.LoadInt32(&shortHits); got != 2 {
+		t.Fatalf("direct URL must not trigger short-link hops, shortHits=%d", got)
+	}
+}
+
+func TestShareURLSecurity_UnknownHostZeroRequestsAndOffPlatformRedirectBlocked(t *testing.T) {
+	var hits int32
+	parser := newMockDoubaoParser(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "www.doubao.com" && r.URL.Path == "/s/evil":
+			w.Header().Set("Location", "https://evil.com/thread/xfWrXeAkpf70HCdZq")
+			w.WriteHeader(http.StatusFound)
+		case origHost == "www.doubao.com" && r.URL.Path == "/s/cross":
+			w.Header().Set("Location", "https://www.douyin.com/video/7401234567890123456")
+			w.WriteHeader(http.StatusFound)
+		default:
+			t.Errorf("unexpected outbound request to host=%s path=%s", origHost, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+		}
+	})
+
+	// 1. Unknown / spoofed / cross-platform / bad-port hosts must make ZERO network requests.
+	zeroReqCases := []struct {
+		name string
+		req  *registry.ParseRequest
+	}{
+		{"unknown_host", &registry.ParseRequest{URL: "https://evil.com/thread/xfWrXeAkpf70HCdZq"}},
+		{"spoofed_keyword_host", &registry.ParseRequest{URL: "https://evil-doubao.com/s/abc123"}},
+		{"unlisted_subdomain", &registry.ParseRequest{URL: "https://sub.doubao.com/thread/xfWrXeAkpf70HCdZq"}},
+		{"other_platform", &registry.ParseRequest{URL: "https://v.douyin.com/abc123"}},
+		{"disallowed_port", &registry.ParseRequest{URL: "https://www.doubao.com:8443/thread/xfWrXeAkpf70HCdZq"}},
+		{"invalid_short_path", &registry.ParseRequest{URL: "https://www.doubao.com/s/"}},
+		{"evil_url_with_explicit_id", &registry.ParseRequest{URL: "https://evil.com/foo", ID: "xfWrXeAkpf70HCdZq"}},
+	}
+
+	for _, tc := range zeroReqCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := atomic.LoadInt32(&hits)
+			_, err := parser.Parse(context.Background(), tc.req)
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Fatalf("expected 400 BadRequest, got %v", err)
+			}
+			if after := atomic.LoadInt32(&hits); after != before {
+				t.Fatalf("expected zero network requests, got %d", after-before)
+			}
+		})
+	}
+
+	// 2. Short links redirecting off-platform must be blocked immediately without contacting external host.
+	for _, shortURL := range []string{
+		"https://www.doubao.com/s/evil",
+		"https://www.doubao.com/s/cross",
+	} {
+		t.Run("redirect_block_"+shortURL, func(t *testing.T) {
+			before := atomic.LoadInt32(&hits)
+			_, err := parser.Parse(context.Background(), &registry.ParseRequest{URL: shortURL})
+			var appErr *contract.AppError
+			if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+				t.Fatalf("expected 400 BadRequest for off-platform redirect %s, got %v", shortURL, err)
+			}
+			if after := atomic.LoadInt32(&hits); after-before != 1 {
+				t.Fatalf("expected exactly 1 short-link hop request before blocking, got %d", after-before)
+			}
+		})
 	}
 }

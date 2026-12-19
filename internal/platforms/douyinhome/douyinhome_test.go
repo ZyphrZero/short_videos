@@ -6,48 +6,26 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/platforms/douyin"
 	"github.com/jiuhunwl/short_videos/internal/registry"
 )
-
-type hostRewriteTransport struct {
-	target *url.URL
-	base   http.RoundTripper
-}
-
-func (t *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header.Set("X-Original-Host", req.URL.Host)
-	clone.URL.Scheme = t.target.Scheme
-	clone.URL.Host = t.target.Host
-	return t.base.RoundTrip(clone)
-}
 
 func newMockHomeParser(t *testing.T, handler http.HandlerFunc) *Parser {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	targetURL, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse server url: %v", err)
-	}
-	hc := &http.Client{
-		Transport: &hostRewriteTransport{
-			target: targetURL,
-			base:   srv.Client().Transport,
-		},
-	}
 	zeroDelay := time.Duration(0)
 	return NewWithOptions(Options{
-		Client:    httpx.NewTestClient(hc),
+		Client:    httpxtest.NewHostRewriteClient(srv),
 		PageDelay: &zeroDelay,
 	})
 }
@@ -227,5 +205,75 @@ func TestMatcher_CoexistsWithSingleWorkDouyin(t *testing.T) {
 	p3, _, ok := reg.Detect("https://v.douyin.com/iYabc123/")
 	if !ok || p3.Info().Name != "douyin" {
 		t.Fatalf("expected douyin for short link, got ok=%v info=%v", ok, p3)
+	}
+
+	// Untrusted / spoofed Douyin subdomains must be rejected by Match.
+	homeParser := New(httpx.NewTestClient(nil))
+	for _, bad := range []string{
+		"https://evil.douyin.com/user/MS4wLjABAAAA_user123",
+		"https://evil.com/user/MS4wLjABAAAA_user123",
+		"https://v.douyin.com/user/MS4wLjABAAAA_user123",
+	} {
+		if homeParser.Match(bad) {
+			t.Errorf("Match(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestShareURLHardeningZeroOutboundAndExternalRedirectBlock(t *testing.T) {
+	t.Setenv("DOUYIN_COOKIE", "mock_env_flag=1")
+
+	var totalHits atomic.Int32
+	var evilHits atomic.Int32
+	var shortCookieLeaks atomic.Int32
+
+	parser := newMockHomeParser(t, func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "evil.com" {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if origHost == "v.douyin.com" {
+			if r.Header.Get("Cookie") != "" {
+				shortCookieLeaks.Add(1)
+			}
+			http.Redirect(w, r, "https://evil.com/user/MS4wLjABAAAA_user123", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	ctx := context.Background()
+
+	// 1. Unknown domain and non-short URL without sec_uid must make 0 outbound requests.
+	before := totalHits.Load()
+	for _, raw := range []string{
+		"https://evil.com/user/MS4wLjABAAAA_user123",
+		"https://evil.douyin.com/user/MS4wLjABAAAA_user123",
+		"https://www.douyin.com/discover",
+		"https://www.bilibili.com/video/BV1xx411c7mD",
+	} {
+		_, err := parser.Parse(ctx, &registry.ParseRequest{URL: raw})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Errorf("Parse(%q): expected CodeBadRequest, got %v", raw, err)
+		}
+	}
+	if delta := totalHits.Load() - before; delta != 0 {
+		t.Errorf("expected 0 outbound requests for unknown/non-profile URLs, got %d", delta)
+	}
+
+	// 2. Short link redirecting to external domain is blocked with 0 hits to evil.com and 0 cookie leaks.
+	_, err := parser.Parse(ctx, &registry.ParseRequest{URL: "https://v.douyin.com/to_evil/"})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected CodeBadRequest on external redirect, got %v", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Errorf("expected 0 requests to evil.com, got %d", evilHits.Load())
+	}
+	if shortCookieLeaks.Load() != 0 {
+		t.Errorf("expected 0 cookie leaks to v.douyin.com, got %d", shortCookieLeaks.Load())
 	}
 }

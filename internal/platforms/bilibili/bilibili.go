@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,19 +20,19 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const defaultAPIBaseURL = "https://api.bilibili.com"
 
 var (
-	reBVID        = regexp.MustCompile(`(?i)\b(BV[0-9A-Za-z]{10})\b`)
-	reHTMLVideoBV = regexp.MustCompile(`(?:/video/|"bvid"\s*:\s*")(BV[0-9A-Za-z]{10})`)
-	reStrictBV1   = regexp.MustCompile(`\b(BV1[0-9A-Za-z]{9})\b`)
-	reAVID        = regexp.MustCompile(`(?i)(?:^|/|\b)av(\d+)\b`)
-	reDigitsID    = regexp.MustCompile(`^\d+$`)
-	reHasBuvid3   = regexp.MustCompile(`(?i)(?:^|;)\s*buvid3=`)
-	reStripBuvid  = regexp.MustCompile(`(?i)(?:^|;)\s*buvid[34]=[^;]*`)
-	reHasSessData = regexp.MustCompile(`(?i)(?:^|;)\s*SESSDATA=[^;\s]+`)
+	reExactBVID        = regexp.MustCompile(`(?i)^BV[0-9A-Za-z]{10}$`)
+	reBareAVID         = regexp.MustCompile(`(?i)^av([1-9][0-9]{0,19})$`)
+	reVideoPathID      = regexp.MustCompile(`(?i)^/video/(BV[0-9A-Za-z]{10}|av[1-9][0-9]{0,19})/?$`)
+	rePositiveDigitsID = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+	reHasBuvid3        = regexp.MustCompile(`(?i)(?:^|;)\s*buvid3=`)
+	reStripBuvid       = regexp.MustCompile(`(?i)(?:^|;)\s*buvid[34]=[^;]*`)
+	reHasSessData      = regexp.MustCompile(`(?i)(?:^|;)\s*SESSDATA=[^;\s]+`)
 )
 
 // Parser parses Bilibili short links (b23.tv / bili2233.cn / bili.im), BV/av identifiers,
@@ -69,7 +68,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "bilibili",
 		Label:          "哔哩哔哩",
-		Domains:        []string{"bilibili.com", "b23.tv", "bili2233.cn", "bili.im", "bilibili", "b23", "bili2233"},
+		Domains:        shareurl.PlatformHosts("bilibili"),
 		LegacyPaths:    []string{"/api/bilibili/bilibili.php", "/api/bilibili/index.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo},
@@ -199,43 +198,38 @@ func (p *Parser) resolveTarget(ctx context.Context, req *registry.ParseRequest) 
 	var t videoTarget
 	t.page = resolveExplicitPage(req)
 
-	// 1. Check explicit ID parameters (`req.ID`, `bvid`, `aid`).
+	// Extract any URL input first so invalid/unknown domains cannot bypass validation via extra params.
+	rawURL, hasInvalidSchemeURL := extractInputURL(req)
+	if hasInvalidSchemeURL {
+		return t, contract.ErrBadRequest("视频链接格式不正确")
+	}
+
+	// 1. Check explicit ID parameters (`bvid`, `aid`, `req.ID`).
 	if bvidParam := req.Param("bvid", ""); bvidParam != "" {
 		if bv := matchBVID(bvidParam); bv != "" {
 			t.bvid = bv
 		}
 	}
-	if aidParam := req.Param("aid", ""); aidParam != "" && reDigitsID.MatchString(aidParam) {
+	if aidParam := req.Param("aid", ""); aidParam != "" && rePositiveDigitsID.MatchString(aidParam) {
 		t.aid = aidParam
 	}
 	if t.bvid == "" && t.aid == "" && strings.TrimSpace(req.ID) != "" {
 		t.bvid, t.aid = parseBareIdentifier(req.ID)
 	}
 	if t.bvid != "" || t.aid != "" {
-		if t.page <= 0 {
-			for _, candidate := range []string{req.URL, req.RawText} {
-				if u, ok := httpx.ExtractURL(candidate); ok {
-					t.page = extractPageFromURL(u)
-					if t.page > 0 {
-						break
-					}
-				}
+		if rawURL != "" {
+			if _, err := shareurl.ParseForPlatform(rawURL, "bilibili"); err != nil {
+				return t, contract.ErrBadRequest("不支持的哔哩哔哩域名或链接格式")
+			}
+			if t.page <= 0 {
+				t.page = extractPageFromURL(rawURL)
 			}
 		}
 		return t, nil
 	}
 
-	// 2. Check HTTP(S) URL in `req.URL` or `req.RawText` (including share copywriting).
-	var rawURL string
-	for _, candidate := range []string{req.URL, req.RawText} {
-		if u, ok := httpx.ExtractURL(candidate); ok {
-			rawURL = u
-			break
-		}
-	}
-
+	// 2. If no URL was provided, check bare BV / av identifier passed directly in `url` or `RawText`.
 	if rawURL == "" {
-		// 3. Check bare BV / av identifier passed directly in `url` or `RawText`.
 		for _, candidate := range []string{req.URL, req.RawText} {
 			bv, av := parseBareIdentifier(candidate)
 			if bv != "" || av != "" {
@@ -247,118 +241,74 @@ func (p *Parser) resolveTarget(ctx context.Context, req *registry.ParseRequest) 
 		return t, contract.ErrBadRequest("请输入有效的哔哩哔哩视频链接或BV/av号")
 	}
 
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-		return t, contract.ErrBadRequest("视频链接格式不正确")
+	// 3. Validate domain and expand registered short links (`b23.tv`, `bili2233.cn`, `bili.im`) via shareurl.Resolve.
+	// Note: `bili2233.cn` rejects HEAD with -404; shareurl.Resolve strictly uses cookie-free GET requests.
+	hasBiliVideoID := func(u *url.URL) bool {
+		if u == nil {
+			return false
+		}
+		bv, av := extractIDFromParsedURL(u)
+		return bv != "" || av != ""
 	}
-	if !isSupportedBiliHost(parsed.Hostname()) {
-		return t, contract.ErrBadRequest("不支持的哔哩哔哩域名")
-	}
-
-	if t.page <= 0 {
-		t.page = extractPageFromURL(rawURL)
-	}
-
-	// Extract directly if URL already carries BV or av in path/query.
-	if bv, av := extractIDFromParsedURL(parsed); bv != "" || av != "" {
-		t.bvid = bv
-		t.aid = av
-		return t, nil
-	}
-
-	// Otherwise resolve short link (`b23.tv`, `bili2233.cn`, `bili.im`) or special redirect page using GET!
-	// Note: `bili2233.cn` returns -404 on HEAD, so GET with manual hop inspection is mandatory.
-	resolvedURL, htmlBody, resolveErr := p.resolveShortOrPageURL(ctx, rawURL)
+	res, resolveErr := shareurl.Resolve(ctx, p.client, rawURL, "bilibili", shareurl.ResolveOptions{
+		UserAgent: httpx.DesktopUA,
+		Accept:    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		StopWhen:  hasBiliVideoID,
+	})
 	if resolveErr != nil {
 		if errors.Is(resolveErr, context.DeadlineExceeded) {
 			return t, contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩短链解析超时", resolveErr)
 		}
+		if isBadShareURLError(resolveErr) {
+			return t, contract.WrapError(contract.CodeBadRequest, "不支持的哔哩哔哩链接或域名", resolveErr)
+		}
 		return t, contract.WrapError(contract.CodeInternalError, "哔哩哔哩短链解析失败", resolveErr)
 	}
 
-	if resolvedURL != "" {
+	if t.page <= 0 {
+		t.page = extractPageFromURL(res.FinalURL)
 		if t.page <= 0 {
-			t.page = extractPageFromURL(resolvedURL)
-		}
-		if rp, pErr := url.Parse(resolvedURL); pErr == nil {
-			if !isSupportedBiliHost(rp.Hostname()) {
-				return t, contract.ErrBadRequest("短链跳转目标非哔哩哔哩视频页面")
-			}
-			t.bvid, t.aid = extractIDFromParsedURL(rp)
+			t.page = extractPageFromURL(rawURL)
 		}
 	}
 
-	if t.bvid == "" && t.aid == "" && htmlBody != "" {
-		if bv := extractBVIDFromHTML(htmlBody); bv != "" {
-			t.bvid = bv
-		}
+	if res.Parsed != nil && res.Parsed.Parsed != nil {
+		t.bvid, t.aid = extractIDFromParsedURL(res.Parsed.Parsed)
 	}
-
 	if t.bvid == "" && t.aid == "" {
 		return t, contract.ErrBadRequest("无法从链接中识别有效的哔哩哔哩视频ID")
 	}
 	return t, nil
 }
 
-func isSupportedBiliHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
-		return true
-	}
-	for _, allowed := range []string{"bilibili.com", "b23.tv", "bili2233.cn", "bili.im"} {
-		if h == allowed || strings.HasSuffix(h, "."+allowed) {
-			return true
+func extractInputURL(req *registry.ParseRequest) (rawURL string, invalidScheme bool) {
+	if raw := strings.TrimSpace(req.URL); raw != "" {
+		lower := strings.ToLower(raw)
+		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t\r\n") {
+			return raw, false
+		}
+		if u, ok := httpx.ExtractURL(raw); ok {
+			return u, false
+		}
+		if strings.Contains(raw, "://") {
+			return "", true
 		}
 	}
-	return false
+	if u, ok := httpx.ExtractURL(req.RawText); ok {
+		return u, false
+	}
+	return "", false
 }
 
-func (p *Parser) resolveShortOrPageURL(ctx context.Context, startURL string) (finalURL, body string, err error) {
-	current := startURL
-	for hop := 0; hop < 6; hop++ {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
-		if reqErr != nil {
-			return current, "", reqErr
-		}
-		req.Header.Set("User-Agent", httpx.DesktopUA)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-
-		resp, doErr := p.client.DoNoRedirect(req)
-		if doErr != nil {
-			return current, "", doErr
-		}
-
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := strings.TrimSpace(resp.Header.Get("Location"))
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if loc == "" {
-				return current, "", nil
-			}
-			next, parseErr := req.URL.Parse(loc)
-			if parseErr != nil {
-				return current, "", parseErr
-			}
-			current = next.String()
-			// Stop immediately once redirect URL carries a BV or av identifier (no need to fetch heavy HTML).
-			if bv, av := extractIDFromParsedURL(next); bv != "" || av != "" {
-				return current, "", nil
-			}
-			continue
-		}
-
-		// Non-3xx destination reached: read bounded HTML (up to 2 MiB) for canonical BV fallback.
-		maxHTML := int64(2 << 20)
-		if p.client.MaxBodyBytes() < maxHTML {
-			maxHTML = p.client.MaxBodyBytes()
-		}
-		data, readErr := httpx.ReadResponseBody(resp, maxHTML)
-		if readErr != nil {
-			return current, "", readErr
-		}
-		return current, string(data), nil
-	}
-	return current, "", httpx.ErrTooManyRedirects
+func isBadShareURLError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
 }
 
 func resolveExplicitPage(req *registry.ParseRequest) int {
@@ -399,14 +349,20 @@ func extractIDFromParsedURL(u *url.URL) (bvid, aid string) {
 	if bv := matchBVID(q.Get("bvid")); bv != "" {
 		return bv, ""
 	}
-	if av := strings.TrimSpace(q.Get("aid")); reDigitsID.MatchString(av) {
+	if av := strings.TrimSpace(q.Get("aid")); rePositiveDigitsID.MatchString(av) {
 		return "", av
 	}
-	if bv := matchBVID(u.Path); bv != "" {
-		return bv, ""
+	if u.Path != u.EscapedPath() {
+		return "", ""
 	}
-	if m := reAVID.FindStringSubmatch(u.Path); len(m) == 2 {
-		return "", m[1]
+	if m := reVideoPathID.FindStringSubmatch(u.Path); len(m) == 2 {
+		token := m[1]
+		if len(token) == 12 && strings.EqualFold(token[:2], "BV") {
+			return "BV" + token[2:], ""
+		}
+		if len(token) > 2 && strings.EqualFold(token[:2], "av") {
+			return "", token[2:]
+		}
 	}
 	return "", ""
 }
@@ -419,29 +375,19 @@ func parseBareIdentifier(text string) (bvid, aid string) {
 	if bv := matchBVID(s); bv != "" {
 		return bv, ""
 	}
-	if m := reAVID.FindStringSubmatch(s); len(m) == 2 {
+	if m := reBareAVID.FindStringSubmatch(s); len(m) == 2 {
 		return "", m[1]
 	}
 	return "", ""
 }
 
-func extractBVIDFromHTML(html string) string {
-	if m := reHTMLVideoBV.FindStringSubmatch(html); len(m) == 2 {
-		return "BV" + m[1][2:]
-	}
-	if m := reStrictBV1.FindStringSubmatch(html); len(m) == 2 {
-		return m[1]
-	}
-	return matchBVID(html)
-}
-
 func matchBVID(text string) string {
-	m := reBVID.FindStringSubmatch(text)
-	if len(m) != 2 {
+	s := strings.TrimSpace(text)
+	if !reExactBVID.MatchString(s) {
 		return ""
 	}
 	// Canonicalize prefix to uppercase "BV" while preserving exact case of the 10 Base58 characters.
-	return "BV" + m[1][2:]
+	return "BV" + s[2:]
 }
 
 func resolveTargetQN(req *registry.ParseRequest, hasAuthCookie bool) int {
@@ -1108,9 +1054,6 @@ func toHTTPS(raw string) string {
 		return "https:" + raw
 	}
 	if strings.HasPrefix(raw, "http://") {
-		if strings.HasPrefix(raw, "http://127.0.0.1") || strings.HasPrefix(raw, "http://localhost") || strings.HasPrefix(raw, "http://[::1]") {
-			return raw
-		}
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw

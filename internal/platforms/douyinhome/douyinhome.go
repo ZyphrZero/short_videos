@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/platforms/douyin"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -96,10 +98,11 @@ func (p *Parser) Info() registry.PlatformInfo {
 // Match implements registry.Matcher so URLs pointing purely to a Douyin user profile
 // (without single-work modal_id/aweme_id parameters) route to douyinhome before generic douyin.
 func (p *Parser) Match(extractedURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(extractedURL))
-	if err != nil || !douyin.IsDouyinHost(u.Hostname()) {
+	parsed, err := shareurl.ParseForPlatform(strings.TrimSpace(extractedURL), "douyinhome")
+	if err != nil || parsed.IsShort || parsed.Parsed == nil {
 		return false
 	}
+	u := parsed.Parsed
 	q := u.Query()
 	// If a single-work modal_id/aweme_id/vid is present on a profile URL, let single-work douyin handle it.
 	if q.Get("modal_id") != "" || q.Get("aweme_id") != "" || q.Get("vid") != "" {
@@ -108,7 +111,8 @@ func (p *Parser) Match(extractedURL string) bool {
 	if userPathPattern.MatchString(u.Path) {
 		return true
 	}
-	return safeSecUIDRegex.MatchString(q.Get("sec_uid")) || safeSecUIDRegex.MatchString(q.Get("sec_user_id"))
+	return safeSecUIDRegex.MatchString(strings.TrimSpace(q.Get("sec_uid"))) ||
+		safeSecUIDRegex.MatchString(strings.TrimSpace(q.Get("sec_user_id")))
 }
 
 // Pagination holds batch cursor metadata returned alongside the parsed works list.
@@ -206,6 +210,8 @@ func resolveMaxCursor(req *registry.ParseRequest) int64 {
 }
 
 func (p *Parser) resolveSecUID(ctx context.Context, req *registry.ParseRequest) (string, error) {
+	rawShareURL := extractHomeShareURL(req)
+
 	// 1. Check explicit sec_uid / id parameters.
 	for _, candidate := range []string{
 		strings.TrimSpace(req.ID),
@@ -215,6 +221,11 @@ func (p *Parser) resolveSecUID(ctx context.Context, req *registry.ParseRequest) 
 	} {
 		if candidate == "" {
 			continue
+		}
+		if rawShareURL != "" {
+			if _, err := shareurl.ParseForPlatform(rawShareURL, "douyinhome"); err != nil {
+				return "", contract.ErrBadRequest("不支持的抖音主页链接")
+			}
 		}
 		if safeSecUIDRegex.MatchString(candidate) {
 			return candidate, nil
@@ -229,48 +240,78 @@ func (p *Parser) resolveSecUID(ctx context.Context, req *registry.ParseRequest) 
 		}
 	}
 
-	// 3. Extract HTTP(S) URL from URL or RawText.
-	shareURL := strings.TrimSpace(req.URL)
-	if shareURL == "" || (!strings.HasPrefix(strings.ToLower(shareURL), "http://") && !strings.HasPrefix(strings.ToLower(shareURL), "https://")) {
-		shareURL = httpx.ExtractFirstURL(req.RawText)
-	} else if extracted, ok := httpx.ExtractURL(shareURL); ok {
-		shareURL = extracted
-	}
-	shareURL = strings.Trim(strings.TrimSpace(shareURL), "'\"，。；,.;")
+	// 3. Validate domain and expand registered short links via shareurl.Resolve (zero network calls for non-short URLs).
+	shareURL := rawShareURL
 	if shareURL == "" {
 		return "", contract.ErrBadRequest("请提供有效的链接(url)或ID(id)")
 	}
 
-	if uid := ExtractSecUIDFromURL(shareURL); uid != "" {
+	hasSecUID := func(u *url.URL) bool {
+		if u == nil {
+			return false
+		}
+		return ExtractSecUIDFromURL(u.String()) != ""
+	}
+
+	res, err := shareurl.Resolve(ctx, p.client, shareURL, "douyinhome", shareurl.ResolveOptions{
+		UserAgent: httpx.DesktopUA,
+		MaxHops:   4,
+		StopWhen:  hasSecUID,
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", contract.WrapError(contract.CodeGatewayTimeout, "抖音主页短链解析超时", err)
+		}
+		if isBadShareURLError(err) {
+			return "", contract.ErrBadRequest("不支持的抖音主页链接")
+		}
+		return "", contract.WrapError(contract.CodeInternalError, "抖音主页短链解析失败", err)
+	}
+
+	if uid := ExtractSecUIDFromURL(res.FinalURL); uid != "" {
 		return uid, nil
 	}
-
-	// Follow short-link redirects step-by-step and stop immediately once sec_uid appears in Location,
-	// avoiding an unnecessary HTML fetch (or captcha redirect) on www.douyin.com/user/{sec_uid}.
-	current := shareURL
-	headers := map[string]string{
-		"User-Agent": httpx.DesktopUA,
-	}
-	for hop := 0; hop < 6; hop++ {
-		next, err := p.client.GetRedirectLocation(ctx, current, headers)
-		if err != nil || next == "" || next == current {
-			break
-		}
-		current = next
-		if uid := ExtractSecUIDFromURL(current); uid != "" {
-			return uid, nil
-		}
-	}
-
 	return "", contract.ErrBadRequest("无法从链接中提取有效的用户 sec_uid")
+}
+
+func extractHomeShareURL(req *registry.ParseRequest) string {
+	if req == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(req.URL)
+	if raw != "" {
+		lower := strings.ToLower(raw)
+		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t\r\n") {
+			return strings.Trim(raw, "'\"，。；,.;")
+		}
+		if extracted, ok := httpx.ExtractURL(raw); ok {
+			return strings.Trim(strings.TrimSpace(extracted), "'\"，。；,.;")
+		}
+		if strings.Contains(raw, "://") {
+			return raw
+		}
+	}
+	return strings.Trim(strings.TrimSpace(httpx.ExtractFirstURL(req.RawText)), "'\"，。；,.;")
+}
+
+func isBadShareURLError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
 }
 
 // ExtractSecUIDFromURL extracts a user sec_uid from `/user/{sec_uid}` paths or `sec_uid`/`sec_user_id` query parameters.
 func ExtractSecUIDFromURL(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || !douyin.IsDouyinHost(u.Hostname()) {
+	parsed, err := shareurl.ParseForPlatform(strings.TrimSpace(rawURL), "douyinhome")
+	if err != nil || parsed.Parsed == nil {
 		return ""
 	}
+	u := parsed.Parsed
 	if m := userPathPattern.FindStringSubmatch(u.Path); len(m) == 2 && safeSecUIDRegex.MatchString(m[1]) {
 		return m[1]
 	}

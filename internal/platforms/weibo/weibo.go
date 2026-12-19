@@ -21,6 +21,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -31,10 +32,11 @@ const (
 )
 
 var (
-	reOID        = regexp.MustCompile(`(\d{4,10}:[0-9a-zA-Z]{16,64}|\d{4,10}:\d{8,32})`)
-	reStatusPath = regexp.MustCompile(`/(?:detail|status)/([0-9a-zA-Z]{6,32})(?:[/?#]|$)`)
-	reTVShowPath = regexp.MustCompile(`/(?:tv/)?(?:show|v)/([^/?#&]+)`)
-	reUserBid    = regexp.MustCompile(`^/(?:\d{4,15}|u/\d{4,15})/([0-9a-zA-Z]{6,32})(?:[/?#]|$)`)
+	reExactOID   = regexp.MustCompile(`^(\d{4,10}:[0-9a-zA-Z]{16,64}|\d{4,10}:\d{8,32})$`)
+	reStatusPath = regexp.MustCompile(`^/(?:detail|status)/([0-9a-zA-Z]{6,32})/?$`)
+	reTVShowPath = regexp.MustCompile(`^/tv/(?:show|v)/([^/?#&]+)/?$`)
+	reShowPath   = regexp.MustCompile(`^/(?:show|v)/([^/?#&]+)/?$`)
+	reUserBid    = regexp.MustCompile(`^/(?:\d{4,15}|u/\d{4,15})/([0-9a-zA-Z]{6,32})/?$`)
 	reHTMLTag    = regexp.MustCompile(`<[^>]+>`)
 	reJSONP      = regexp.MustCompile(`^[a-zA-Z0-9_.]+\s*\(\s*(\{[\s\S]*\})\s*\)\s*;?\s*$`)
 )
@@ -69,7 +71,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "weibo",
 		Label:          "微博",
-		Domains:        []string{"weibo.com", "weibo.cn", "weibocdn.com", "t.cn"},
+		Domains:        shareurl.PlatformHosts("weibo"),
 		LegacyPaths:    []string{"/api/weibo.php", "/api/weibo_v.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage, contract.MediaTypeLive},
@@ -135,7 +137,12 @@ func resolveExplicitCookie(req *registry.ParseRequest) string {
 }
 
 func (p *Parser) extractTarget(ctx context.Context, req *registry.ParseRequest) (targetRef, error) {
-	// Check explicit oid / fid / id params first.
+	rawURL, invalidScheme := extractWeiboInputURL(req)
+	if invalidScheme {
+		return targetRef{}, contract.ErrBadRequest("微博链接格式不正确")
+	}
+
+	// Check explicit oid / fid / id params first (still validating any supplied URL).
 	for _, candidate := range []string{
 		req.Param("fid", ""),
 		req.Param("oid", ""),
@@ -144,81 +151,138 @@ func (p *Parser) extractTarget(ctx context.Context, req *registry.ParseRequest) 
 		if candidate == "" {
 			continue
 		}
-		if m := reOID.FindStringSubmatch(candidate); len(m) == 2 {
-			return targetRef{oid: m[1]}, nil
+		if rawURL != "" {
+			if _, err := shareurl.ParseForPlatform(rawURL, "weibo"); err != nil {
+				return targetRef{}, contract.ErrBadRequest("不支持的微博链接或域名")
+			}
+		}
+		if reExactOID.MatchString(candidate) {
+			return targetRef{oid: candidate}, nil
 		}
 		if isAlphaNumID(candidate) {
 			return targetRef{statusID: candidate}, nil
 		}
 	}
 
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		text := strings.TrimSpace(req.RawText)
-		if u, ok := httpx.ExtractURL(text); ok {
-			rawURL = u
-		} else if m := reOID.FindStringSubmatch(text); len(m) == 2 {
-			return targetRef{oid: m[1]}, nil
-		}
-	}
 	if rawURL == "" {
+		for _, text := range []string{strings.TrimSpace(req.URL), strings.TrimSpace(req.RawText)} {
+			if reExactOID.MatchString(text) {
+				return targetRef{oid: text}, nil
+			}
+		}
 		return targetRef{}, contract.ErrBadRequest("参数 url 不能为空")
 	}
 
-	ref := parseTargetFromURL(rawURL)
-	if ref.oid != "" || ref.statusID != "" {
-		return ref, nil
-	}
-
-	// Follow redirects (e.g. https://t.cn/xxxx -> video.weibo.com/show?fid=1034:xxxx or m.weibo.cn/status/xxxx)
-	resolved, err := p.client.ResolveRedirect(ctx, rawURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 6)
+	// Validate host and expand registered `t.cn` short links via shareurl.Resolve (zero network calls for non-short URLs).
+	res, err := shareurl.Resolve(ctx, p.client, rawURL, "weibo", shareurl.ResolveOptions{
+		UserAgent: httpx.MobileUA,
+	})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return targetRef{}, contract.WrapError(contract.CodeGatewayTimeout, "微博短链跳转超时", err)
+		}
+		if isBadShareURLError(err) {
+			return targetRef{}, contract.ErrBadRequest("不支持的微博链接或域名")
+		}
 		return targetRef{}, classifyError("微博短链跳转失败", err)
 	}
 
-	ref = parseTargetFromURL(resolved)
+	ref := parseTargetFromParsed(res.Parsed)
 	if ref.oid != "" || ref.statusID != "" {
 		return ref, nil
 	}
-	return targetRef{}, contract.ErrNotFound("无法从链接中提取有效的微博作品 ID")
+	return targetRef{}, contract.ErrBadRequest("无法从链接中提取有效的微博作品 ID")
+}
+
+func extractWeiboInputURL(req *registry.ParseRequest) (rawURL string, invalidScheme bool) {
+	if req == nil {
+		return "", false
+	}
+	if raw := strings.TrimSpace(req.URL); raw != "" {
+		lower := strings.ToLower(raw)
+		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t\r\n") {
+			return raw, false
+		}
+		if u, ok := httpx.ExtractURL(raw); ok {
+			return u, false
+		}
+		if strings.Contains(raw, "://") {
+			return "", true
+		}
+	}
+	if u, ok := httpx.ExtractURL(req.RawText); ok {
+		return u, false
+	}
+	return "", false
+}
+
+func isBadShareURLError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
 }
 
 func parseTargetFromURL(rawURL string) targetRef {
-	u, err := url.Parse(rawURL)
-	if err == nil {
-		q := u.Query()
-		for _, key := range []string{"fid", "oid", "object_id"} {
-			if val := strings.TrimSpace(q.Get(key)); val != "" {
-				if m := reOID.FindStringSubmatch(val); len(m) == 2 {
-					return targetRef{oid: m[1]}
-				}
-			}
+	parsed, err := shareurl.ParseForPlatform(rawURL, "weibo")
+	if err != nil {
+		return targetRef{}
+	}
+	return parseTargetFromParsed(parsed)
+}
+
+func parseTargetFromParsed(parsed *shareurl.ParsedURL) targetRef {
+	if parsed == nil || parsed.IsShort || parsed.Parsed == nil {
+		return targetRef{}
+	}
+	u := parsed.Parsed
+	q := u.Query()
+	for _, key := range []string{"fid", "oid", "object_id"} {
+		if val := strings.TrimSpace(q.Get(key)); reExactOID.MatchString(val) {
+			return targetRef{oid: val}
 		}
-		if m := reOID.FindStringSubmatch(rawURL); len(m) == 2 {
-			return targetRef{oid: m[1]}
-		}
-		if id := strings.TrimSpace(q.Get("id")); isAlphaNumID(id) && strings.Contains(u.Path, "statuses/show") {
+	}
+
+	pathStr := u.Path
+	// Permit percent-encoded ':' (%3A) in OID segments while rejecting encoded path separators or smuggling.
+	if strings.ReplaceAll(strings.ToLower(u.EscapedPath()), "%3a", ":") != strings.ToLower(pathStr) {
+		return targetRef{}
+	}
+
+	if strings.TrimSuffix(pathStr, "/") == "/statuses/show" {
+		if id := strings.TrimSpace(q.Get("id")); isAlphaNumID(id) {
 			return targetRef{statusID: id}
 		}
-		if m := reStatusPath.FindStringSubmatch(u.Path); len(m) == 2 && isAlphaNumID(m[1]) {
-			return targetRef{statusID: m[1]}
+	}
+	if m := reStatusPath.FindStringSubmatch(pathStr); len(m) == 2 && isAlphaNumID(m[1]) {
+		return targetRef{statusID: m[1]}
+	}
+	if m := reTVShowPath.FindStringSubmatch(pathStr); len(m) == 2 {
+		seg := strings.TrimSpace(m[1])
+		if reExactOID.MatchString(seg) {
+			return targetRef{oid: seg}
 		}
-		if m := reTVShowPath.FindStringSubmatch(u.Path); len(m) == 2 {
+		if isAlphaNumID(seg) {
+			return targetRef{statusID: seg}
+		}
+	}
+	if parsed.Host == "video.weibo.com" {
+		if m := reShowPath.FindStringSubmatch(pathStr); len(m) == 2 {
 			seg := strings.TrimSpace(m[1])
-			if strings.Contains(seg, ":") {
+			if reExactOID.MatchString(seg) {
 				return targetRef{oid: seg}
 			}
 			if isAlphaNumID(seg) {
 				return targetRef{statusID: seg}
 			}
 		}
-		if m := reUserBid.FindStringSubmatch(u.Path); len(m) == 2 && isAlphaNumID(m[1]) {
-			return targetRef{statusID: m[1]}
-		}
-	} else if m := reOID.FindStringSubmatch(rawURL); len(m) == 2 {
-		return targetRef{oid: m[1]}
+	}
+	if m := reUserBid.FindStringSubmatch(pathStr); len(m) == 2 && isAlphaNumID(m[1]) {
+		return targetRef{statusID: m[1]}
 	}
 	return targetRef{}
 }
@@ -758,8 +822,8 @@ func (p *Parser) parseByMobileStatus(ctx context.Context, statusID, explicitCook
 
 	st := env.Data
 	// If post embeds a Weibo TV video with object_id (1034:xxx), attempt Component API upgrade first for 1080P/2K streams.
-	if allowComponentUpgrade && st.PageInfo != nil && reOID.MatchString(st.PageInfo.ObjectID) {
-		if upgraded, uErr := p.parseByOIDWithVisitorFallback(ctx, st.PageInfo.ObjectID, explicitCookie, requestedQuality); uErr == nil && upgraded != nil {
+	if allowComponentUpgrade && st.PageInfo != nil && reExactOID.MatchString(strings.TrimSpace(st.PageInfo.ObjectID)) {
+		if upgraded, uErr := p.parseByOIDWithVisitorFallback(ctx, strings.TrimSpace(st.PageInfo.ObjectID), explicitCookie, requestedQuality); uErr == nil && upgraded != nil {
 			if upgraded.CreateTime == 0 {
 				upgraded.CreateTime = contract.ParsePublishTime(st.CreatedAt)
 			}
@@ -1023,7 +1087,7 @@ func normalizeHTTPS(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
+	if strings.HasPrefix(raw, "http://") {
 		return "https://" + strings.TrimPrefix(raw, "http://")
 	}
 	return raw

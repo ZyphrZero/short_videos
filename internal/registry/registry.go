@@ -11,6 +11,7 @@ import (
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 // ParseRequest encapsulates normalized input parameters for any platform parser.
@@ -191,21 +192,26 @@ func (reg *Registry) RegisterAlias(alias, canonical string) {
 
 // Get looks up a Parser by canonical name or registered alias.
 func (reg *Registry) Get(name string) (Parser, bool) {
+	p, _, ok := reg.lookup(name)
+	return p, ok
+}
+
+func (reg *Registry) lookup(name string) (Parser, string, bool) {
 	key := normalizeKey(name)
 	if key == "" {
-		return nil, false
+		return nil, "", false
 	}
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
 
 	if p, ok := reg.parsers[key]; ok {
-		return p, true
+		return p, key, true
 	}
 	if target, ok := reg.aliases[key]; ok {
 		p, found := reg.parsers[target]
-		return p, found
+		return p, target, found
 	}
-	return nil, false
+	return nil, "", false
 }
 
 // List returns metadata for all registered parsers in registration order.
@@ -226,8 +232,8 @@ func (reg *Registry) List() []PlatformInfo {
 }
 
 // Detect extracts the first HTTP(S) URL from input and matches it against registered parsers.
-// Matching inspects the parsed URL's host (+ path when a domain pattern contains `/`), avoiding
-// false positives from keywords appearing in surrounding share copywriting.
+// Built-in platforms match strictly via shareurl's exact host allowlist (never bare keyword substrings
+// or media CDNs); custom non-built-in parsers support custom Matcher and exact multi-label domains.
 func (reg *Registry) Detect(input string) (Parser, string, bool) {
 	extracted, ok := httpx.ExtractURL(input)
 	if !ok {
@@ -238,32 +244,58 @@ func (reg *Registry) Detect(input string) (Parser, string, bool) {
 		return nil, extracted, false
 	}
 	host := strings.ToLower(parsed.Hostname())
-	hostAndPath := host + strings.ToLower(parsed.EscapedPath())
+	path := strings.ToLower(parsed.EscapedPath())
 
 	reg.mu.RLock()
 	defer reg.mu.RUnlock()
 
-	// Pass 1: Custom Matcher implementations and specific path patterns (e.g. "douyin.com/user/").
+	// Pass 1: Built-in platforms strictly use shareurl's authoritative allowlist + optional Matcher.
+	if platName, matched := shareurl.MatchPlatform(extracted); matched {
+		if p, exists := reg.parsers[platName]; exists {
+			if m, hasMatcher := p.(Matcher); !hasMatcher || m.Match(extracted) {
+				return p, extracted, true
+			}
+		}
+		for _, name := range reg.order {
+			if name == platName || !shareurl.HasPlatform(name) {
+				continue
+			}
+			if _, parseErr := shareurl.ParseForPlatform(extracted, name); parseErr != nil {
+				continue
+			}
+			p := reg.parsers[name]
+			if m, hasMatcher := p.(Matcher); !hasMatcher || m.Match(extracted) {
+				return p, extracted, true
+			}
+		}
+	}
+
+	// Pass 2a: Custom non-built-in parsers (e.g. unit-test stubs) with Matcher or exact host+path patterns.
 	for _, name := range reg.order {
+		if shareurl.HasPlatform(name) {
+			continue
+		}
 		p := reg.parsers[name]
-		if m, ok := p.(Matcher); ok {
+		if m, hasMatcher := p.(Matcher); hasMatcher {
 			if m.Match(extracted) {
 				return p, extracted, true
 			}
 			continue
 		}
 		for _, dom := range p.Info().Domains {
-			d := strings.ToLower(strings.TrimSpace(dom))
-			if d != "" && strings.Contains(d, "/") && strings.Contains(hostAndPath, d) {
+			if matchHostPathPattern(host, path, dom) {
 				return p, extracted, true
 			}
 		}
 	}
 
-	// Pass 2: Domain / host keyword matching on the extracted URL's hostname.
+	// Pass 2b: Custom non-built-in parsers with exact multi-label host patterns (bare keywords rejected).
 	for _, name := range reg.order {
+		if shareurl.HasPlatform(name) {
+			continue
+		}
 		p := reg.parsers[name]
-		if _, hasCustomMatcher := p.(Matcher); hasCustomMatcher {
+		if _, hasMatcher := p.(Matcher); hasMatcher {
 			continue
 		}
 		for _, dom := range p.Info().Domains {
@@ -280,21 +312,26 @@ func (reg *Registry) Detect(input string) (Parser, string, bool) {
 	return nil, extracted, false
 }
 
+func matchHostPathPattern(host, path, pattern string) bool {
+	d := strings.ToLower(strings.TrimSpace(pattern))
+	slash := strings.IndexByte(d, '/')
+	if slash <= 0 {
+		return false
+	}
+	patHost := d[:slash]
+	patPath := d[slash:]
+	if !matchHostPattern(host, patHost) {
+		return false
+	}
+	return strings.HasPrefix(path, patPath)
+}
+
 func matchHostPattern(host, pattern string) bool {
-	pattern = strings.Trim(pattern, ".")
-	if host == pattern || strings.HasSuffix(host, "."+pattern) {
-		return true
+	pattern = strings.ToLower(strings.Trim(strings.TrimSpace(pattern), "."))
+	if pattern == "" || !strings.Contains(pattern, ".") {
+		return false
 	}
-	// Support short brand keywords like "douyin", "bilibili", "b23", "xhs", "pipix", "izuiyou"
-	// when pattern does not specify a full multi-label domain.
-	if !strings.Contains(pattern, ".") {
-		for _, label := range strings.Split(host, ".") {
-			if label == pattern || strings.Contains(label, pattern) {
-				return true
-			}
-		}
-	}
-	return false
+	return host == pattern
 }
 
 // ParseAuto automatically detects the target platform from req.URL or req.RawText and dispatches in-process.
@@ -327,8 +364,10 @@ func (reg *Registry) ParseAuto(ctx context.Context, req *ParseRequest) (*ParseRe
 }
 
 // ParsePlatform dispatches directly to the named platform parser in-process.
+// For built-in platforms, any provided URL is strictly pre-validated against shareurl
+// before invoking the parser so invalid or foreign domains fail fast with zero network calls.
 func (reg *Registry) ParsePlatform(ctx context.Context, platform string, req *ParseRequest) (*ParseResult, error) {
-	p, ok := reg.Get(platform)
+	p, canonicalName, ok := reg.lookup(platform)
 	if !ok || p == nil {
 		return nil, contract.ErrBadRequest("不支持的解析平台: " + strings.TrimSpace(platform))
 	}
@@ -351,6 +390,12 @@ func (reg *Registry) ParsePlatform(ctx context.Context, platform string, req *Pa
 	} else if cp.RawText != "" {
 		if extracted, found := httpx.ExtractURL(cp.RawText); found {
 			cp.URL = extracted
+		}
+	}
+
+	if cp.URL != "" && shareurl.HasPlatform(canonicalName) {
+		if _, err := shareurl.ParseForPlatform(cp.URL, canonicalName); err != nil {
+			return nil, contract.ErrBadRequest("不支持的平台链接或域名")
 		}
 	}
 

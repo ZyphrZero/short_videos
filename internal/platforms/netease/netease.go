@@ -17,6 +17,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -63,7 +64,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "netease",
 		Label:          "网易云音乐",
-		Domains:        []string{"163cn.tv", "music.163.com"},
+		Domains:        shareurl.PlatformHosts("netease"),
 		LegacyPaths:    []string{"/api/wyy.py", "/Song_V1"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo},
@@ -256,7 +257,26 @@ func resolveLevel(req *registry.ParseRequest) (string, error) {
 }
 
 func (p *Parser) resolveSongID(ctx context.Context, req *registry.ParseRequest) (string, error) {
-	// 1. Check explicit ID parameters (`id` or legacy `ids` which may contain either a numeric ID or a URL).
+	// 1. If URL or RawText contains an HTTP(S) URL, always validate and (if 163cn.tv short link)
+	//    expand via shareurl.Resolve first so untrusted domains cannot be bypassed via explicit IDs.
+	for _, raw := range []string{req.URL, req.RawText} {
+		if extractedURL, ok := httpx.ExtractURL(raw); ok {
+			songID, err := p.extractSongIDFromURL(ctx, extractedURL)
+			if err == nil {
+				return songID, nil
+			}
+			// If the URL passed platform validation but carried no song ID (e.g. unencoded &id=),
+			// allow fallback to an explicit numeric ID parameter; never bypass domain/policy errors.
+			if isNoSongIDError(err) {
+				if id := extractExplicitNumericSongID(req); id != "" {
+					return id, nil
+				}
+			}
+			return "", err
+		}
+	}
+
+	// 2. Check explicit ID parameters (`id` or legacy `ids` which may contain either a numeric ID or a URL).
 	candidates := []string{
 		strings.TrimSpace(req.ID),
 		req.Param("ids", ""),
@@ -272,50 +292,66 @@ func (p *Parser) resolveSongID(ctx context.Context, req *registry.ParseRequest) 
 		if extractedURL, ok := httpx.ExtractURL(c); ok {
 			return p.extractSongIDFromURL(ctx, extractedURL)
 		}
-		if id := extractSongIDFromString(c); id != "" {
-			return id, nil
+		return "", contract.ErrBadRequest("无效的网易云音乐歌曲 ID 或链接")
+	}
+
+	// 3. Check bare numeric song ID in URL or RawText.
+	for _, raw := range []string{strings.TrimSpace(req.URL), strings.TrimSpace(req.RawText)} {
+		if raw != "" && reNumericID.MatchString(raw) {
+			return raw, nil
 		}
 	}
 
-	// 2. Check URL or RawText.
-	rawURL := strings.TrimSpace(req.URL)
-	if rawURL == "" && strings.TrimSpace(req.RawText) != "" {
-		trimmed := strings.TrimSpace(req.RawText)
-		if reNumericID.MatchString(trimmed) {
-			return trimmed, nil
+	return "", contract.ErrBadRequest("必须提供有效的网易云音乐链接或歌曲 ID")
+}
+
+func extractExplicitNumericSongID(req *registry.ParseRequest) string {
+	for _, c := range []string{
+		strings.TrimSpace(req.ID),
+		req.Param("ids", ""),
+		req.Param("id", ""),
+	} {
+		if reNumericID.MatchString(c) {
+			return c
 		}
-		rawURL = httpx.ExtractFirstURL(trimmed)
 	}
-	if rawURL == "" {
-		return "", contract.ErrBadRequest("必须提供有效的网易云音乐链接或歌曲 ID")
-	}
-	if reNumericID.MatchString(rawURL) {
-		return rawURL, nil
-	}
-	return p.extractSongIDFromURL(ctx, rawURL)
+	return ""
+}
+
+func isNoSongIDError(err error) bool {
+	var appErr *contract.AppError
+	return errors.As(err, &appErr) && appErr.Code == contract.CodeBadRequest && appErr.Msg == "无法从链接中提取歌曲 ID"
 }
 
 func (p *Parser) extractSongIDFromURL(ctx context.Context, targetURL string) (string, error) {
-	if id := extractSongIDFromString(targetURL); id != "" {
-		return id, nil
-	}
-
-	parsed, err := url.Parse(targetURL)
-	if err != nil || parsed.Hostname() == "" {
-		return "", contract.ErrBadRequest("无效的网易云音乐链接")
-	}
-
-	// Follow short links such as https://163cn.tv/xxxx
-	resolved, err := p.client.ResolveRedirect(ctx, targetURL, map[string]string{
-		"User-Agent": httpx.MobileUA,
-	}, 5)
+	resolved, err := shareurl.Resolve(ctx, p.client, targetURL, "netease", shareurl.ResolveOptions{
+		UserAgent: httpx.MobileUA,
+	})
 	if err != nil {
-		return "", classifyUpstreamError("解析网易云短链失败", err)
+		return "", mapShareURLError("解析网易云短链失败", err)
 	}
-	if id := extractSongIDFromString(resolved); id != "" {
+	if id := extractSongIDFromString(resolved.FinalURL); id != "" {
 		return id, nil
 	}
 	return "", contract.ErrBadRequest("无法从链接中提取歌曲 ID")
+}
+
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+func mapShareURLError(prefix string, err error) error {
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的网易云音乐链接", err)
+	}
+	return classifyUpstreamError(prefix, err)
 }
 
 func extractSongIDFromString(raw string) string {
@@ -626,8 +662,8 @@ func upgradeHTTPS(raw string) string {
 	if strings.HasPrefix(raw, "//") {
 		return "https:" + raw
 	}
-	if strings.HasPrefix(raw, "http://") && !strings.HasPrefix(raw, "http://127.0.0.1") && !strings.HasPrefix(raw, "http://localhost") {
-		return "https://" + strings.TrimPrefix(raw, "http://")
+	if strings.HasPrefix(strings.ToLower(raw), "http://") {
+		return "https://" + raw[7:]
 	}
 	return raw
 }

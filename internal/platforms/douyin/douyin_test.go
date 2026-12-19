@@ -6,47 +6,23 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
-	"github.com/jiuhunwl/short_videos/internal/httpx"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
-
-// hostRewriteTransport redirects production upstream hosts to a local httptest.Server
-// while preserving the original Host and URL path/query in a custom header for assertion.
-type hostRewriteTransport struct {
-	target *url.URL
-	base   http.RoundTripper
-}
-
-func (t *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.Header.Set("X-Original-Host", req.URL.Host)
-	clone.URL.Scheme = t.target.Scheme
-	clone.URL.Host = t.target.Host
-	return t.base.RoundTrip(clone)
-}
 
 func newMockParser(t *testing.T, handler http.HandlerFunc) (*Parser, *httptest.Server) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	targetURL, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatalf("parse server url: %v", err)
-	}
-
-	hc := &http.Client{
-		Transport: &hostRewriteTransport{
-			target: targetURL,
-			base:   srv.Client().Transport,
-		},
-	}
-	return New(httpx.NewTestClient(hc)), srv
+	return New(httpxtest.NewHostRewriteClient(srv)), srv
 }
 
 func TestParseVideo_ShortLinkAndOriginal302(t *testing.T) {
@@ -797,4 +773,68 @@ window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_li
 			t.Errorf("unexpected resolved CDN URL: %s", res.Media.URL)
 		}
 	})
+}
+
+func TestShareURLHardeningZeroOutboundAndExternalRedirectBlock(t *testing.T) {
+	info := New(nil).Info()
+	if !slices.Equal(info.Domains, shareurl.PlatformHosts("douyin")) {
+		t.Fatalf("Info().Domains = %v, want %v", info.Domains, shareurl.PlatformHosts("douyin"))
+	}
+
+	var totalHits atomic.Int32
+	var evilHits atomic.Int32
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "evil.com" {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if origHost == "v.douyin.com" && r.URL.Path == "/to_evil/" {
+			http.Redirect(w, r, "https://evil.com/video/7350000000000000001", http.StatusFound)
+			return
+		}
+		if origHost == "v.douyin.com" && r.URL.Path == "/to_user/" {
+			http.Redirect(w, r, "https://www.douyin.com/user/MS4wLjABAAAA_user123", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	ctx := context.Background()
+
+	// 1. Unknown domains and non-short Douyin URLs without work ID must trigger 0 outbound requests.
+	before := totalHits.Load()
+	for _, raw := range []string{
+		"https://evil.com/video/7350000000000000001",
+		"https://evil.douyin.com/video/7350000000000000001",
+		"https://www.bilibili.com/video/BV1xx411c7mD",
+		"https://www.douyin.com/discover",
+		"https://www.douyin.com/user/MS4wLjABAAAA_user123",
+	} {
+		_, err := parser.Parse(ctx, &registry.ParseRequest{URL: raw})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Errorf("Parse(%q): expected CodeBadRequest, got %v", raw, err)
+		}
+	}
+	if delta := totalHits.Load() - before; delta != 0 {
+		t.Errorf("expected 0 outbound requests for unknown/non-work URLs, got %d", delta)
+	}
+
+	// 2. Short link redirecting to external domain is blocked with 0 requests to evil.com.
+	_, err := parser.Parse(ctx, &registry.ParseRequest{URL: "https://v.douyin.com/to_evil/"})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected CodeBadRequest on external redirect, got %v", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Errorf("expected 0 requests to evil.com, got %d", evilHits.Load())
+	}
+
+	// 3. Short link resolving to a user homepage gives homepage hint error.
+	_, err = parser.Parse(ctx, &registry.ParseRequest{URL: "https://v.douyin.com/to_user/"})
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest || !strings.Contains(appErr.Msg, "主页") {
+		t.Fatalf("expected homepage hint CodeBadRequest, got %v", err)
+	}
 }

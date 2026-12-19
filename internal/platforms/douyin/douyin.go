@@ -20,6 +20,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const (
@@ -105,7 +106,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "douyin",
 		Label:          "抖音",
-		Domains:        []string{"douyin.com", "iesdouyin.com"},
+		Domains:        shareurl.PlatformHosts("douyin"),
 		LegacyPaths:    []string{"/api/douyin/douyin.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
@@ -155,7 +156,10 @@ func isValidMedia(media *contract.MediaData) bool {
 }
 
 func (p *Parser) resolveAwemeID(ctx context.Context, req *registry.ParseRequest) (string, error) {
-	// 1. Explicit ID parameters take precedence.
+	// Extract any URL input first so invalid domains cannot bypass validation when explicit params are also sent.
+	rawInputURL := extractDouyinShareURL(req)
+
+	// 1. Explicit ID parameters take precedence when no conflicting invalid URL is present.
 	for _, candidate := range []string{
 		strings.TrimSpace(req.ID),
 		req.Param("aweme_id", ""),
@@ -164,6 +168,11 @@ func (p *Parser) resolveAwemeID(ctx context.Context, req *registry.ParseRequest)
 	} {
 		if candidate == "" {
 			continue
+		}
+		if rawInputURL != "" {
+			if _, err := shareurl.ParseForPlatform(rawInputURL, "douyin"); err != nil {
+				return "", contract.ErrBadRequest("该链接不是有效的抖音作品链接")
+			}
 		}
 		if awemeIDPattern.MatchString(candidate) {
 			return candidate, nil
@@ -178,48 +187,50 @@ func (p *Parser) resolveAwemeID(ctx context.Context, req *registry.ParseRequest)
 		}
 	}
 
-	// 3. Extract HTTP(S) URL from URL or RawText.
-	shareURL := strings.TrimSpace(req.URL)
-	if shareURL == "" || !hasHTTPPrefix(shareURL) {
-		shareURL = httpx.ExtractFirstURL(req.RawText)
-	} else if extracted, ok := httpx.ExtractURL(shareURL); ok {
-		shareURL = extracted
-	}
-	shareURL = trimExtraQuotesAndPunct(shareURL)
+	// 3. Validate domain and expand registered short links via shareurl.Resolve (zero network calls for non-short URLs).
+	shareURL := rawInputURL
 	if shareURL == "" {
 		return "", contract.ErrBadRequest("未在文本中识别到有效链接")
 	}
 
-	parsed, err := url.Parse(shareURL)
-	if err != nil || parsed.Hostname() == "" {
-		return "", contract.ErrBadRequest("未在文本中识别到有效链接")
+	hasAwemeID := func(u *url.URL) bool {
+		if u == nil {
+			return false
+		}
+		if strings.EqualFold(u.Hostname(), "v.douyin.com") {
+			return false
+		}
+		raw := u.String()
+		if isCollectionOnlyURL(raw) {
+			return true
+		}
+		return awemeIDPattern.MatchString(ExtractAwemeIDFromURL(raw))
 	}
 
-	host := strings.ToLower(parsed.Hostname())
-	// Fast path: already a Douyin platform host and carries a valid work ID.
-	if IsDouyinHost(host) && host != "v.douyin.com" {
-		if isCollectionOnlyURL(shareURL) {
-			return "", contract.ErrBadRequest("请输入作品链接，暂不支持合集 mix_id")
-		}
-		if id := ExtractAwemeIDFromURL(shareURL); awemeIDPattern.MatchString(id) {
-			return id, nil
-		}
-	}
-
-	// Follow redirects step-by-step without downloading response bodies.
-	resolvedURL, err := p.followRedirectsForAweme(ctx, shareURL, 8)
+	res, err := shareurl.Resolve(ctx, p.client, shareURL, "douyin", shareurl.ResolveOptions{
+		UserAgent:      httpx.DesktopUA,
+		Accept:         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+		AcceptLanguage: "zh-CN,zh;q=0.9",
+		MaxHops:        4,
+		StopWhen:       hasAwemeID,
+	})
 	if err != nil {
-		return "", err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", contract.WrapError(contract.CodeGatewayTimeout, "抖音短链解析超时", err)
+		}
+		if isBadShareURLError(err) {
+			return "", contract.ErrBadRequest("该链接不是有效的抖音作品链接")
+		}
+		return "", contract.WrapError(contract.CodeInternalError, "抖音短链解析失败", err)
 	}
 
-	resParsed, parseErr := url.Parse(resolvedURL)
-	if parseErr != nil || !IsDouyinHost(strings.ToLower(resParsed.Hostname())) {
-		return "", contract.ErrBadRequest("该链接不是有效的抖音作品链接")
-	}
+	resolvedURL := res.FinalURL
 	if isCollectionOnlyURL(resolvedURL) {
 		return "", contract.ErrBadRequest("请输入作品链接，暂不支持合集 mix_id")
 	}
-	if strings.Contains(strings.ToLower(resParsed.Path), "/user/") && ExtractAwemeIDFromURL(resolvedURL) == "" {
+	if res.Parsed != nil && res.Parsed.Parsed != nil &&
+		strings.Contains(strings.ToLower(res.Parsed.Parsed.Path), "/user/") &&
+		ExtractAwemeIDFromURL(resolvedURL) == "" {
 		return "", contract.ErrBadRequest("该链接为抖音用户主页链接，请使用抖音主页解析接口")
 	}
 
@@ -230,40 +241,45 @@ func (p *Parser) resolveAwemeID(ctx context.Context, req *registry.ParseRequest)
 	return awemeID, nil
 }
 
-func (p *Parser) followRedirectsForAweme(ctx context.Context, startURL string, maxHops int) (string, error) {
-	current := startURL
-	headers := map[string]string{
-		"User-Agent":      httpx.DesktopUA,
-		"Accept":          "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-		"Accept-Language": "zh-CN,zh;q=0.9",
+func extractDouyinShareURL(req *registry.ParseRequest) string {
+	if req == nil {
+		return ""
 	}
-
-	for hop := 0; hop < maxHops; hop++ {
-		if u, err := url.Parse(current); err == nil {
-			h := strings.ToLower(u.Hostname())
-			if IsDouyinHost(h) && h != "v.douyin.com" {
-				if id := ExtractAwemeIDFromURL(current); awemeIDPattern.MatchString(id) {
-					return current, nil
-				}
-			}
+	raw := strings.TrimSpace(req.URL)
+	if raw != "" {
+		if hasHTTPPrefix(raw) && !strings.ContainsAny(raw, " \t\r\n") {
+			return trimExtraQuotesAndPunct(raw)
 		}
-
-		next, err := p.client.GetRedirectLocation(ctx, current, headers)
-		if err != nil || next == "" {
-			break
+		if extracted, ok := httpx.ExtractURL(raw); ok {
+			return trimExtraQuotesAndPunct(extracted)
 		}
-		current = next
+		if strings.Contains(raw, "://") {
+			return raw
+		}
 	}
-	return current, nil
+	return trimExtraQuotesAndPunct(httpx.ExtractFirstURL(req.RawText))
 }
 
-// IsDouyinHost reports whether host belongs to Douyin web/short-link domains.
+func isBadShareURLError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
+
+// IsDouyinHost reports whether host is an allowlisted Douyin web or short-link domain.
 func IsDouyinHost(host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
-	return host == "douyin.com" ||
-		strings.HasSuffix(host, ".douyin.com") ||
-		host == "iesdouyin.com" ||
-		strings.HasSuffix(host, ".iesdouyin.com")
+	for _, allowed := range shareurl.PlatformHosts("douyin") {
+		if host == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func isCollectionOnlyURL(rawURL string) bool {

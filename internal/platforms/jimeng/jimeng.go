@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/registry"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const defaultItemInfoAPI = "https://jimeng.jianying.com/mweb/v1/get_item_info"
@@ -61,7 +63,7 @@ func (p *Parser) Info() registry.PlatformInfo {
 	return registry.PlatformInfo{
 		Name:           "jimeng",
 		Label:          "即梦 AI",
-		Domains:        []string{"jimeng.jianying.com", "jimeng.com", "v.jimeng.aiseet.atry.com", "jimeng"},
+		Domains:        shareurl.PlatformHosts("jimeng"),
 		LegacyPaths:    []string{"/api/jimengai/index.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
@@ -130,7 +132,53 @@ func resolveCookie(req *registry.ParseRequest) string {
 }
 
 func (p *Parser) resolveItemID(ctx context.Context, req *registry.ParseRequest) (string, error) {
-	// 1. Explicit ID parameters take precedence.
+	// 1. If an HTTP(S) URL is present in URL or RawText, always validate and
+	//    expand registered short links via shareurl.Resolve first (zero requests for unknown/non-short hosts).
+	var shareURL string
+	for _, raw := range []string{req.URL, req.RawText} {
+		if u, ok := httpx.ExtractURL(raw); ok {
+			shareURL = strings.Trim(strings.TrimSpace(u), "'\"，。；,.;")
+			break
+		}
+	}
+	if shareURL != "" {
+		resolved, err := shareurl.Resolve(ctx, p.client, shareURL, "jimeng", shareurl.ResolveOptions{
+			UserAgent:      httpx.DesktopUA,
+			Accept:         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+			AcceptLanguage: "zh-CN,zh;q=0.9",
+			MaxHops:        4,
+			StopWhen: func(u *url.URL) bool {
+				return u != nil && ExtractItemIDFromURL(u.String()) != ""
+			},
+		})
+		if err != nil {
+			return "", mapShareURLError("即梦短链解析失败", err)
+		}
+		if id := ExtractItemIDFromURL(resolved.FinalURL); id != "" {
+			return id, nil
+		}
+		if explicitID, hasExplicit, expErr := extractExplicitItemID(req); hasExplicit {
+			return explicitID, expErr
+		}
+		return "", contract.ErrBadRequest("链接格式错误，无法提取即梦作品 ID")
+	}
+
+	// 2. Explicit ID parameters when no URL is supplied.
+	if explicitID, hasExplicit, expErr := extractExplicitItemID(req); hasExplicit {
+		return explicitID, expErr
+	}
+
+	// 3. Check if URL or RawText is a bare numeric item_id.
+	for _, raw := range []string{strings.TrimSpace(req.URL), strings.TrimSpace(req.RawText)} {
+		if raw != "" && itemIDPattern.MatchString(raw) {
+			return raw, nil
+		}
+	}
+
+	return "", contract.ErrBadRequest("请提供有效的即梦链接(url)或作品ID(id)")
+}
+
+func extractExplicitItemID(req *registry.ParseRequest) (string, bool, error) {
 	for _, candidate := range []string{
 		strings.TrimSpace(req.ID),
 		req.Param("item_id", ""),
@@ -141,53 +189,32 @@ func (p *Parser) resolveItemID(ctx context.Context, req *registry.ParseRequest) 
 			continue
 		}
 		if itemIDPattern.MatchString(candidate) {
-			return candidate, nil
+			return candidate, true, nil
 		}
-		return "", contract.ErrBadRequest("即梦作品 ID 格式不正确")
+		return "", true, contract.ErrBadRequest("即梦作品 ID 格式不正确")
 	}
+	return "", false, nil
+}
 
-	// 2. Check if URL or RawText is a bare numeric item_id.
-	for _, raw := range []string{strings.TrimSpace(req.URL), strings.TrimSpace(req.RawText)} {
-		if raw != "" && itemIDPattern.MatchString(raw) {
-			return raw, nil
-		}
-	}
+func isShareURLPolicyError(err error) bool {
+	return errors.Is(err, shareurl.ErrInvalidURL) ||
+		errors.Is(err, shareurl.ErrUnsupportedHost) ||
+		errors.Is(err, shareurl.ErrPlatformMismatch) ||
+		errors.Is(err, shareurl.ErrInvalidShortPath) ||
+		errors.Is(err, shareurl.ErrRedirectLoop) ||
+		errors.Is(err, shareurl.ErrTooManyHops) ||
+		errors.Is(err, shareurl.ErrMultipleLocations) ||
+		errors.Is(err, shareurl.ErrNotRedirect)
+}
 
-	// 3. Extract HTTP(S) URL from URL or RawText.
-	var shareURL string
-	for _, raw := range []string{req.URL, req.RawText} {
-		if u, ok := httpx.ExtractURL(raw); ok {
-			shareURL = strings.Trim(strings.TrimSpace(u), "'\"，。；,.;")
-			break
-		}
+func mapShareURLError(prefix string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, prefix+"（请求超时）", err)
 	}
-	if shareURL == "" {
-		return "", contract.ErrBadRequest("请提供有效的即梦链接(url)或作品ID(id)")
+	if isShareURLPolicyError(err) {
+		return contract.WrapError(contract.CodeBadRequest, "无效或不受支持的即梦链接", err)
 	}
-
-	if id := ExtractItemIDFromURL(shareURL); id != "" {
-		return id, nil
-	}
-
-	// Step-by-step redirect resolution for all short-link domains (v.jimeng.aiseet.atry.com, /s/..., 301/302/307/308).
-	current := shareURL
-	headers := map[string]string{
-		"User-Agent":      httpx.DesktopUA,
-		"Accept":          "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-		"Accept-Language": "zh-CN,zh;q=0.9",
-	}
-	for hop := 0; hop < 6; hop++ {
-		next, err := p.client.GetRedirectLocation(ctx, current, headers)
-		if err != nil || next == "" || next == current {
-			break
-		}
-		current = next
-		if id := ExtractItemIDFromURL(current); id != "" {
-			return id, nil
-		}
-	}
-
-	return "", contract.ErrBadRequest("链接格式错误，无法提取即梦作品 ID")
+	return contract.WrapError(contract.CodeInternalError, prefix, err)
 }
 
 // ExtractItemIDFromURL extracts a numeric Jimeng item_id from query parameters or path segments.
