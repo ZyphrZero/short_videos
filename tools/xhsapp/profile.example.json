@@ -1,0 +1,28 @@
+{
+  "name": "device-a",
+  "app_version": "9.48.0",
+  "build": "9480809",
+  "platform": "android",
+  "device_id": "00000000-0000-4000-8000-000000000000",
+  "install_id": "0000000000000000",
+  "user_id": "000000000000000000000000",
+  "user_agent": "okhttp/3.14.9",
+  "cookies": {
+    "a1": "REPLACE_ME",
+    "sessionid": "REPLACE_ME",
+    "sessionid_ss": "REPLACE_ME",
+    "sid_tt": "REPLACE_ME",
+    "uid_tt": "REPLACE_ME",
+    "uid_tt_ss": "REPLACE_ME"
+  },
+  "hmac": "REPLACE_ME_BASE64",
+  "ssk": {
+    "sid": "REPLACE_ME",
+    "key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "state_b64": "REPLACE_ME"
+  },
+  "tiny": {
+    "token": "REPLACE_ME"
+  },
+  "exported_at": "2026-12-20T00:00:00+08:00"
+}
