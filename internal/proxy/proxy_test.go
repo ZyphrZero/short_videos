@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -161,5 +162,59 @@ func TestProxyStreamingRangeHeadDownloadAndAutoReferer(t *testing.T) {
 	}
 	if got := ResolvePreset("auto", "p26-dreamina-sign.byteimg.com"); got.Referer != "https://jimeng.jianying.com/" {
 		t.Errorf("expected jimeng referer for dreamina CDN, got %q", got.Referer)
+	}
+}
+
+func TestProxyWithDownloadWhitelistAllowsQingtaoToIdouyinvodRedirect(t *testing.T) {
+	videoPayload := []byte("QINGTAO_MP4_STREAM_PAYLOAD")
+
+	upstreamMux := http.NewServeMux()
+	upstreamMux.HandleFunc("/tos-cn-ve-51-ce/jump.mp4", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Referer") != "https://www.douyin.com/" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r, "http://240e-f7-a060-210-1-0-0-f9-neabd457.free-lbv6.idouyinvod.com/v6-qingtao.douyinvod.com/final.mp4", http.StatusFound)
+	})
+	upstreamMux.HandleFunc("/v6-qingtao.douyinvod.com/final.mp4", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Referer") != "https://www.douyin.com/" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(videoPayload)
+	})
+
+	upstream := httptest.NewServer(upstreamMux)
+	defer upstream.Close()
+	upstreamAddr := upstream.Listener.Addr().String()
+
+	al, err := ssrf.LoadWhitelistFile(filepath.Join("..", "..", "download_whitelist.txt"))
+	if err != nil {
+		t.Fatalf("LoadWhitelistFile failed: %v", err)
+	}
+	guard := ssrf.NewGuard(ssrf.Config{
+		Allowlist: al,
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+		RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", upstreamAddr)
+		},
+	})
+	h := NewHandler(Config{Guard: guard})
+
+	target := "http://v6-qingtao.douyinvod.com/tos-cn-ve-51-ce/jump.mp4"
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(target)+"&type=auto", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK through download_whitelist.txt across qingtao -> idouyinvod redirect, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != string(videoPayload) {
+		t.Errorf("unexpected streamed payload: %q", rec.Body.String())
 	}
 }

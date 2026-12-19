@@ -4,6 +4,7 @@ package douyin
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 
 const (
 	defaultDetailEndpoint       = "https://api.amemv.com/aweme/v1/aweme/detail/"
+	defaultBackupDetailEndpoint = "https://aweme.snssdk.com/aweme/v1/aweme/detail/"
 	defaultOriginalPlayEndpoint = "https://aweme.snssdk.com/aweme/v1/play/"
 	defaultSharePageEndpoint    = "https://www.iesdouyin.com/share/video/"
 
@@ -45,6 +47,7 @@ var (
 type Options struct {
 	Client               *httpx.Client
 	DetailEndpoint       string
+	BackupDetailEndpoint string
 	OriginalPlayEndpoint string
 	SharePageEndpoint    string
 	SkipSizeProbe        bool
@@ -54,6 +57,7 @@ type Options struct {
 type Parser struct {
 	client               *httpx.Client
 	detailEndpoint       string
+	backupDetailEndpoint string
 	originalPlayEndpoint string
 	sharePageEndpoint    string
 	skipSizeProbe        bool
@@ -74,6 +78,10 @@ func NewWithOptions(opts Options) *Parser {
 	if detailEP == "" {
 		detailEP = defaultDetailEndpoint
 	}
+	backupDetailEP := strings.TrimSpace(opts.BackupDetailEndpoint)
+	if backupDetailEP == "" && strings.TrimSpace(opts.DetailEndpoint) == "" {
+		backupDetailEP = defaultBackupDetailEndpoint
+	}
 	origEP := strings.TrimSpace(opts.OriginalPlayEndpoint)
 	if origEP == "" {
 		origEP = defaultOriginalPlayEndpoint
@@ -85,6 +93,7 @@ func NewWithOptions(opts Options) *Parser {
 	return &Parser{
 		client:               c,
 		detailEndpoint:       detailEP,
+		backupDetailEndpoint: backupDetailEP,
 		originalPlayEndpoint: origEP,
 		sharePageEndpoint:    shareEP,
 		skipSizeProbe:        opts.SkipSizeProbe,
@@ -308,12 +317,31 @@ func ExtractAwemeIDFromURL(rawURL string) string {
 
 func (p *Parser) fetchDetailWithFallback(ctx context.Context, awemeID string) (map[string]any, error) {
 	detail, primaryErr := p.fetchMobileAPIDetail(ctx, awemeID)
-	if primaryErr == nil && len(detail) > 0 {
+	if primaryErr == nil && detailHasPlayableMedia(detail) {
 		return detail, nil
 	}
 
-	// Fallback channel: parse SSR _ROUTER_DATA / RENDER_DATA from iesdouyin share page.
+	// Fallback channel 1: parse SSR _ROUTER_DATA / RENDER_DATA from iesdouyin share page.
+	// Note: commercial / e-commerce videos (e.g. v28033gi / tos-cn-ve-51-ce) often have bit_rate=null
+	// in SSR and only expose a file_id-less playwm stub that returns HTTP 404; detailHasPlayableMedia
+	// detects that incomplete stub so we can recover real streams from the backup detail mirror below.
 	ssrDetail, ssrErr := p.fetchSharePageSSRDetail(ctx, awemeID)
+	if ssrErr == nil && detailHasPlayableMedia(ssrDetail) {
+		return ssrDetail, nil
+	}
+
+	// Fallback channel 2: backup mobile detail mirror (aweme.snssdk.com) when primary failed or SSR
+	// only contained an unplayable file_id-less commercial video stub.
+	if p.backupDetailEndpoint != "" && p.backupDetailEndpoint != p.detailEndpoint {
+		backupDetail, backupErr := p.fetchMobileAPIDetailFrom(ctx, p.backupDetailEndpoint, awemeID)
+		if backupErr == nil && detailHasPlayableMedia(backupDetail) {
+			return backupDetail, nil
+		}
+	}
+
+	if primaryErr == nil && len(detail) > 0 {
+		return detail, nil
+	}
 	if ssrErr == nil && len(ssrDetail) > 0 {
 		return ssrDetail, nil
 	}
@@ -331,9 +359,13 @@ func (p *Parser) fetchDetailWithFallback(ctx context.Context, awemeID string) (m
 }
 
 func (p *Parser) fetchMobileAPIDetail(ctx context.Context, awemeID string) (map[string]any, error) {
+	return p.fetchMobileAPIDetailFrom(ctx, p.detailEndpoint, awemeID)
+}
+
+func (p *Parser) fetchMobileAPIDetailFrom(ctx context.Context, endpointBase, awemeID string) (map[string]any, error) {
 	// Video works prioritize aid=392139 (which exposes statistics.play_count);
 	// Image galleries and Live Photos require aid=6383 for complete image_list / live streams.
-	primaryDetail, primaryErr := p.requestMobileDetailByAID(ctx, awemeID, "392139")
+	primaryDetail, primaryErr := p.requestMobileDetailByAID(ctx, endpointBase, awemeID, "392139")
 	if primaryErr == nil && len(primaryDetail) > 0 {
 		hasImages := len(asSlice(primaryDetail["images"])) > 0 || len(asSlice(primaryDetail["image_list"])) > 0
 		if !hasImages && hasVideoInfo(primaryDetail) {
@@ -341,7 +373,7 @@ func (p *Parser) fetchMobileAPIDetail(ctx context.Context, awemeID string) (map[
 		}
 	}
 
-	fallbackDetail, fallbackErr := p.requestMobileDetailByAID(ctx, awemeID, "6383")
+	fallbackDetail, fallbackErr := p.requestMobileDetailByAID(ctx, endpointBase, awemeID, "6383")
 	if fallbackErr == nil && len(fallbackDetail) > 0 {
 		// If 392139 returned play_count while 6383 omitted it, preserve play_count from 392139.
 		if len(primaryDetail) > 0 {
@@ -356,7 +388,7 @@ func (p *Parser) fetchMobileAPIDetail(ctx context.Context, awemeID string) (map[
 	return nil, fallbackErr
 }
 
-func (p *Parser) requestMobileDetailByAID(ctx context.Context, awemeID, aid string) (map[string]any, error) {
+func (p *Parser) requestMobileDetailByAID(ctx context.Context, endpointBase, awemeID, aid string) (map[string]any, error) {
 	params := url.Values{}
 	params.Set("aweme_id", awemeID)
 	params.Set("aid", aid)
@@ -365,10 +397,10 @@ func (p *Parser) requestMobileDetailByAID(ctx context.Context, awemeID, aid stri
 	params.Set("version_name", "19.5.0")
 
 	sep := "?"
-	if strings.Contains(p.detailEndpoint, "?") {
+	if strings.Contains(endpointBase, "?") {
 		sep = "&"
 	}
-	endpoint := p.detailEndpoint + sep + params.Encode()
+	endpoint := endpointBase + sep + params.Encode()
 
 	body, status, _, err := p.client.GetBytes(ctx, endpoint, map[string]string{
 		"User-Agent": DetailMobileUA,
@@ -425,10 +457,27 @@ func hasVideoInfo(detail map[string]any) bool {
 	if len(video) == 0 {
 		return false
 	}
-	return len(asMap(video["play_addr"])) > 0 ||
-		len(asSlice(video["bit_rate"])) > 0 ||
-		len(asSlice(video["bitRateList"])) > 0 ||
-		len(asMap(video["play_addr_h264"])) > 0
+	if len(extractVideoStreams(video)) > 0 {
+		return true
+	}
+	vid := ExtractVidFromVideoInfo(video)
+	return vid != "" && !requiresPlayFileID(vid)
+}
+
+func detailHasPlayableMedia(detail map[string]any) bool {
+	if len(detail) == 0 {
+		return false
+	}
+	images := asSlice(detail["images"])
+	if len(images) == 0 {
+		images = asSlice(detail["image_list"])
+	}
+	for _, rawImg := range images {
+		if pickImageListItemURL(asMap(rawImg)) != "" {
+			return true
+		}
+	}
+	return hasVideoInfo(detail)
 }
 
 func mergeMissingStatistics(dstDetail, srcDetail map[string]any) {
@@ -700,12 +749,12 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 
 			videoNode := asMap(imgMap["video"])
 			if len(videoNode) > 0 {
-				liveVideoURL := extractLivePhotoVideoURL(videoNode)
+				vid := ExtractVidFromVideoInfo(videoNode)
+				liveVideoURL := extractLivePhotoVideoURL(videoNode, vid)
 				if liveVideoURL != "" {
 					liveVideoURL = ToHTTPS(replacePlayWM(liveVideoURL))
 				}
-				vid := ExtractVidFromVideoInfo(videoNode)
-				if imgURL != "" && (liveVideoURL != "" || vid != "") {
+				if imgURL != "" && (liveVideoURL != "" || (vid != "" && !requiresPlayFileID(vid))) {
 					liveCandidates = append(liveCandidates, liveCandidate{
 						image:       imgURL,
 						fallbackURL: liveVideoURL,
@@ -720,7 +769,7 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 			if resolver != nil {
 				vids := make([]string, 0, len(liveCandidates))
 				for _, item := range liveCandidates {
-					if item.vid != "" {
+					if item.vid != "" && !requiresPlayFileID(item.vid) {
 						vids = append(vids, item.vid)
 					}
 				}
@@ -735,12 +784,8 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 				if chosenVideo == "" {
 					chosenVideo = item.fallbackURL
 				}
-				if chosenVideo == "" && item.vid != "" {
-					origEP := defaultOriginalPlayEndpoint
-					if resolver != nil {
-						origEP = resolver.originalPlayEndpoint
-					}
-					chosenVideo = buildOriginalPlayURL(origEP, item.vid, "default")
+				if chosenVideo == "" && item.vid != "" && !requiresPlayFileID(item.vid) && resolver == nil {
+					chosenVideo = buildOriginalPlayURL(defaultOriginalPlayEndpoint, item.vid, "default")
 				}
 				if chosenVideo != "" {
 					media.LivePhoto = append(media.LivePhoto, contract.LivePhotoItem{
@@ -776,15 +821,22 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 		var mainURL string
 		var mainQuality string
 		var mainSize int64
+		var rawSelectedURL string
+		var deadURLs map[string]bool
 
 		wantOriginal := requestedQuality == "" ||
 			strings.EqualFold(requestedQuality, "original") ||
 			requestedQuality == "原画"
 
 		// Try 302 original resolution first when vid is available and resolver is active.
+		// Commercial / e-commerce media pool vids (e.g. v28033gi*) strictly require file_id on
+		// /aweme/v1/play/ and always return HTTP 404 when queried by video_id alone; skip the
+		// guaranteed-404 round-trip for those assets.
 		var resolvedOrig string
 		var isRealOrig302 bool
-		if resolver != nil && vid != "" && wantOriginal {
+		origProbed := false
+		if resolver != nil && vid != "" && wantOriginal && !requiresPlayFileID(vid) {
+			origProbed = true
 			resolvedOrig, isRealOrig302 = resolver.tryResolveOriginalRedirect(ctx, vid, "default")
 		}
 
@@ -792,14 +844,18 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 			mainURL = EnsureVideoMimeType(ToHTTPS(resolvedOrig))
 			mainQuality = "original"
 		} else if len(streams) > 0 {
-			selected := pickRequestedStream(streams, requestedQuality)
-			mainURL = selected.URL
-			mainQuality = selected.Quality
-			if mainQuality == "" {
-				mainQuality = selected.GearName
+			var ok bool
+			var selected contract.VideoBackupItem
+			selected, rawSelectedURL, deadURLs, ok = selectPlayableStream(ctx, streams, requestedQuality, resolver)
+			if ok {
+				mainURL = selected.URL
+				mainQuality = selected.Quality
+				if mainQuality == "" {
+					mainQuality = selected.GearName
+				}
+				mainSize = selected.Size
 			}
-			mainSize = selected.Size
-		} else if vid != "" {
+		} else if vid != "" && !requiresPlayFileID(vid) && !origProbed {
 			origEP := defaultOriginalPlayEndpoint
 			if resolver != nil {
 				origEP = resolver.originalPlayEndpoint
@@ -816,14 +872,20 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 			media.Size = resolver.probeVideoSize(ctx, mainURL)
 		}
 
-		// Build deduplicated 3.0 structured video_backup list.
+		// Build deduplicated 3.0 structured video_backup list, excluding dead dispatcher URLs.
 		seenURLs := map[string]bool{}
 		if mainURL != "" {
 			seenURLs[mainURL] = true
 		}
+		if rawSelectedURL != "" {
+			seenURLs[rawSelectedURL] = true
+		}
+		for u := range deadURLs {
+			seenURLs[u] = true
+		}
 		var backups []contract.VideoBackupItem
 		for _, item := range streams {
-			if item.URL == "" || seenURLs[item.URL] {
+			if item.URL == "" || seenURLs[item.URL] || isUnplayablePlayURL(item.URL, vid) {
 				continue
 			}
 			seenURLs[item.URL] = true
@@ -846,19 +908,82 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 	return media
 }
 
-func pickRequestedStream(streams []contract.VideoBackupItem, requested string) contract.VideoBackupItem {
+func pickRequestedStreamIndex(streams []contract.VideoBackupItem, requested string) int {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if req != "" && req != "original" && req != "原画" {
-		for _, s := range streams {
+		for i, s := range streams {
 			if strings.EqualFold(s.Quality, req) ||
 				strings.EqualFold(s.Label, req) ||
 				strings.EqualFold(s.GearName, req) ||
 				strings.Contains(strings.ToLower(s.Quality), req) {
-				return s
+				return i
 			}
 		}
 	}
-	return streams[0]
+	return 0
+}
+
+// selectPlayableStream chooses the requested stream tier and, when the selected URL is an
+// `/aweme/v1/play` redirect dispatcher rather than a direct CDN stream, verifies/resolves its
+// 302 Location so broken 404 dispatcher stubs never masquerade as playable media URLs.
+func selectPlayableStream(
+	ctx context.Context,
+	streams []contract.VideoBackupItem,
+	requested string,
+	resolver *Parser,
+) (contract.VideoBackupItem, string, map[string]bool, bool) {
+	if len(streams) == 0 {
+		return contract.VideoBackupItem{}, "", nil, false
+	}
+
+	prefIdx := pickRequestedStreamIndex(streams, requested)
+	pref := streams[prefIdx]
+	if resolver == nil || !isPlayDispatcherURL(pref.URL) {
+		return pref, pref.URL, nil, true
+	}
+
+	deadURLs := make(map[string]bool)
+	if resolved, ok := resolver.tryResolveRedirectURL(ctx, pref.URL); ok && resolved != "" {
+		rawURL := pref.URL
+		pref.URL = EnsureVideoMimeType(ToHTTPS(resolved))
+		return pref, rawURL, deadURLs, true
+	}
+	deadURLs[pref.URL] = true
+
+	// Prefer any direct non-dispatcher CDN stream among remaining candidates without extra network hops.
+	for i, cand := range streams {
+		if i == prefIdx || cand.URL == "" || deadURLs[cand.URL] {
+			continue
+		}
+		if !isPlayDispatcherURL(cand.URL) {
+			return cand, cand.URL, deadURLs, true
+		}
+	}
+
+	// Otherwise probe at most 2 remaining unique dispatcher candidates.
+	probes := 0
+	for i, cand := range streams {
+		if i == prefIdx || cand.URL == "" || deadURLs[cand.URL] {
+			continue
+		}
+		if probes >= 2 {
+			break
+		}
+		probes++
+		if resolved, ok := resolver.tryResolveRedirectURL(ctx, cand.URL); ok && resolved != "" {
+			rawURL := cand.URL
+			cand.URL = EnsureVideoMimeType(ToHTTPS(resolved))
+			return cand, rawURL, deadURLs, true
+		}
+		deadURLs[cand.URL] = true
+	}
+
+	return contract.VideoBackupItem{}, "", deadURLs, false
+}
+
+type rawVideoTier struct {
+	item contract.VideoBackupItem
+	urls []string
 }
 
 // extractVideoStreams extracts all quality tiers from detail.video into normalized 3.0 VideoBackupItem entries,
@@ -868,6 +993,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 		return nil
 	}
 
+	vid := ExtractVidFromVideoInfo(video)
 	defaultWidth, _ := asInt(video["width"])
 	defaultHeight, _ := asInt(video["height"])
 	defaultFormat := firstNonEmpty(asString(video["format"]), "mp4")
@@ -877,11 +1003,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 		bitRateList = asSlice(video["bit_rate"])
 	}
 
-	type rawTier struct {
-		item contract.VideoBackupItem
-		urls []string
-	}
-	var tiers []rawTier
+	var tiers []rawVideoTier
 
 	for _, rawRate := range bitRateList {
 		rateMap := asMap(rawRate)
@@ -889,7 +1011,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 			continue
 		}
 
-		candidates := collectPlayURLCandidates(rateMap)
+		candidates := filterPlayableURLs(collectPlayURLCandidates(rateMap), vid)
 		if len(candidates) == 0 {
 			continue
 		}
@@ -948,7 +1070,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 			}
 		}
 
-		tiers = append(tiers, rawTier{
+		tiers = append(tiers, rawVideoTier{
 			item: contract.VideoBackupItem{
 				Label:       qualityLabel,
 				Quality:     qualityLabel,
@@ -967,6 +1089,10 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 		})
 	}
 
+	if len(tiers) == 0 {
+		tiers = extractTiersFromVideoModel(asString(video["video_model"]), vid, defaultWidth, defaultHeight, defaultFormat)
+	}
+
 	sort.SliceStable(tiers, func(i, j int) bool {
 		return tiers[i].item.BitRate > tiers[j].item.BitRate
 	})
@@ -981,30 +1107,35 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 		}
 	}
 
-	// Fallback when bit_rate list is absent: inspect playApi / play_addr.url_list.
+	// Fallback when bit_rate / video_model lists are absent: inspect playApi / play_addr / play_addr_h264 / play_addr_lowbr.
 	if len(results) == 0 {
 		var fallbackCandidates []string
 		if playAPI := asString(video["playApi"]); playAPI != "" {
 			fallbackCandidates = append(fallbackCandidates, playAPI)
 		}
 		playAddr := asMap(video["play_addr"])
-		for _, u := range asStringSlice(playAddr["url_list"]) {
-			fallbackCandidates = append(fallbackCandidates, u)
-		}
+		fallbackCandidates = append(fallbackCandidates, asStringSlice(playAddr["url_list"])...)
 		playAddrH264 := asMap(video["play_addr_h264"])
-		for _, u := range asStringSlice(playAddrH264["url_list"]) {
-			fallbackCandidates = append(fallbackCandidates, u)
-		}
+		fallbackCandidates = append(fallbackCandidates, asStringSlice(playAddrH264["url_list"])...)
+		playAddrLowBR := asMap(video["play_addr_lowbr"])
+		fallbackCandidates = append(fallbackCandidates, asStringSlice(playAddrLowBR["url_list"])...)
 		for _, addrItem := range asSlice(video["playAddr"]) {
 			if src := asString(asMap(addrItem)["src"]); src != "" {
 				fallbackCandidates = append(fallbackCandidates, src)
 			}
 		}
 
+		fallbackCandidates = filterPlayableURLs(fallbackCandidates, vid)
 		if len(fallbackCandidates) > 0 {
 			width, _ := asInt(playAddr["width"])
 			height, _ := asInt(playAddr["height"])
 			dataSize, _ := asInt64(playAddr["data_size"])
+			if width == 0 {
+				width, _ = asInt(playAddrH264["width"])
+			}
+			if height == 0 {
+				height, _ = asInt(playAddrH264["height"])
+			}
 			if width == 0 {
 				width = defaultWidth
 			}
@@ -1016,11 +1147,13 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 
 			best, rest := selectBestCDNURL(fallbackCandidates)
 			all := append([]string{best}, rest...)
+			seen := make(map[string]bool, len(all))
 			for _, u := range all {
 				nu := EnsureVideoMimeType(ToHTTPS(replacePlayWM(u)))
-				if nu == "" {
+				if nu == "" || seen[nu] {
 					continue
 				}
+				seen[nu] = true
 				results = append(results, contract.VideoBackupItem{
 					Label:       qLabel,
 					Quality:     qLabel,
@@ -1038,6 +1171,146 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 	}
 
 	return results
+}
+
+func extractTiersFromVideoModel(rawModel, fallbackVid string, defaultWidth, defaultHeight int, defaultFormat string) []rawVideoTier {
+	rawModel = strings.TrimSpace(rawModel)
+	if rawModel == "" {
+		return nil
+	}
+	root, err := decodeJSONMap([]byte(rawModel))
+	if err != nil {
+		return nil
+	}
+
+	var entries []map[string]any
+	collectEntries := func(node any) {
+		switch v := node.(type) {
+		case []any:
+			for _, raw := range v {
+				if m := asMap(raw); len(m) > 0 {
+					entries = append(entries, m)
+				}
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if m := asMap(v[k]); len(m) > 0 {
+					entries = append(entries, m)
+				}
+			}
+		}
+	}
+	collectEntries(root["video_list"])
+	if len(entries) == 0 {
+		if dataMap := asMap(root["data"]); len(dataMap) > 0 {
+			collectEntries(dataMap["video_list"])
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	var tiers []rawVideoTier
+	for _, entry := range entries {
+		var rawCandidates []string
+		for _, key := range []string{"main_url", "backup_url", "backup_url_1", "backup_url_2", "backup_url_3"} {
+			if decoded := decodeVideoModelURL(asString(entry[key])); decoded != "" {
+				rawCandidates = append(rawCandidates, decoded)
+			}
+		}
+		candidates := filterPlayableURLs(rawCandidates, fallbackVid)
+		if len(candidates) == 0 {
+			continue
+		}
+		bestURL, restURLs := selectBestCDNURL(candidates)
+		if bestURL == "" {
+			continue
+		}
+
+		meta := asMap(entry["video_meta"])
+		if len(meta) == 0 {
+			meta = entry
+		}
+		width, _ := asInt(meta["vwidth"])
+		if width == 0 {
+			width, _ = asInt(meta["width"])
+		}
+		if width == 0 {
+			width = defaultWidth
+		}
+		height, _ := asInt(meta["vheight"])
+		if height == 0 {
+			height, _ = asInt(meta["height"])
+		}
+		if height == 0 {
+			height = defaultHeight
+		}
+		bitRate, _ := asInt64(meta["bitrate"])
+		if bitRate == 0 {
+			bitRate, _ = asInt64(meta["real_bitrate"])
+		}
+		if bitRate == 0 {
+			bitRate, _ = asInt64(meta["bit_rate"])
+		}
+		dataSize, _ := asInt64(meta["size"])
+		format := firstNonEmpty(asString(meta["vtype"]), asString(meta["format"]), defaultFormat)
+		codec := detectVideoCodec(meta)
+		defHint := firstNonEmpty(asString(meta["definition"]), asString(meta["quality"]))
+		qualityLabel := deriveQualityLabel(defHint, width, height)
+		qualityType := contract.InferQualityType(qualityLabel, width, height)
+
+		mainNormURL := EnsureVideoMimeType(ToHTTPS(replacePlayWM(bestURL)))
+		normRest := make([]string, 0, len(restURLs))
+		for _, u := range restURLs {
+			nu := EnsureVideoMimeType(ToHTTPS(replacePlayWM(u)))
+			if nu != "" && nu != mainNormURL {
+				normRest = append(normRest, nu)
+			}
+		}
+
+		tiers = append(tiers, rawVideoTier{
+			item: contract.VideoBackupItem{
+				Label:       qualityLabel,
+				Quality:     qualityLabel,
+				URL:         mainNormURL,
+				BitRate:     bitRate,
+				Width:       width,
+				Height:      height,
+				Format:      format,
+				Codec:       codec,
+				QualityType: qualityType,
+				GearName:    asString(meta["quality"]),
+				Size:        dataSize,
+				SizeLabel:   contract.FormatSize(dataSize),
+			},
+			urls: normRest,
+		})
+	}
+	return tiers
+}
+
+func decodeVideoModelURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if hasHTTPPrefix(raw) || strings.HasPrefix(raw, "//") {
+		return ToHTTPS(raw)
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if decoded, err := enc.DecodeString(raw); err == nil && len(decoded) > 0 {
+			s := strings.TrimSpace(string(decoded))
+			if hasHTTPPrefix(s) || strings.HasPrefix(s, "//") {
+				return ToHTTPS(s)
+			}
+		}
+	}
+	return ""
 }
 
 func detectVideoCodec(rateMap map[string]any) string {
@@ -1114,10 +1387,12 @@ func collectPlayURLCandidates(rateMap map[string]any) []string {
 }
 
 // selectBestCDNURL prioritizes v3-web CDN links, rewrites v26-web to v26-luna.douyinvod.com,
-// and returns (bestURL, remainingNormalizedCandidates).
+// prefers direct CDN media streams (e.g. v*-qingtao.douyinvod.com / v11-weba.douyinvod.com) over
+// `/aweme/v1/play` redirect dispatchers, and returns (bestURL, remainingNormalizedCandidates).
 func selectBestCDNURL(candidates []string) (string, []string) {
 	var v3Link string
 	var v26Link string
+	var directLink string
 	for _, c := range candidates {
 		if c == "" {
 			continue
@@ -1128,6 +1403,9 @@ func selectBestCDNURL(candidates []string) (string, []string) {
 		if v26Link == "" && strings.Contains(c, "v26-web") {
 			v26Link = c
 		}
+		if directLink == "" && !isPlayDispatcherURL(c) && !strings.Contains(c, "v26-web") {
+			directLink = c
+		}
 	}
 
 	var best string
@@ -1136,6 +1414,8 @@ func selectBestCDNURL(candidates []string) (string, []string) {
 		best = v3Link
 	case v26Link != "":
 		best = ReplacePlayHost(v26Link)
+	case directLink != "":
+		best = directLink
 	default:
 		for _, c := range candidates {
 			if c != "" {
@@ -1178,7 +1458,7 @@ func pickImageListItemURL(img map[string]any) string {
 	return ""
 }
 
-func extractLivePhotoVideoURL(videoInfo map[string]any) string {
+func extractLivePhotoVideoURL(videoInfo map[string]any, fallbackVid string) string {
 	if len(videoInfo) == 0 {
 		return ""
 	}
@@ -1190,20 +1470,20 @@ func extractLivePhotoVideoURL(videoInfo map[string]any) string {
 				srcs = append(srcs, src)
 			}
 		}
-		if best := pickPreferredLiveCandidate(srcs); best != "" {
+		if best := pickPreferredLiveCandidate(filterPlayableURLs(srcs, fallbackVid)); best != "" {
 			return best
 		}
 	}
 
 	if playAddr := asMap(videoInfo["play_addr"]); len(playAddr) > 0 {
 		if srcs := asStringSlice(playAddr["url_list"]); len(srcs) > 0 {
-			if best := pickPreferredLiveCandidate(srcs); best != "" {
+			if best := pickPreferredLiveCandidate(filterPlayableURLs(srcs, fallbackVid)); best != "" {
 				return best
 			}
 		}
 	}
 
-	if playAPI := asString(videoInfo["playApi"]); playAPI != "" {
+	if playAPI := asString(videoInfo["playApi"]); playAPI != "" && !isUnplayablePlayURL(playAPI, fallbackVid) {
 		return playAPI
 	}
 	return ""
@@ -1211,6 +1491,7 @@ func extractLivePhotoVideoURL(videoInfo map[string]any) string {
 
 func pickPreferredLiveCandidate(srcs []string) string {
 	var v26 string
+	var direct string
 	for _, s := range srcs {
 		if strings.Contains(s, "v3-web") {
 			return s
@@ -1218,9 +1499,15 @@ func pickPreferredLiveCandidate(srcs []string) string {
 		if v26 == "" && strings.Contains(s, "v26-web") {
 			v26 = s
 		}
+		if direct == "" && !isPlayDispatcherURL(s) && !strings.Contains(s, "v26-web") {
+			direct = s
+		}
 	}
 	if v26 != "" {
 		return ReplacePlayHost(v26)
+	}
+	if direct != "" {
+		return direct
 	}
 	if len(srcs) > 1 && srcs[1] != "" {
 		return srcs[1]
@@ -1264,11 +1551,83 @@ func buildOriginalPlayURL(endpoint, vid, ratio string) string {
 	return endpoint + sep + "video_id=" + url.QueryEscape(vid) + "&ratio=" + url.QueryEscape(ratio) + "&line=0"
 }
 
+// requiresPlayFileID reports whether a Douyin video_id belongs to the commercial / e-commerce
+// media pool (`tos-cn-ve-51-ce`, `v28033gi*`) whose `/aweme/v1/play/` and `/aweme/v1/playwm/`
+// gateways strictly require a non-empty `file_id` parameter and return HTTP 404 without one.
+func requiresPlayFileID(vid string) bool {
+	v := strings.ToLower(strings.TrimSpace(vid))
+	return strings.HasPrefix(v, "v28033gi")
+}
+
+// isPlayDispatcherURL reports whether rawURL points to a Douyin `/aweme/v1/play` or `/aweme/v1/playwm`
+// redirect gateway rather than a direct CDN media object.
+func isPlayDispatcherURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(ToHTTPS(rawURL))
+	if err != nil {
+		return strings.Contains(strings.ToLower(rawURL), "/aweme/v1/play")
+	}
+	return strings.Contains(strings.ToLower(u.Path), "/aweme/v1/play")
+}
+
+// isUnplayablePlayURL reports whether rawURL is a `/aweme/v1/play(wm)` dispatcher link that omits
+// `file_id` for a commercial `vid` that is guaranteed to fail with HTTP 404.
+func isUnplayablePlayURL(rawURL, fallbackVid string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return true
+	}
+	if !isPlayDispatcherURL(rawURL) {
+		return false
+	}
+	u, err := url.Parse(ToHTTPS(rawURL))
+	if err != nil {
+		return requiresPlayFileID(fallbackVid)
+	}
+	q := u.Query()
+	if strings.TrimSpace(q.Get("file_id")) != "" {
+		return false
+	}
+	vid := strings.TrimSpace(q.Get("video_id"))
+	if vid == "" {
+		vid = fallbackVid
+	}
+	return requiresPlayFileID(vid)
+}
+
+func filterPlayableURLs(candidates []string, fallbackVid string) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" || isUnplayablePlayURL(c, fallbackVid) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // tryResolveOriginalRedirect requests the original play endpoint and follows up to 3 3xx hops without downloading
 // video streams. Unlike the legacy PHP/Workers bug, it returns ("", false) when no 3xx redirect actually happened,
 // preventing unverified fallback URLs from overwriting valid bit_rate CDN streams with a false "original" label.
 func (p *Parser) tryResolveOriginalRedirect(ctx context.Context, vid, ratio string) (string, bool) {
+	if requiresPlayFileID(vid) {
+		return "", false
+	}
 	startURL := buildOriginalPlayURL(p.originalPlayEndpoint, vid, ratio)
+	return p.tryResolveRedirectURL(ctx, startURL)
+}
+
+// tryResolveRedirectURL follows up to 3 3xx hops from a play dispatcher URL without downloading media bodies,
+// returning ("", false) if no 3xx redirect to a media host occurred.
+func (p *Parser) tryResolveRedirectURL(ctx context.Context, startURL string) (string, bool) {
+	startURL = strings.TrimSpace(startURL)
 	if startURL == "" {
 		return "", false
 	}
@@ -1286,11 +1645,11 @@ func (p *Parser) tryResolveOriginalRedirect(ctx context.Context, vid, ratio stri
 		}
 		current = next
 		redirected = true
-		// Stop immediately once redirected away from the snssdk play dispatcher onto a CDN media stream,
+		// Stop immediately once redirected away from the play dispatcher onto a CDN media stream,
 		// avoiding an unnecessary extra GET against the large MP4 video stream.
 		if u, parseErr := url.Parse(current); parseErr == nil {
 			h := strings.ToLower(u.Hostname())
-			if !strings.HasSuffix(h, "snssdk.com") && !strings.Contains(u.Path, "/aweme/v1/play") {
+			if !strings.HasSuffix(h, "snssdk.com") && !strings.Contains(strings.ToLower(u.Path), "/aweme/v1/play") {
 				break
 			}
 		}

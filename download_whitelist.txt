@@ -3,6 +3,8 @@ https://ali-ky.video.yximgs.com
 https://alimov2.a.kwimgs.com
 https://alimov2.a.yximgs.com
 https://apd-vlive.apdcdn.tc.qq.com
+https://api-play.amemv.com
+https://api.amemv.com
 https://api.bugpk.com
 https://api.zhuceka.cn
 https://apk.dewu.com
@@ -31,6 +33,8 @@ https://cn-zjjh-ct-04-05.bilivideo.com
 https://cn-zjjh-ct-04-06.bilivideo.com
 https://content.cc.heytapmobi.com
 https://douyin.com
+https://douyinpic.com
+https://douyinvod.com
 https://everphoto-media.jianying.com
 https://f.us.sinaimg.cn
 https://f.video.weibocdn.com
@@ -41,6 +45,7 @@ https://gg.xzgtool.com
 https://gw.alipayobjects.com
 https://hwmov.a.kwimgs.com
 https://hwmov.a.yximgs.com
+https://idouyinvod.com
 https://image-cdn.poizon.com
 https://img.alicdn.com
 https://jsmov2.a.yximgs.com
@@ -53,15 +58,18 @@ https://p1.a.yximgs.com
 https://p11-dreamina-sign.byteimg.com
 https://p11-flow-imagex-sign.byteimg.com
 https://p11-sign.douyinpic.com
+https://p11.douyinpic.com
 https://p2.a.yximgs.com
 https://p23.a.yximgs.com
 https://p26-dreamina-sign.byteimg.com
 https://p26-flow-imagex-sign.byteimg.com
 https://p26-sign.douyinpic.com
+https://p26.douyinpic.com
 https://p3-flow-imagex-sign.byteimg.com
 https://p3-pc-sign.douyinpic.com
 https://p3-sign.douyinpic.com
 https://p3.a.yximgs.com
+https://p3.douyinpic.com
 https://p4.a.yximgs.com
 https://p5-ex-gddgtc-sign.douyinpic.com
 https://p5.a.yximgs.com
@@ -130,6 +138,7 @@ https://v11-coldf.douyinvod.com
 https://v11-colds.douyinvod.com
 https://v11-default.365yg.com
 https://v11-luna.douyinvod.com
+https://v11-qingtao.douyinvod.com
 https://v11-vdl.doubao.com
 https://v11-weba.douyinvod.com
 https://v11-x.douyinvod.com
@@ -157,6 +166,7 @@ https://v26-dreamina-de.jianying.com
 https://v26-dy.ixigua.com
 https://v26-kefu.douyinvod.com
 https://v26-luna.douyinvod.com
+https://v26-qingtao.douyinvod.com
 https://v26-reading.douyin.com
 https://v26-vdl.doubao.com
 https://v26-videoweb.doubao.com
@@ -196,6 +206,7 @@ https://v3-dy.ixigua.com
 https://v3-kefu.douyinvod.com
 https://v3-luna.douyinvod.com
 https://v3-ppx.ixigua.com
+https://v3-qingtao.douyinvod.com
 https://v3-reading.douyin.com
 https://v3-v2-mps-cdn.douyinvod.com
 https://v3-vdl.doubao.com
@@ -269,6 +280,7 @@ https://v5-wha.douyinvod.com
 https://v5-zjjxtc-cold.douyinvod.com
 https://v5.douyinvod.com
 https://v6-artist.vlabvod.com
+https://v6-chd.douyinvod.com
 https://v6-cold-nxyd.douyinvod.com
 https://v6-daily-a.douyinvod.com
 https://v6-daily-colda.douyinvod.com
@@ -277,6 +289,7 @@ https://v6-default.douyin.com
 https://v6-default.ixigua.com
 https://v6-dy.ixigua.com
 https://v6-kefu.douyinvod.com
+https://v6-qingtao.douyinvod.com
 https://v6-web.toutiaovod.com
 https://v6-x.douyinvod.com
 https://v6.douyinvod.com
@@ -293,6 +306,7 @@ https://v9-default.ixigua.com
 https://v9-dy.ixigua.com
 https://v9-jianying.vlabvod.com
 https://v9-kefu.douyinvod.com
+https://v9-qingtao.douyinvod.com
 https://v9-v2-mps-cdn.douyinvod.com
 https://v9-videoweb.doubao.com
 https://v9-web.toutiaovod.com

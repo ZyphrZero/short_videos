@@ -572,3 +572,229 @@ func TestEnsureVideoMimeType(t *testing.T) {
 		t.Errorf("should not modify existing mime_type: %q", got)
 	}
 }
+
+func TestParseCommercialQingtaoVideo_Skips404OrigProbeAndPrefersDirectCDN(t *testing.T) {
+	const awemeID = "7709223194523094322"
+	const commVid = "v28033gi0000dbuajbfog65jrl2usdu0"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "v.douyin.com" && r.URL.Path == "/DwdzWl9Ovt8/":
+			w.Header().Set("Location", "https://www.iesdouyin.com/share/video/"+awemeID+"/?region=CN&from=web_code_link")
+			w.WriteHeader(http.StatusFound)
+
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			// Intentionally puts a file_id-less 404 stub first, a file_id dispatcher second, and direct qingtao CDNs after
+			// to verify both dead-stub filtering and direct-CDN prioritization over play dispatchers.
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7709223194523094322",
+					"group_id": "7706026106427542838",
+					"ad_aweme_source": 1,
+					"desc": "kookei香薰香味笔月季白梅唐松草高颜值中性笔按动刷题笔黑0.5",
+					"create_time": 1794943405,
+					"statistics": {"play_count": 80, "digg_count": 0},
+					"video": {
+						"duration": 26982,
+						"width": 720,
+						"height": 1280,
+						"play_addr": {
+							"uri": "v28033gi0000dbuajbfog65jrl2usdu0",
+							"url_list": [
+								"https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&ratio=720p&line=0"
+							]
+						},
+						"bit_rate": [
+							{
+								"gear_name": "normal_720_0",
+								"bit_rate": 2560426,
+								"is_h265": 0,
+								"format": "mp4",
+								"play_addr": {
+									"uri": "v28033gi0000dbuajbfog65jrl2usdu0",
+									"width": 720,
+									"height": 1280,
+									"data_size": 8635680,
+									"url_list": [
+										"https://aweme.snssdk.com/aweme/v1/play/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&ratio=720p&line=0",
+										"https://api-play.amemv.com/aweme/v1/play/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&line=0&file_id=0ee457036ccb44858641bced9fc0b554&sign=f0765c&is_play_url=1",
+										"https://v6-qingtao.douyinvod.com/5ba6f6/6b268/video/tos/cn/tos-cn-ve-51-ce/stream.mp4?a=392139&mime_type=video_mp4",
+										"https://v9-qingtao.douyinvod.com/b932e6/6b268/video/tos/cn/tos-cn-ve-51-ce/stream.mp4?a=392139&mime_type=video_mp4"
+									]
+								}
+							}
+						]
+					}
+				}
+			}`))
+
+		case origHost == "aweme.snssdk.com" && r.URL.Path == "/aweme/v1/play/":
+			t.Fatalf("must skip guaranteed-404 unparameterized /aweme/v1/play/ probe for commercial vid %s", commVid)
+
+		default:
+			t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+		}
+	})
+
+	// 1. Test noisy share copywriting containing WzT:/ and a@a.nd
+	shareCopy := "6.41 :2pm WzT:/ 08/13 a@a.nd kookei香薰香味笔月季白梅唐松草高颜值中性笔按动刷题笔黑0.5  https://v.douyin.com/DwdzWl9Ovt8/ 复制此链接，打开Dou音搜索，直接观看视频！"
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{RawText: shareCopy})
+	if err != nil {
+		t.Fatalf("commercial share copy Parse failed: %v", err)
+	}
+	wantMain := "https://v6-qingtao.douyinvod.com/5ba6f6/6b268/video/tos/cn/tos-cn-ve-51-ce/stream.mp4?a=392139&mime_type=video_mp4"
+	if res.Media.URL != wantMain {
+		t.Errorf("expected direct v6-qingtao CDN URL, got %q", res.Media.URL)
+	}
+	if res.Media.Quality != "720p" || res.Media.Size != 8635680 || res.Media.SizeLabel != "8.24MB" {
+		t.Errorf("unexpected quality/size: quality=%q size=%d label=%q", res.Media.Quality, res.Media.Size, res.Media.SizeLabel)
+	}
+	for _, b := range res.Media.VideoBackup {
+		if strings.Contains(b.URL, "/aweme/v1/play") && !strings.Contains(b.URL, "file_id=") {
+			t.Errorf("file_id-less 404 play stub leaked into video_backup: %s", b.URL)
+		}
+	}
+	if len(res.Media.VideoBackup) != 2 {
+		t.Errorf("expected 2 playable backups (file_id dispatcher + v9-qingtao mirror), got %d: %+v", len(res.Media.VideoBackup), res.Media.VideoBackup)
+	}
+
+	// 2. Test qingtao.douyin.com share URL fast-path extraction without extra redirect hop
+	resQingtao, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://qingtao.douyin.com/video/" + awemeID + "?app=yumme&utm_source=copy_link",
+	})
+	if err != nil || resQingtao.Media.URL != wantMain {
+		t.Fatalf("qingtao.douyin.com Parse failed: err=%v url=%v", err, resQingtao)
+	}
+}
+
+func TestParseCommercialVideo_SSRBrokenStubRecoversViaBackupDetailMirror(t *testing.T) {
+	const awemeID = "7709223194523094322"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			// Simulate primary detail endpoint outage
+			w.WriteHeader(http.StatusBadGateway)
+
+		case origHost == "www.iesdouyin.com":
+			// Real-world SSR behavior for commercial video: bit_rate is null and play_addr only has a file_id-less 404 playwm stub
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><body><script>
+window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"aweme_id":"7709223194523094322","desc":"SSR商业视频残缺桩","video":{"duration":26982,"width":720,"height":1280,"bit_rate":null,"play_addr":{"uri":"v28033gi0000dbuajbfog65jrl2usdu0","url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&ratio=720p&line=0"]}}}]}}}};
+</script></body></html>`))
+
+		case origHost == "aweme.snssdk.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			// Backup detail mirror succeeds and exposes video_model streams (even when bit_rate is omitted)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7709223194523094322",
+					"desc": "镜像恢复成功",
+					"video": {
+						"duration": 26982,
+						"width": 720,
+						"height": 1280,
+						"play_addr": {"uri": "v28033gi0000dbuajbfog65jrl2usdu0"},
+						"video_model": "{\"video_list\":[{\"main_url\":\"https://v6-qingtao.douyinvod.com/recovered_720.mp4?mime_type=video_mp4\",\"backup_url\":\"https://v26-qingtao.douyinvod.com/recovered_720_bak.mp4?mime_type=video_mp4\",\"video_meta\":{\"definition\":\"720p\",\"quality\":\"normal\",\"vtype\":\"mp4\",\"vwidth\":720,\"vheight\":1280,\"bitrate\":2560426,\"codec_type\":\"h264\",\"size\":8635680}},{\"main_url\":\"https://v6-qingtao.douyinvod.com/recovered_540.mp4?mime_type=video_mp4\",\"video_meta\":{\"definition\":\"540p\",\"quality\":\"low\",\"vtype\":\"mp4\",\"vwidth\":576,\"vheight\":1024,\"bitrate\":1694635,\"codec_type\":\"h264\",\"size\":5715582}}]}"
+					}
+				}
+			}`))
+
+		default:
+			t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+		}
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/video/" + awemeID,
+	})
+	if err != nil {
+		t.Fatalf("expected recovery via backup detail mirror, got err: %v", err)
+	}
+	if res.Media.URL != "https://v6-qingtao.douyinvod.com/recovered_720.mp4?mime_type=video_mp4" {
+		t.Errorf("unexpected recovered URL: %s", res.Media.URL)
+	}
+	if res.Media.Quality != "720p" || res.Media.Size != 8635680 || len(res.Media.VideoBackup) != 2 {
+		t.Errorf("unexpected recovered media metadata: quality=%q size=%d backups=%d",
+			res.Media.Quality, res.Media.Size, len(res.Media.VideoBackup))
+	}
+}
+
+func TestParseCommercialVideo_BrokenPlayStubNeverReturnsDead200AndFileIDResolves(t *testing.T) {
+	t.Run("all_channels_only_have_404_play_stub_returns_404", func(t *testing.T) {
+		const awemeID = "7709223194523094322"
+		parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get("X-Original-Host")
+			if origHost == "www.iesdouyin.com" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<!doctype html><html><body><script>
+window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{"aweme_id":"7709223194523094322","desc":"仅剩残缺SSR","video":{"duration":26982,"play_addr":{"uri":"v28033gi0000dbuajbfog65jrl2usdu0","url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&ratio=720p&line=0"]}}}]}}}};
+</script></body></html>`))
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		})
+
+		_, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: awemeID})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeNotFound {
+			t.Fatalf("expected 404 NotFound instead of fake 200 with dead URL, got: %v", err)
+		}
+	})
+
+	t.Run("dispatcher_with_file_id_resolves_302_to_direct_cdn", func(t *testing.T) {
+		const awemeID = "7709223194523094323"
+		parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get("X-Original-Host")
+			switch {
+			case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"status_code": 0,
+					"aweme_detail": {
+						"aweme_id": "7709223194523094323",
+						"desc": "仅含带file_id的play网关地址",
+						"video": {
+							"duration": 10000,
+							"play_addr": {"uri": "v28033gi0000dbuajbfog65jrl2usdu0"},
+							"bit_rate": [{
+								"gear_name": "normal_720_0",
+								"bit_rate": 2500000,
+								"play_addr": {
+									"width": 720,
+									"height": 1280,
+									"data_size": 4194304,
+									"url_list": [
+										"https://api-play.amemv.com/aweme/v1/play/?video_id=v28033gi0000dbuajbfog65jrl2usdu0&line=0&file_id=0ee457036ccb44858641bced9fc0b554&is_play_url=1"
+									]
+								}
+							}]
+						}
+					}
+				}`))
+			case origHost == "api-play.amemv.com" && r.URL.Path == "/aweme/v1/play/":
+				if r.URL.Query().Get("file_id") == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Location", "https://v11-chd.douyinvod.com/resolved/commercial.mp4?a=1128")
+				w.WriteHeader(http.StatusFound)
+			default:
+				t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+			}
+		})
+
+		res, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: awemeID})
+		if err != nil {
+			t.Fatalf("expected file_id dispatcher to resolve cleanly, got: %v", err)
+		}
+		if res.Media.URL != "https://v11-chd.douyinvod.com/resolved/commercial.mp4?a=1128&mime_type=video_mp4" {
+			t.Errorf("unexpected resolved CDN URL: %s", res.Media.URL)
+		}
+	})
+}

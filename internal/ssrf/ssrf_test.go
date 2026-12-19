@@ -175,11 +175,35 @@ func TestLoadDownloadWhitelistTxt(t *testing.T) {
 	if !al.Allows("v26-web.douyinvod.com") {
 		t.Error("expected v26-web.douyinvod.com to be allowed")
 	}
+	// Commercial / Qingtao CDN hosts, play gateways, and dynamic IPv6 load-balancer redirect hosts
+	for _, host := range []string{
+		"v6-qingtao.douyinvod.com",
+		"v9-qingtao.douyinvod.com",
+		"v11-qingtao.douyinvod.com",
+		"v26-qingtao.douyinvod.com",
+		"v5-se2-yz-chd.douyinvod.com",
+		"240e-f7-a060-210-1-0-0-f9-neabd457.free-lbv6.idouyinvod.com",
+		"api-play.amemv.com",
+		"api.amemv.com",
+		"p3.douyinpic.com",
+		"p11.douyinpic.com",
+		"p26.douyinpic.com",
+	} {
+		if !al.Allows(host) {
+			t.Errorf("expected commercial/CDN host %q to be allowed by download_whitelist.txt", host)
+		}
+	}
 	// https://douyin.com is a 2-label root in download_whitelist.txt, so subdomains should match too
 	if !al.Allows("www.douyin.com") {
 		t.Error("expected www.douyin.com to be allowed")
 	}
-	if al.Allows("evil-attacker.example.org") {
-		t.Error("expected evil-attacker.example.org to be rejected")
+	for _, bad := range []string{
+		"evil-attacker.example.org",
+		"douyinvod.com.evil.org",
+		"fake-idouyinvod.com",
+	} {
+		if al.Allows(bad) {
+			t.Errorf("expected %q to be rejected", bad)
+		}
 	}
 }
