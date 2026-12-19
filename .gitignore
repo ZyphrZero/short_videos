@@ -1,9 +1,7 @@
 .idea/
 .workbuddy/
 *.iml
-
-# 本地赞助明细（不进 Git）
-赞助名单-明细.md
+.codegraph/
 
 # Go 编译与测试产物
 /shortvideos
