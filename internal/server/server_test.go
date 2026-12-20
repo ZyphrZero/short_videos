@@ -1353,6 +1353,149 @@ func TestRecoverUnencodedQueryURL_ShareTextPlusAndParamBoundaries(t *testing.T) 
 	}
 }
 
+func TestRecoverUnencodedQueryURL_XiaohongshuTypeShareIDAndNoIDPollution(t *testing.T) {
+	const wantXHSURL = "https://www.xiaohongshu.com/explore/6adec6ab000000000d03ab64?app_platform=ios&type=normal&share_id=123&xsec_token=AB123+&xsec_source=app_share"
+
+	cases := []struct {
+		name      string
+		rawQuery  string
+		wantURL   string
+		wantID    string
+		wantInc   string
+		wantShare string
+	}{
+		{
+			name:     "xhs_full_unencoded_with_type_share_id_plus_and_include_comments",
+			rawQuery: "url=" + wantXHSURL + "&include_comments=0",
+			wantURL:  wantXHSURL,
+			wantID:   "",
+			wantInc:  "0",
+		},
+		{
+			name:     "xhs_unencoded_only_type_and_share_id_no_xsec_token",
+			rawQuery: "url=https://www.xiaohongshu.com/explore/6adec6ab000000000d03ab64?app_platform=ios&type=normal&share_id=123",
+			wantURL:  "https://www.xiaohongshu.com/explore/6adec6ab000000000d03ab64?app_platform=ios&type=normal&share_id=123",
+			wantID:   "",
+		},
+		{
+			name:     "xhs_unencoded_with_preceding_outer_param_and_trailing_include_comments",
+			rawQuery: "resolve_red_id=1&URL=" + wantXHSURL + "&INCLUDE_COMMENTS=1",
+			wantURL:  wantXHSURL,
+			wantID:   "",
+			wantInc:  "1",
+		},
+		{
+			name:     "doubao_unencoded_url_with_inner_share_id",
+			rawQuery: "url=https://www.doubao.com/video-sharing?foo=1&share_id=57216634472798210&video_id=v0269cg10004&mode=video",
+			wantURL:  "https://www.doubao.com/video-sharing?foo=1&share_id=57216634472798210&video_id=v0269cg10004",
+			wantID:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recoverUnencodedQueryURL(tc.rawQuery); got != tc.wantURL {
+				t.Fatalf("recoverUnencodedQueryURL(%q) = %q, want %q", tc.rawQuery, got, tc.wantURL)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/parse", nil)
+			req.URL.RawQuery = tc.rawQuery
+			parsed, err := decodeParseRequest(req)
+			if err != nil {
+				t.Fatalf("decodeParseRequest failed: %v", err)
+			}
+			if parsed.URL != tc.wantURL {
+				t.Fatalf("parsed.URL = %q, want %q", parsed.URL, tc.wantURL)
+			}
+			if parsed.ID != tc.wantID {
+				t.Fatalf("parsed.ID = %q, want %q (inner share_id must not pollute req.ID)", parsed.ID, tc.wantID)
+			}
+			if got := parsed.Param("share_id", ""); got != tc.wantShare {
+				t.Fatalf("parsed.Param(share_id) = %q, want %q", got, tc.wantShare)
+			}
+			if got := parsed.Param("type", ""); got != "" {
+				t.Fatalf("inner type leaked into parsed.Params: %q", got)
+			}
+			if got := parsed.Param("include_comments", ""); got != tc.wantInc {
+				t.Fatalf("parsed.Param(include_comments) = %q, want %q", got, tc.wantInc)
+			}
+		})
+	}
+
+	// End-to-end HTTP GET /api/v1/parse with unencoded Xiaohongshu canonical URL + bare Doubao GET ?share_id=...
+	var (
+		capturedXHSURL string
+		capturedXHSID  string
+		capturedXHSInc string
+		capturedDBID   string
+		capturedDBSID  string
+	)
+	reg := registry.New()
+	reg.MustRegister(
+		&mockPlatform{
+			name:    "xiaohongshu",
+			domains: []string{"xiaohongshu.com", "rednote.com", "xhslink.com"},
+			fn: func(_ context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				capturedXHSURL = req.URL
+				capturedXHSID = req.ID
+				capturedXHSInc = req.Param("include_comments", "")
+				md := contract.NewMediaData()
+				md.Title = "xhs_ok"
+				md.URL = "https://sns-img-bd.xhscdn.com/ok.jpg"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+		&mockPlatform{
+			name:    "doubao",
+			domains: []string{"doubao.com"},
+			fn: func(_ context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				capturedDBID = req.ID
+				capturedDBSID = req.Param("share_id", "")
+				md := contract.NewMediaData()
+				md.Title = "doubao_ok"
+				md.URL = "https://aka.doubaocdn.com/ok.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+	)
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	xhsReq := httptest.NewRequest(http.MethodGet, "/api/v1/parse", nil)
+	xhsReq.URL.RawQuery = "url=" + wantXHSURL + "&include_comments=0"
+	xhsRec := httptest.NewRecorder()
+	h.ServeHTTP(xhsRec, xhsReq)
+	if xhsRec.Code != http.StatusOK || !strings.Contains(xhsRec.Body.String(), `"code":200`) {
+		t.Fatalf("GET /api/v1/parse unencoded XHS URL failed: %d %s", xhsRec.Code, xhsRec.Body.String())
+	}
+	if capturedXHSURL != wantXHSURL {
+		t.Fatalf("handler received req.URL = %q, want %q", capturedXHSURL, wantXHSURL)
+	}
+	if capturedXHSID != "" {
+		t.Fatalf("handler received polluted req.ID = %q, want empty", capturedXHSID)
+	}
+	if capturedXHSInc != "0" {
+		t.Fatalf("handler received include_comments = %q, want \"0\"", capturedXHSInc)
+	}
+
+	// Bare GET /api/doubao/api.php?share_id=... (without url=) must continue working cleanly.
+	dbReq := httptest.NewRequest(http.MethodGet, "/api/doubao/api.php?share_id=a27174e7c9908", nil)
+	dbRec := httptest.NewRecorder()
+	h.ServeHTTP(dbRec, dbReq)
+	if dbRec.Code != http.StatusOK || !strings.Contains(dbRec.Body.String(), `"code":200`) {
+		t.Fatalf("GET /api/doubao/api.php?share_id=... failed: %d %s", dbRec.Code, dbRec.Body.String())
+	}
+	if capturedDBID != "a27174e7c9908" || capturedDBSID != "a27174e7c9908" {
+		t.Fatalf("bare doubao share_id mismatch: req.ID=%q share_id=%q", capturedDBID, capturedDBSID)
+	}
+}
+
 func TestDefaultRegistryDouyinHomeSharesQRSessionStoreAndLogout(t *testing.T) {
 	const secUID = "MS4wLjABAAAA_shared_qr_store_1"
 	t.Setenv("DOUYIN_COOKIE", "")

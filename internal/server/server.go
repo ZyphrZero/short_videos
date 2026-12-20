@@ -459,12 +459,22 @@ func decodeParseRequestWithLimit(r *http.Request, maxBodyLimit int64) (*registry
 	}
 
 	// Preserve unencoded `&` inside GET `?url=...` (including raw share text containing `&`)
-	// while stopping before known outer API params.
+	// while stopping before known outer API params. Rebuild `params` from only the outer query
+	// segments outside the recovered `url=` slice so inner URL params (such as Xiaohongshu's
+	// `&share_id=` or `&type=`) never pollute `params` or `req.ID`.
 	if rawQ := r.URL.RawQuery; rawQ != "" && strings.Contains(rawQ, "&") && strings.Contains(strings.ToLower(rawQ), "url=") {
-		if unencoded := recoverUnencodedQueryURL(rawQ); unencoded != "" {
-			if len(unencoded) > len(params["url"]) {
-				params["url"] = unencoded
+		if unencoded, outerQuery, ok := recoverUnencodedQueryURLWithOuter(rawQ); ok && len(unencoded) > len(params["url"]) {
+			rebuilt := make(map[string]string)
+			if outerQuery != "" {
+				vals, _ := url.ParseQuery(outerQuery)
+				for k, list := range vals {
+					if len(list) > 0 {
+						rebuilt[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(list[0])
+					}
+				}
 			}
+			rebuilt["url"] = unencoded
+			params = rebuilt
 		}
 	}
 
@@ -1159,13 +1169,13 @@ func parseBoolFlag(raw string) bool {
 }
 
 var knownOuterParamKeys = map[string]bool{
-	"url": true, "text": true, "id": true, "ids": true, "share_id": true, "aweme_id": true, "item_id": true,
+	"url": true, "text": true, "id": true, "ids": true, "aweme_id": true, "item_id": true,
 	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
 	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
 	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true, "comments_data": true,
 	"codec": true, "image_format": true, "include_comments": true, "comment_max_pages": true,
 	"comment_all": true, "paginate_comments": true, "resolve_red_id": true, "probe_size": true,
-	"mode": true, "type": true, "key": true,
+	"mode": true, "key": true,
 }
 
 func isAuthPath(p string) bool {
@@ -1173,28 +1183,33 @@ func isAuthPath(p string) bool {
 	return cleaned == "/api/v1/auth" || strings.HasPrefix(cleaned, "/api/v1/auth/")
 }
 
-func findQueryParamValueStart(rawQuery, key string) int {
+func findQueryParamBounds(rawQuery, key string) (keyStart, valStart int) {
 	lower := strings.ToLower(rawQuery)
 	needle := strings.ToLower(key) + "="
 	offset := 0
 	for offset <= len(lower) {
 		idx := strings.Index(lower[offset:], needle)
 		if idx < 0 {
-			return -1
+			return -1, -1
 		}
 		abs := offset + idx
 		if abs == 0 || lower[abs-1] == '&' {
-			return abs + len(needle)
+			return abs, abs + len(needle)
 		}
 		offset = abs + 1
 	}
-	return -1
+	return -1, -1
 }
 
 func recoverUnencodedQueryURL(rawQuery string) string {
-	valStart := findQueryParamValueStart(rawQuery, "url")
+	recovered, _, _ := recoverUnencodedQueryURLWithOuter(rawQuery)
+	return recovered
+}
+
+func recoverUnencodedQueryURLWithOuter(rawQuery string) (recovered, outerQuery string, ok bool) {
+	keyStart, valStart := findQueryParamBounds(rawQuery, "url")
 	if valStart < 0 {
-		return ""
+		return "", "", false
 	}
 	tail := rawQuery[valStart:]
 
@@ -1226,12 +1241,12 @@ func recoverUnencodedQueryURL(rawQuery string) string {
 	}
 
 	if !strings.Contains(tail, "&") {
-		return ""
+		return "", "", false
 	}
 	// If the value is percent-encoded (`https%3A%2F%2F`), standard query parsing already isolated it accurately.
 	lowerTail := strings.ToLower(tail)
 	if !strings.Contains(lowerTail, "http://") && !strings.Contains(lowerTail, "https://") {
-		return ""
+		return "", "", false
 	}
 
 	// Only recover if the unencoded `&` created unknown query keys belonging to the inner URL or share text.
@@ -1245,11 +1260,27 @@ func recoverUnencodedQueryURL(rawQuery string) string {
 			}
 		}
 		if !hasUnknown {
-			return ""
+			return "", "", false
 		}
 	}
 
-	return strings.TrimSpace(unescapePercentOnly(tail))
+	valEnd := valStart + len(tail)
+	prefix := strings.TrimRight(rawQuery[:keyStart], "&")
+	suffix := strings.TrimLeft(rawQuery[valEnd:], "&")
+	switch {
+	case prefix != "" && suffix != "":
+		outerQuery = prefix + "&" + suffix
+	case prefix != "":
+		outerQuery = prefix
+	default:
+		outerQuery = suffix
+	}
+
+	recovered = strings.TrimSpace(unescapePercentOnly(tail))
+	if recovered == "" {
+		return "", "", false
+	}
+	return recovered, outerQuery, true
 }
 
 func unescapePercentOnly(s string) string {
