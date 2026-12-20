@@ -89,6 +89,14 @@ func (s *Server) handleAuthQRCodeCreate(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 POST 请求"))
 		return
 	}
+	if s.qrCreateLimiter != nil {
+		clientIP := extractClientIP(r, s.cfg.TrustProxyHeaders)
+		if !s.qrCreateLimiter.Allow(clientIP, time.Now()) {
+			w.Header().Set("Retry-After", "5")
+			writeJSON(w, http.StatusOK, contract.Fail(contract.CodeTooManyRequests, "二维码创建请求过于频繁，请稍后重试"))
+			return
+		}
+	}
 	provider, err := s.resolveQRAuthProvider(r.PathValue("platform"))
 	if err != nil {
 		writeJSON(w, http.StatusOK, contract.FromError(err))
@@ -144,6 +152,10 @@ func (s *Server) handleAuthQRCodeStatus(w http.ResponseWriter, r *http.Request) 
 	msg := "状态查询成功"
 	if xhsRes, ok := res.(*xiaohongshu.QRCodeStatusResult); ok && xhsRes != nil && strings.TrimSpace(xhsRes.Message) != "" {
 		msg = xhsRes.Message
+	} else if sm, ok := res.(interface{ StatusMessage() string }); ok && sm != nil {
+		if m := strings.TrimSpace(sm.StatusMessage()); m != "" {
+			msg = m
+		}
 	}
 	writeJSON(w, http.StatusOK, contract.OK(res, msg))
 }

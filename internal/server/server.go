@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -25,9 +27,13 @@ import (
 )
 
 const (
-	maxBatchParseItems    = 10
-	maxBatchExtractItems  = 50
-	batchParseConcurrency = 3
+	maxBatchParseItems         = 10
+	maxBatchExtractItems       = 50
+	batchParseConcurrency      = 3
+	minCommentParseTimeout     = 60 * time.Second
+	minExpandableTimeout       = 15 * time.Second
+	authQRCreateRateLimitRPS   = 0.2
+	authQRCreateRateLimitBurst = 3
 )
 
 // LegacyRoute maps a legacy PHP/Python endpoint path to a registered canonical platform name and optional sub-mode.
@@ -71,12 +77,13 @@ type Dependencies struct {
 
 // Server wraps the HTTP mux and middleware chain.
 type Server struct {
-	cfg     Config
-	reg     *registry.Registry
-	proxy   *proxy.Handler
-	logger  *slog.Logger
-	limiter *RateLimiter
-	handler http.Handler
+	cfg             Config
+	reg             *registry.Registry
+	proxy           *proxy.Handler
+	logger          *slog.Logger
+	limiter         *RateLimiter
+	qrCreateLimiter *RateLimiter
+	handler         http.Handler
 }
 
 // New constructs an HTTP Server mounting both modern `/api/v1/*` routes and 100% compatible legacy aliases.
@@ -124,12 +131,18 @@ func New(deps Dependencies) (*Server, error) {
 		})
 	}
 
+	var qrCreateLimiter *RateLimiter
+	if cfg.RateLimitRPS > 0 {
+		qrCreateLimiter = NewRateLimiter(authQRCreateRateLimitRPS, authQRCreateRateLimitBurst)
+	}
+
 	s := &Server{
-		cfg:     cfg,
-		reg:     reg,
-		proxy:   proxyHandler,
-		logger:  logger,
-		limiter: NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
+		cfg:             cfg,
+		reg:             reg,
+		proxy:           proxyHandler,
+		logger:          logger,
+		limiter:         NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
+		qrCreateLimiter: qrCreateLimiter,
 	}
 	s.handler = s.withMiddlewares(s.buildMux())
 	return s, nil
@@ -242,6 +255,19 @@ func (s *Server) maxBodyBytes() int64 {
 	return DefaultMaxParseBodyBytes
 }
 
+func (s *Server) effectiveParseTimeout(req *registry.ParseRequest) time.Duration {
+	timeout := 25 * time.Second
+	if s != nil && s.cfg.ParseTimeout > 0 {
+		timeout = s.cfg.ParseTimeout
+	}
+	if req != nil && parseBoolFlag(req.Param("include_comments", "")) && strings.TrimSpace(req.Param("comments_data", "")) == "" {
+		if timeout >= minExpandableTimeout && timeout < minCommentParseTimeout {
+			return minCommentParseTimeout
+		}
+	}
+	return timeout
+}
+
 func (s *Server) handleAutoParse(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 POST 请求"))
@@ -253,7 +279,7 @@ func (s *Server) handleAutoParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.ParseTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeout(parseReq))
 	defer cancel()
 
 	res, err := s.reg.ParseAuto(ctx, parseReq)
@@ -287,7 +313,7 @@ func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform,
 		parseReq.Mode = defaultMode
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.ParseTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeout(parseReq))
 	defer cancel()
 
 	res, err := s.reg.ParsePlatform(ctx, platform, parseReq)
@@ -353,13 +379,27 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			)
 		}()
 
-		// 2. Universal CORS headers & OPTIONS -> 204 No Content preflight
-		rec.Header().Set("Access-Control-Allow-Origin", "*")
-		rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
-		rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
-		if r.Method == http.MethodOptions {
-			rec.WriteHeader(http.StatusNoContent)
-			return
+		// 2. CORS headers & Auth cross-site guard
+		if isAuthPath(r.URL.Path) && s.cfg.APIKey == "" {
+			// Without API_KEY, do not emit wildcard CORS on /api/v1/auth/* and reject cross-site
+			// browser requests (e.g. malicious webpage <img src=".../qrcode/create"> GET DoS or XHR reads).
+			setNoStoreHeaders(rec)
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeJSON(rec, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站访问认证接口，请同源调用或配置 API_KEY"))
+				return
+			}
+			if r.Method == http.MethodOptions {
+				rec.WriteHeader(http.StatusNoContent)
+				return
+			}
+		} else {
+			rec.Header().Set("Access-Control-Allow-Origin", "*")
+			rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+			rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
+			if r.Method == http.MethodOptions {
+				rec.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 
 		// Health probe bypasses rate limiting and API key authentication
@@ -418,10 +458,11 @@ func decodeParseRequestWithLimit(r *http.Request, maxBodyLimit int64) (*registry
 		}
 	}
 
-	// Preserve unencoded `&` inside GET `?url=https://...` while stopping before known outer API params.
-	if rawQ := r.URL.RawQuery; rawQ != "" && strings.Contains(rawQ, "url=") && strings.Contains(rawQ, "&") {
+	// Preserve unencoded `&` inside GET `?url=...` (including raw share text containing `&`)
+	// while stopping before known outer API params.
+	if rawQ := r.URL.RawQuery; rawQ != "" && strings.Contains(rawQ, "&") && strings.Contains(strings.ToLower(rawQ), "url=") {
 		if unencoded := recoverUnencodedQueryURL(rawQ); unencoded != "" {
-			if cur := params["url"]; cur != "" && len(unencoded) > len(cur) {
+			if len(unencoded) > len(params["url"]) {
 				params["url"] = unencoded
 			}
 		}
@@ -431,7 +472,10 @@ func decodeParseRequestWithLimit(r *http.Request, maxBodyLimit int64) (*registry
 	if r.Method == http.MethodPost && r.Body != nil {
 		body, err := httpx.ReadBodyLimit(r.Body, maxBodyLimit)
 		if err != nil {
-			return nil, contract.ErrBadRequest("请求体过大或读取失败")
+			if errors.Is(err, httpx.ErrBodyTooLarge) {
+				return nil, contract.ErrBadRequest(fmt.Sprintf("请求体超过大小限制（当前上限 %s，可通过环境变量 MAX_PARSE_BODY_BYTES 调整）", contract.FormatSize(maxBodyLimit)))
+			}
+			return nil, contract.ErrBadRequest("请求体读取失败")
 		}
 		trimmed := bytes.TrimSpace(body)
 		if len(trimmed) > 0 {
@@ -742,7 +786,7 @@ func (s *Server) handleBatchParse(w http.ResponseWriter, r *http.Request) {
 				Params:  itemParams,
 			}
 
-			itemCtx, cancel := context.WithTimeout(r.Context(), s.cfg.ParseTimeout)
+			itemCtx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeout(itemReq))
 			defer cancel()
 
 			parseRes, parseErr := s.reg.ParseAuto(itemCtx, itemReq)
@@ -863,9 +907,13 @@ func (s *Server) decodeBatchRequest(r *http.Request) (*batchParseRequest, error)
 
 	var rawTextBody string
 	if r.Body != nil {
-		body, err := httpx.ReadBodyLimit(r.Body, s.maxBodyBytes())
+		maxLimit := s.maxBodyBytes()
+		body, err := httpx.ReadBodyLimit(r.Body, maxLimit)
 		if err != nil {
-			return nil, contract.ErrBadRequest("请求体过大或读取失败")
+			if errors.Is(err, httpx.ErrBodyTooLarge) {
+				return nil, contract.ErrBadRequest(fmt.Sprintf("请求体超过大小限制（当前上限 %s，可通过环境变量 MAX_PARSE_BODY_BYTES 调整）", contract.FormatSize(maxLimit)))
+			}
+			return nil, contract.ErrBadRequest("请求体读取失败")
 		}
 		trimmed := bytes.TrimSpace(body)
 		if len(trimmed) > 0 {
@@ -962,8 +1010,8 @@ func (s *Server) decodeBatchRequest(r *http.Request) (*batchParseRequest, error)
 	// Clean control/meta keys before forwarding shared params to sub-requests
 	forwarded := make(map[string]string)
 	for _, allowedKey := range []string{
-		"codec", "image_format", "include_comments", "resolve_red_id", "probe_size",
-		"rednote_cookie", "token_supplement", "level", "qn",
+		"codec", "image_format", "include_comments", "comment_max_pages", "comment_all", "paginate_comments",
+		"resolve_red_id", "probe_size", "rednote_cookie", "token_supplement", "level", "qn",
 	} {
 		if v := strings.TrimSpace(params[allowedKey]); v != "" {
 			forwarded[allowedKey] = v
@@ -1115,23 +1163,78 @@ var knownOuterParamKeys = map[string]bool{
 	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
 	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
 	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true, "comments_data": true,
-	"codec": true, "image_format": true, "include_comments": true, "comment_max_pages": true, "resolve_red_id": true, "probe_size": true,
+	"codec": true, "image_format": true, "include_comments": true, "comment_max_pages": true,
+	"comment_all": true, "paginate_comments": true, "resolve_red_id": true, "probe_size": true,
 	"mode": true, "type": true, "key": true,
 }
 
+func isAuthPath(p string) bool {
+	cleaned := path.Clean(p)
+	return cleaned == "/api/v1/auth" || strings.HasPrefix(cleaned, "/api/v1/auth/")
+}
+
+func findQueryParamValueStart(rawQuery, key string) int {
+	lower := strings.ToLower(rawQuery)
+	needle := strings.ToLower(key) + "="
+	offset := 0
+	for offset <= len(lower) {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return -1
+		}
+		abs := offset + idx
+		if abs == 0 || lower[abs-1] == '&' {
+			return abs + len(needle)
+		}
+		offset = abs + 1
+	}
+	return -1
+}
+
 func recoverUnencodedQueryURL(rawQuery string) string {
-	idx := strings.Index(rawQuery, "url=")
-	if idx < 0 {
+	valStart := findQueryParamValueStart(rawQuery, "url")
+	if valStart < 0 {
 		return ""
 	}
-	tail := rawQuery[idx+4:]
+	tail := rawQuery[valStart:]
+
+	// Truncate case-insensitively at the earliest known outer API parameter boundary (`&<knownKey>=`),
+	// keeping truncation 100% synced with knownOuterParamKeys.
+	search := 0
+	for search < len(tail) {
+		amp := strings.IndexByte(tail[search:], '&')
+		if amp < 0 {
+			break
+		}
+		ampIdx := search + amp
+		segStart := ampIdx + 1
+		nextAmp := strings.IndexByte(tail[segStart:], '&')
+		var seg string
+		if nextAmp < 0 {
+			seg = tail[segStart:]
+		} else {
+			seg = tail[segStart : segStart+nextAmp]
+		}
+		if eq := strings.IndexByte(seg, '='); eq > 0 {
+			key := strings.ToLower(strings.TrimSpace(seg[:eq]))
+			if knownOuterParamKeys[key] {
+				tail = tail[:ampIdx]
+				break
+			}
+		}
+		search = segStart
+	}
+
+	if !strings.Contains(tail, "&") {
+		return ""
+	}
 	// If the value is percent-encoded (`https%3A%2F%2F`), standard query parsing already isolated it accurately.
 	lowerTail := strings.ToLower(tail)
-	if !strings.HasPrefix(lowerTail, "http://") && !strings.HasPrefix(lowerTail, "https://") {
+	if !strings.Contains(lowerTail, "http://") && !strings.Contains(lowerTail, "https://") {
 		return ""
 	}
 
-	// Only recover if the unencoded `&` created unknown query keys belonging to the inner URL
+	// Only recover if the unencoded `&` created unknown query keys belonging to the inner URL or share text.
 	parsedVals, err := url.ParseQuery(rawQuery)
 	if err == nil {
 		hasUnknown := false
@@ -1146,18 +1249,40 @@ func recoverUnencodedQueryURL(rawQuery string) string {
 		}
 	}
 
-	for _, marker := range []string{
-		"&key=", "&quality=", "&level=", "&qn=", "&page=", "&count=", "&cookie=", "&rednote_cookie=",
-		"&mode=", "&codec=", "&image_format=", "&include_comments=", "&comment_max_pages=", "&resolve_red_id=", "&probe_size=",
-	} {
-		if mIdx := strings.Index(tail, marker); mIdx >= 0 {
-			tail = tail[:mIdx]
+	return strings.TrimSpace(unescapePercentOnly(tail))
+}
+
+func unescapePercentOnly(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	buf := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi := fromHexChar(s[i+1])
+			lo := fromHexChar(s[i+2])
+			if hi >= 0 && lo >= 0 {
+				buf = append(buf, byte((hi<<4)|lo))
+				i += 2
+				continue
+			}
 		}
+		buf = append(buf, s[i])
 	}
-	if unescaped, err := url.QueryUnescape(tail); err == nil {
-		return strings.TrimSpace(unescaped)
+	return string(buf)
+}
+
+func fromHexChar(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	default:
+		return -1
 	}
-	return strings.TrimSpace(tail)
 }
 
 func stringifyJSONScalar(v any) string {

@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// DefaultMaxParseBodyBytes is the default 1 MiB body limit for POST /api/v1/parse* endpoints
-// (accommodating client WebView pre-extracted initial_state JSON payloads).
-const DefaultMaxParseBodyBytes int64 = 1 << 20
+// DefaultMaxParseBodyBytes is the default 4 MiB body limit for POST /api/v1/parse* endpoints
+// (accommodating client WebView pre-extracted initial_state and multi-page comments_data JSON payloads).
+const DefaultMaxParseBodyBytes int64 = 4 << 20
 
 // Config holds runtime HTTP server, security, rate-limit, and proxy configuration.
 type Config struct {
@@ -26,7 +26,7 @@ type Config struct {
 	AuthTimeout time.Duration
 	// ProxyTimeout bounds single-request media streaming time (env: PROXY_TIMEOUT_SEC, default 300s).
 	ProxyTimeout time.Duration
-	// MaxParseBodyBytes caps POST body size on parse endpoints (env: MAX_PARSE_BODY_BYTES, default 1 MiB).
+	// MaxParseBodyBytes caps POST body size on parse endpoints (env: MAX_PARSE_BODY_BYTES, default 4 MiB).
 	MaxParseBodyBytes int64
 	// RateLimitRPS sets per-IP token refill rate per second; <= 0 disables rate limiting (env: RATE_LIMIT_RPS, default 30).
 	RateLimitRPS float64
@@ -44,6 +44,12 @@ type Config struct {
 	XHSBrowserBin string
 	// XHSBrowserProxy controls headless Chrome proxy mode: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: XHS_BROWSER_PROXY).
 	XHSBrowserProxy string
+	// DouyinSessionDir overrides the restricted local directory for persisted Douyin Web sessions (env: DOUYIN_SESSION_DIR).
+	DouyinSessionDir string
+	// DouyinBrowserBin overrides the local Chrome/Chromium/Edge binary path for Douyin Web QR login and comment fetching (env: DOUYIN_BROWSER_BIN).
+	DouyinBrowserBin string
+	// DouyinBrowserProxy controls headless Chrome proxy mode for Douyin: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: DOUYIN_BROWSER_PROXY).
+	DouyinBrowserProxy string
 }
 
 // ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
@@ -99,6 +105,9 @@ func ConfigFromEnv() Config {
 		XHSSessionDir:        strings.TrimSpace(os.Getenv("XHS_SESSION_DIR")),
 		XHSBrowserBin:        strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
 		XHSBrowserProxy:      strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
+		DouyinSessionDir:     strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR")),
+		DouyinBrowserBin:     strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
+		DouyinBrowserProxy:   strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
 	}
 }
 

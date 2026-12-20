@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,16 +19,26 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	logger := buildLogger()
 	slog.SetDefault(logger)
 
 	cfg := server.ConfigFromEnv()
 	httpClient := httpx.NewDefaultClient()
 	reg := server.NewDefaultRegistryWithOptions(httpClient, server.RegistryOptions{
-		EnableXHSBrowserAuth: true,
-		XHSSessionDir:        cfg.XHSSessionDir,
-		XHSBrowserBin:        cfg.XHSBrowserBin,
-		XHSBrowserProxy:      cfg.XHSBrowserProxy,
+		EnableXHSBrowserAuth:    true,
+		XHSSessionDir:           cfg.XHSSessionDir,
+		XHSBrowserBin:           cfg.XHSBrowserBin,
+		XHSBrowserProxy:         cfg.XHSBrowserProxy,
+		EnableDouyinBrowserAuth: true,
+		DouyinSessionDir:        cfg.DouyinSessionDir,
+		DouyinBrowserBin:        cfg.DouyinBrowserBin,
+		DouyinBrowserProxy:      cfg.DouyinBrowserProxy,
 	})
 
 	srv, err := server.New(server.Dependencies{
@@ -36,18 +47,25 @@ func main() {
 		Logger:   logger,
 	})
 	if err != nil {
+		_ = reg.Close()
 		logger.Error("failed to initialize server", slog.Any("error", err))
-		os.Exit(1)
+		return err
 	}
 	defer func() {
-		_ = srv.Close()
+		if closeErr := srv.Close(); closeErr != nil {
+			logger.Warn("server resource cleanup returned error", slog.Any("error", closeErr))
+		}
 	}()
+
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -71,19 +89,22 @@ func main() {
 	case listenErr := <-errCh:
 		if listenErr != nil {
 			logger.Error("http server terminated with error", slog.Any("error", listenErr))
-			os.Exit(1)
+			return listenErr
 		}
 	case <-ctx.Done():
 		stop()
-		logger.Info("shutdown signal received, draining active requests...")
+		logger.Info("shutdown signal received, cancelling in-flight requests and draining...")
+		cancelReqs()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
+			_ = httpServer.Close()
 			logger.Error("graceful shutdown failed", slog.Any("error", shutdownErr))
-			os.Exit(1)
+			return shutdownErr
 		}
 		logger.Info("short_videos server stopped cleanly")
 	}
+	return nil
 }
 
 func buildLogger() *slog.Logger {

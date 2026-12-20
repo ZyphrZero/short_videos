@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
+	"github.com/jiuhunwl/short_videos/internal/registry"
 )
 
 type wireEnvelope struct {
@@ -627,5 +629,188 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 				t.Errorf("platform %q exposes media CDN %q", p.Name, dom)
 			}
 		}
+	}
+}
+
+type countingQRAuthParser struct {
+	mockPlatform
+	createCalls atomic.Int32
+	logoutCalls atomic.Int32
+}
+
+func (c *countingQRAuthParser) CreateAuthQRCode(_ context.Context, _ string) (any, error) {
+	c.createCalls.Add(1)
+	return map[string]any{"session_id": "dy_qr_sec_test", "status": "waiting"}, nil
+}
+
+func (c *countingQRAuthParser) GetAuthQRCodeStatus(_ context.Context, sessionID string) (any, error) {
+	return map[string]any{"session_id": sessionID, "status": "waiting"}, nil
+}
+
+func (c *countingQRAuthParser) GetAuthQRCodeImage(_ string) ([]byte, error) {
+	return []byte("\x89PNG\r\n\x1a\nmock"), nil
+}
+
+func (c *countingQRAuthParser) GetAuthSession() any {
+	return map[string]any{"logged_in": false}
+}
+
+func (c *countingQRAuthParser) LogoutAuthSession() error {
+	c.logoutCalls.Add(1)
+	return nil
+}
+
+func TestSecurityE2E_AuthCrossSiteBlockingCORSRestrictionAndQRCreateRateLimit(t *testing.T) {
+	reg := registry.New()
+	dyAuth := &countingQRAuthParser{mockPlatform: mockPlatform{name: "douyin"}}
+	reg.MustRegister(dyAuth)
+
+	// 1. No API_KEY configured + production rate limit enabled:
+	//    - No wildcard Access-Control-Allow-Origin: * on /api/v1/auth/*
+	//    - Sec-Fetch-Site: cross-site rejected with HTTP 403 + code:401 + 0 provider calls
+	//    - Dedicated per-IP rate limiter on /qrcode/create trips after burst=3 without blocking /session
+	srvNoKey, err := New(Dependencies{
+		Config: Config{
+			APIKey:         "",
+			RateLimitRPS:   30,
+			RateLimitBurst: 60,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srvNoKey.Handler()
+
+	// Normal local curl & same-origin / none / same-site requests succeed without wildcard CORS.
+	for _, sfs := range []string{"", "none", "same-origin", "same-site"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/session", nil)
+		req.RemoteAddr = "127.0.0.1:40001"
+		if sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", sfs)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code":200`) {
+			t.Fatalf("session with Sec-Fetch-Site=%q failed: HTTP %d body=%s", sfs, rec.Code, rec.Body.String())
+		}
+		if gotACAO := rec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "" {
+			t.Fatalf("expected no Access-Control-Allow-Origin header on /api/v1/auth/* without API_KEY, got %q", gotACAO)
+		}
+		if !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("expected Cache-Control: no-store on /api/v1/auth/*, got %q", rec.Header().Get("Cache-Control"))
+		}
+	}
+
+	// OPTIONS preflight on /api/v1/auth/* without API_KEY must NOT emit Access-Control-Allow-Origin: *.
+	optReq := httptest.NewRequest(http.MethodOptions, "/api/v1/auth/douyin/qrcode/create", nil)
+	optRec := httptest.NewRecorder()
+	h.ServeHTTP(optRec, optReq)
+	if optRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("OPTIONS /api/v1/auth/* without API_KEY emitted ACAO=%q", optRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Cross-site requests (e.g. malicious website <img src=".../qrcode/create"> or fetch) MUST be blocked with 403 and 0 provider calls.
+	for _, tc := range []struct {
+		method string
+		path   string
+		sfs    string
+	}{
+		{http.MethodGet, "/api/v1/auth/douyin/qrcode/create", "cross-site"},
+		{http.MethodPost, "/api/v1/auth/douyin/qrcode/create", "Cross-Site"},
+		{http.MethodGet, "/api/v1/auth/douyin/session", "cross-site"},
+		{http.MethodPost, "/api/v1/auth/douyin/logout", "CROSS-SITE"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.RemoteAddr = "127.0.0.1:40002"
+		req.Header.Set("Sec-Fetch-Site", tc.sfs)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with Sec-Fetch-Site=%q: expected HTTP 403, got %d (body=%s)", tc.method, tc.path, tc.sfs, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":401`) || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Fatalf("%s %s cross-site body mismatch: %s", tc.method, tc.path, rec.Body.String())
+		}
+		if gotACAO := rec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "" {
+			t.Fatalf("cross-site rejection must not emit ACAO, got %q", gotACAO)
+		}
+	}
+	if dyAuth.createCalls.Load() != 0 || dyAuth.logoutCalls.Load() != 0 {
+		t.Fatalf("cross-site requests must never reach auth provider: create=%d logout=%d", dyAuth.createCalls.Load(), dyAuth.logoutCalls.Load())
+	}
+
+	// Dedicated per-IP QR-create rate limiter: first 3 succeed (burst=3), 4th returns code:429 without invoking CreateAuthQRCode.
+	const ipA = "198.51.100.42:5555"
+	for i := 1; i <= 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/qrcode/create", nil)
+		req.RemoteAddr = ipA
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if !strings.Contains(rec.Body.String(), `"code":200`) {
+			t.Fatalf("qrcode/create #%d expected 200, got %s", i, rec.Body.String())
+		}
+	}
+	req4 := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/qrcode/create", nil)
+	req4.RemoteAddr = ipA
+	rec4 := httptest.NewRecorder()
+	h.ServeHTTP(rec4, req4)
+	if !strings.Contains(rec4.Body.String(), `"code":429`) || !strings.Contains(rec4.Body.String(), `"data":[]`) {
+		t.Fatalf("qrcode/create #4 expected code:429 + data:[], got %s", rec4.Body.String())
+	}
+	if dyAuth.createCalls.Load() != 3 {
+		t.Fatalf("rate-limited qrcode/create #4 must not call provider: createCalls=%d", dyAuth.createCalls.Load())
+	}
+
+	// Same IP polling /qrcode/status and /session is NOT blocked by the QR-create limiter.
+	stReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/qrcode/status?session_id=dy_qr_sec_test", nil)
+	stReq.RemoteAddr = ipA
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if !strings.Contains(stRec.Body.String(), `"code":200`) {
+		t.Fatalf("qrcode/status on same IP must not be throttled by qrcode/create limiter: %s", stRec.Body.String())
+	}
+
+	// Another IP has its own independent QR-create bucket.
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/qrcode/create", nil)
+	otherIPReq.RemoteAddr = "198.51.100.99:5555"
+	otherIPRec := httptest.NewRecorder()
+	h.ServeHTTP(otherIPRec, otherIPReq)
+	if !strings.Contains(otherIPRec.Body.String(), `"code":200`) || dyAuth.createCalls.Load() != 4 {
+		t.Fatalf("independent IP should succeed: body=%s calls=%d", otherIPRec.Body.String(), dyAuth.createCalls.Load())
+	}
+
+	// 2. With API_KEY configured: wildcard CORS is allowed for authenticated cross-origin callers,
+	//    while unauthenticated cross-site requests are still blocked with code:401.
+	srvWithKey, err := New(Dependencies{
+		Config: Config{
+			APIKey:       "auth-sec-key",
+			RateLimitRPS: 0,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New with key failed: %v", err)
+	}
+	hk := srvWithKey.Handler()
+
+	unauthCross := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/qrcode/create", nil)
+	unauthCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	unauthCrossRec := httptest.NewRecorder()
+	hk.ServeHTTP(unauthCrossRec, unauthCross)
+	if !strings.Contains(unauthCrossRec.Body.String(), `"code":401`) || dyAuth.createCalls.Load() != 4 {
+		t.Fatalf("unauthenticated cross-site request with API_KEY set must fail 401 without calling provider: %s", unauthCrossRec.Body.String())
+	}
+
+	authCross := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/session", nil)
+	authCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	authCross.Header.Set("X-API-Key", "auth-sec-key")
+	authCrossRec := httptest.NewRecorder()
+	hk.ServeHTTP(authCrossRec, authCross)
+	if !strings.Contains(authCrossRec.Body.String(), `"code":200`) || authCrossRec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("authenticated cross-site call with API_KEY should pass with CORS: acao=%q body=%s",
+			authCrossRec.Header().Get("Access-Control-Allow-Origin"), authCrossRec.Body.String())
 	}
 }

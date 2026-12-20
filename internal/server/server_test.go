@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
+	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
+	"github.com/jiuhunwl/short_videos/internal/platforms/douyin"
 	"github.com/jiuhunwl/short_videos/internal/registry"
 )
 
@@ -471,7 +473,21 @@ func TestServerRednoteAliasInitialStatePassthroughAndBodyLimit(t *testing.T) {
 		t.Fatalf("expected 'rednote' alias to resolve to xiaohongshu, got ok=%v p=%v", ok, p)
 	}
 
-	// 4. Custom MaxParseBodyBytes cap enforced cleanly with 400 + data:[]
+	// 4. DefaultMaxParseBodyBytes is 4 MiB (accepts ~2 MiB multi-page comments_data) and oversize errors hint MAX_PARSE_BODY_BYTES.
+	if DefaultMaxParseBodyBytes != 4<<20 {
+		t.Fatalf("expected DefaultMaxParseBodyBytes == 4 MiB, got %d", DefaultMaxParseBodyBytes)
+	}
+	twoMiBPad := strings.Repeat("B", 2<<20)
+	twoMiBPayload := `{"url":"https://www.rednote.com/explore/66112233445566778899aabb","comments_data":[{"pad":"` + twoMiBPad + `"}]}`
+	twoMiBReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/rednote", strings.NewReader(twoMiBPayload))
+	twoMiBReq.Header.Set("Content-Type", "application/json")
+	twoMiBRec := httptest.NewRecorder()
+	h.ServeHTTP(twoMiBRec, twoMiBReq)
+	if twoMiBRec.Code != http.StatusOK || !strings.Contains(twoMiBRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected ~2 MiB comments_data payload to succeed under 4 MiB default limit, got %d %s", twoMiBRec.Code, twoMiBRec.Body.String())
+	}
+
+	// Custom MaxParseBodyBytes cap enforced cleanly with 400 + data:[] + MAX_PARSE_BODY_BYTES hint
 	smallSrv, err := New(Dependencies{
 		Config:   Config{RateLimitRPS: 0, MaxParseBodyBytes: 1024},
 		Registry: reg,
@@ -484,8 +500,22 @@ func TestServerRednoteAliasInitialStatePassthroughAndBodyLimit(t *testing.T) {
 	overReq.Header.Set("Content-Type", "application/json")
 	overRec := httptest.NewRecorder()
 	smallSrv.Handler().ServeHTTP(overRec, overReq)
-	if overRec.Code != http.StatusOK || !strings.Contains(overRec.Body.String(), `"code":400`) || !strings.Contains(overRec.Body.String(), `"data":[]`) {
-		t.Fatalf("expected oversized body to fail with code:400 and data:[], got %d %s", overRec.Code, overRec.Body.String())
+	if overRec.Code != http.StatusOK ||
+		!strings.Contains(overRec.Body.String(), `"code":400`) ||
+		!strings.Contains(overRec.Body.String(), `"data":[]`) ||
+		!strings.Contains(overRec.Body.String(), "MAX_PARSE_BODY_BYTES") {
+		t.Fatalf("expected oversized body to fail with code:400, data:[], and MAX_PARSE_BODY_BYTES hint, got %d %s", overRec.Code, overRec.Body.String())
+	}
+
+	overBatchReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", strings.NewReader(payload))
+	overBatchReq.Header.Set("Content-Type", "application/json")
+	overBatchRec := httptest.NewRecorder()
+	smallSrv.Handler().ServeHTTP(overBatchRec, overBatchReq)
+	if overBatchRec.Code != http.StatusOK ||
+		!strings.Contains(overBatchRec.Body.String(), `"code":400`) ||
+		!strings.Contains(overBatchRec.Body.String(), `"data":[]`) ||
+		!strings.Contains(overBatchRec.Body.String(), "MAX_PARSE_BODY_BYTES") {
+		t.Fatalf("expected oversized batch body to hint MAX_PARSE_BODY_BYTES, got %d %s", overBatchRec.Code, overBatchRec.Body.String())
 	}
 }
 
@@ -885,5 +915,543 @@ func TestAuthQRCodeRoutesAliasesAndAPIKeyGuard(t *testing.T) {
 
 	if err := srv.Close(); err != nil || !xhsAuthStub.closed.Load() {
 		t.Fatalf("expected srv.Close() to close registered io.Closer parsers, err=%v closed=%v", err, xhsAuthStub.closed.Load())
+	}
+}
+
+type stubStatusMsgResult struct {
+	SessionID string `json:"session_id"`
+	Status    string `json:"status"`
+	Message   string `json:"message"`
+}
+
+func (r *stubStatusMsgResult) StatusMessage() string {
+	if r == nil {
+		return ""
+	}
+	return r.Message
+}
+
+type stubStatusMsgAuthParser struct {
+	mockPlatform
+}
+
+func (s *stubStatusMsgAuthParser) CreateAuthQRCode(_ context.Context, _ string) (any, error) {
+	return map[string]any{"session_id": "dy_qr_msg1", "status": "waiting"}, nil
+}
+
+func (s *stubStatusMsgAuthParser) GetAuthQRCodeStatus(_ context.Context, sessionID string) (any, error) {
+	return &stubStatusMsgResult{
+		SessionID: sessionID,
+		Status:    "scanned",
+		Message:   "已扫码，请在抖音 App 确认登录",
+	}, nil
+}
+
+func (s *stubStatusMsgAuthParser) GetAuthQRCodeImage(_ string) ([]byte, error) {
+	return []byte("\x89PNG\r\n\x1a\nmock"), nil
+}
+
+func (s *stubStatusMsgAuthParser) GetAuthSession() any {
+	return map[string]any{"logged_in": false}
+}
+
+func (s *stubStatusMsgAuthParser) LogoutAuthSession() error {
+	return nil
+}
+
+func TestDouyinEnvConfigStatusMessageAndBatchCommentParams(t *testing.T) {
+	t.Setenv("DOUYIN_SESSION_DIR", "/tmp/dy_sess_test")
+	t.Setenv("DOUYIN_BROWSER_BIN", "/usr/bin/chromium-test")
+	t.Setenv("DOUYIN_BROWSER_PROXY", "http://127.0.0.1:7890")
+
+	cfg := ConfigFromEnv()
+	if cfg.DouyinSessionDir != "/tmp/dy_sess_test" ||
+		cfg.DouyinBrowserBin != "/usr/bin/chromium-test" ||
+		cfg.DouyinBrowserProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected Douyin ConfigFromEnv fields: %+v", cfg)
+	}
+
+	var gotMaxPages, gotCommentAll, gotPaginate string
+	reg := registry.New()
+	dyStub := &stubStatusMsgAuthParser{
+		mockPlatform: mockPlatform{
+			name:    "douyin",
+			domains: []string{"douyin.com", "v.douyin.com"},
+			fn: func(_ context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				gotMaxPages = req.Param("comment_max_pages", "")
+				gotCommentAll = req.Param("comment_all", "")
+				gotPaginate = req.Param("paginate_comments", "")
+				md := contract.NewMediaData()
+				md.Title = "dy_batch_comments"
+				md.URL = "https://v3-web.douyinvod.com/test.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		},
+	}
+	reg.MustRegister(dyStub)
+	reg.RegisterAlias("dy", "douyin")
+
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. StatusMessage() interface populates top-level Response.Msg for non-XHS QRAuthProvider
+	stReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/dy/qrcode/status?session_id=dy_qr_msg1", nil)
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if !strings.Contains(stRec.Body.String(), `"msg":"已扫码，请在抖音 App 确认登录"`) {
+		t.Fatalf("expected top-level msg from StatusMessage(), got %s", stRec.Body.String())
+	}
+
+	// 2. Batch endpoint forwards comment_max_pages, comment_all, and paginate_comments
+	batchBody := `{
+		"urls": ["https://www.douyin.com/video/7350000000000000001"],
+		"include_comments": true,
+		"comment_max_pages": 4,
+		"comment_all": true,
+		"paginate_comments": false
+	}`
+	bReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/batch", strings.NewReader(batchBody))
+	bReq.Header.Set("Content-Type", "application/json")
+	bRec := httptest.NewRecorder()
+	h.ServeHTTP(bRec, bReq)
+	if !strings.Contains(bRec.Body.String(), `"succeeded":1`) {
+		t.Fatalf("batch request failed: %s", bRec.Body.String())
+	}
+	if gotMaxPages != "4" || gotCommentAll != "true" || gotPaginate != "false" {
+		t.Fatalf("batch comment params not forwarded: max_pages=%q comment_all=%q paginate=%q",
+			gotMaxPages, gotCommentAll, gotPaginate)
+	}
+
+	// 3. Unencoded outer query recovery strips &comment_all= and &paginate_comments=
+	rawQ := "url=https://www.douyin.com/video/7350000000000000001?previous_page=app_code_link&from_ssr=1&include_comments=1&comment_all=1&paginate_comments=0"
+	recovered := recoverUnencodedQueryURL(rawQ)
+	if recovered != "https://www.douyin.com/video/7350000000000000001?previous_page=app_code_link&from_ssr=1" {
+		t.Fatalf("unexpected recovered URL: %q", recovered)
+	}
+}
+
+func TestDefaultRegistryDouyinQRAuthRoutesAndCommentsEndToEnd(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		if origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7720936093516518507",
+					"desc": "服务端路由抖音评论离线注入测试",
+					"images": [
+						{"uri": "tos-cn-i-0813/img_main", "width": 1080, "height": 1440, "url_list": ["https://p3-sign.douyinpic.com/img_main.webp"]}
+					]
+				}
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	// 1. Default hermetic registry (EnableDouyinBrowserAuth=false): session/logout return 200, qrcode/create returns 500 disabled error.
+	disabledReg := NewDefaultRegistry(httpxtest.NewHostRewriteClient(upstream))
+	disabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: disabledReg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	dh := disabledSrv.Handler()
+
+	sessReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/session", nil)
+	sessRec := httptest.NewRecorder()
+	dh.ServeHTTP(sessRec, sessReq)
+	if !strings.Contains(sessRec.Body.String(), `"code":200`) || !strings.Contains(sessRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("expected /api/v1/auth/douyin/session code=200 logged_in=false, got %s", sessRec.Body.String())
+	}
+
+	disCreateReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/dy/qrcode/create", nil)
+	disCreateRec := httptest.NewRecorder()
+	dh.ServeHTTP(disCreateRec, disCreateReq)
+	if !strings.Contains(disCreateRec.Body.String(), `"code":500`) || !strings.Contains(disCreateRec.Body.String(), "未启用抖音扫码登录能力") {
+		t.Fatalf("expected disabled /api/v1/auth/dy/qrcode/create to return 500 disabled msg, got %s", disCreateRec.Body.String())
+	}
+
+	// 2. Enabled Douyin browser auth registry: routes wire to real *douyin.Parser and offline comments_data parses comment_image + comment_live_photo.
+	enabledReg := NewDefaultRegistryWithOptions(httpxtest.NewHostRewriteClient(upstream), RegistryOptions{
+		EnableDouyinBrowserAuth: true,
+		DouyinSessionDir:        t.TempDir(),
+		DouyinBrowserBin:        "/nonexistent/douyin/chrome-for-test",
+	})
+	enabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: enabledReg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("enabled server.New failed: %v", err)
+	}
+	defer func() { _ = enabledSrv.Close() }()
+	eh := enabledSrv.Handler()
+
+	enCreateReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/qrcode/create", nil)
+	enCreateRec := httptest.NewRecorder()
+	eh.ServeHTTP(enCreateRec, enCreateReq)
+	if !strings.Contains(enCreateRec.Body.String(), `"code":500`) || !strings.Contains(enCreateRec.Body.String(), "DOUYIN_BROWSER_BIN") {
+		t.Fatalf("expected enabled /api/v1/auth/douyin/qrcode/create to invoke real QR coordinator, got %s", enCreateRec.Body.String())
+	}
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/logout", nil)
+	logoutRec := httptest.NewRecorder()
+	eh.ServeHTTP(logoutRec, logoutReq)
+	if !strings.Contains(logoutRec.Body.String(), `"code":200`) || !strings.Contains(logoutRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("unexpected /api/v1/auth/douyin/logout response: %s", logoutRec.Body.String())
+	}
+
+	parseBody := `{
+		"url": "https://www.douyin.com/note/7720936093516518507",
+		"comments_data": {
+			"comments": [
+				{
+					"cid": "772100001",
+					"text": "服务端实况评论测试",
+					"create_time": 1797750000,
+					"user": {"uid": "9001", "nickname": "测试喵"},
+					"image_list": [
+						{
+							"origin_url": {
+								"uri": "tos-cn-i-p14lwwcsbr/srv_lp_1",
+								"width": 1080,
+								"height": 1440,
+								"url_list": ["https://p11-sign.douyinpic.com/tos-cn-i-p14lwwcsbr/srv_lp_1.jpeg"]
+							},
+							"live_video": {
+								"url_list": ["https://v11-cold1.douyinvod.com/tos-cn-v-66411e/srv_lp_1.mp4"],
+								"duration": 2.4,
+								"definition": "720p",
+								"size": 196608
+							}
+						}
+					]
+				}
+			]
+		}
+	}`
+	pReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/douyin", strings.NewReader(parseBody))
+	pReq.Header.Set("Content-Type", "application/json")
+	pRec := httptest.NewRecorder()
+	eh.ServeHTTP(pRec, pReq)
+	if !strings.Contains(pRec.Body.String(), `"code":200`) ||
+		!strings.Contains(pRec.Body.String(), `"kind":"comment_live_photo"`) ||
+		!strings.Contains(pRec.Body.String(), `"duration_ms":2400`) {
+		t.Fatalf("expected comment_live_photo with duration_ms=2400 from /api/v1/parse/douyin, got %s", pRec.Body.String())
+	}
+}
+
+func TestServerEffectiveParseTimeoutExpansionForIncludeComments(t *testing.T) {
+	newTimeoutTestServer := func(t *testing.T, parseTimeout time.Duration, outRem *atomic.Int64) http.Handler {
+		t.Helper()
+		reg := registry.New()
+		reg.MustRegister(&mockPlatform{
+			name:    "douyin",
+			domains: []string{"douyin.com", "v.douyin.com"},
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				if dl, ok := ctx.Deadline(); ok {
+					outRem.Store(time.Until(dl).Milliseconds())
+				} else {
+					outRem.Store(-1)
+				}
+				md := contract.NewMediaData()
+				md.Title = "timeout_probe"
+				md.URL = "https://v3-web.douyinvod.com/probe.mp4"
+				return registry.NewMediaResult(md), nil
+			},
+		})
+		reg.RegisterAlias("dy", "douyin")
+		srv, err := New(Dependencies{
+			Config: Config{
+				ParseTimeout: parseTimeout,
+				RateLimitRPS: -1,
+			},
+			Registry: reg,
+			Logger:   newSilentLogger(),
+		})
+		if err != nil {
+			t.Fatalf("server.New failed: %v", err)
+		}
+		return srv.Handler()
+	}
+
+	// 1. Default 25s ParseTimeout: normal & offline comments_data stay ~25s; online include_comments expands to 60s.
+	var remMS atomic.Int64
+	defaultH := newTimeoutTestServer(t, 0, &remMS) // 0 -> default 25s
+
+	// 1a. Normal parse without include_comments -> ~25s
+	reqNormal := httptest.NewRequest(http.MethodGet, "/api/v1/parse/douyin?url="+url.QueryEscape("https://www.douyin.com/video/7350000000000000001"), nil)
+	recNormal := httptest.NewRecorder()
+	defaultH.ServeHTTP(recNormal, reqNormal)
+	if got := remMS.Load(); got < 20000 || got > 26000 {
+		t.Fatalf("expected default normal parse timeout ~25s, got %dms", got)
+	}
+
+	// 1b. Offline comments_data without online include_comments -> stays ~25s
+	reqOffline := httptest.NewRequest(http.MethodPost, "/api/v1/parse/douyin",
+		strings.NewReader(`{"url":"https://www.douyin.com/video/7350000000000000001","comments_data":{"comments":[]}}`))
+	reqOffline.Header.Set("Content-Type", "application/json")
+	recOffline := httptest.NewRecorder()
+	defaultH.ServeHTTP(recOffline, reqOffline)
+	if got := remMS.Load(); got < 20000 || got > 26000 {
+		t.Fatalf("expected offline comments_data parse timeout ~25s, got %dms", got)
+	}
+
+	// 1c. Online include_comments=1 across auto-parse, platform-parse, legacy route, and batch-parse -> expands to ~60s
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{
+			name:   "auto_parse_get",
+			method: http.MethodGet,
+			path:   "/api/v1/parse?url=" + url.QueryEscape("https://www.douyin.com/video/7350000000000000001") + "&include_comments=1",
+		},
+		{
+			name:   "platform_parse_post",
+			method: http.MethodPost,
+			path:   "/api/v1/parse/douyin",
+			body:   `{"url":"https://www.douyin.com/video/7350000000000000001","include_comments":true}`,
+		},
+		{
+			name:   "legacy_route_get",
+			method: http.MethodGet,
+			path:   "/api/douyin/douyin.php?url=" + url.QueryEscape("https://www.douyin.com/video/7350000000000000001") + "&include_comments=true",
+		},
+		{
+			name:   "batch_parse_post",
+			method: http.MethodPost,
+			path:   "/api/v1/parse/batch",
+			body:   `{"urls":["https://www.douyin.com/video/7350000000000000001"],"include_comments":true}`,
+		},
+	} {
+		remMS.Store(0)
+		var req *http.Request
+		if tc.body != "" {
+			req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req = httptest.NewRequest(tc.method, tc.path, nil)
+		}
+		rec := httptest.NewRecorder()
+		defaultH.ServeHTTP(rec, req)
+		if got := remMS.Load(); got < 55000 || got > 61000 {
+			t.Fatalf("%s: expected expanded parse timeout ~60s for online include_comments, got %dms (body=%s)", tc.name, got, rec.Body.String())
+		}
+	}
+
+	// 2. Explicit short test timeout (< 15s) MUST be preserved without expanding to 60s.
+	var shortRemMS atomic.Int64
+	shortH := newTimeoutTestServer(t, 2*time.Second, &shortRemMS)
+	reqShort := httptest.NewRequest(http.MethodGet, "/api/v1/parse/douyin?url="+url.QueryEscape("https://www.douyin.com/video/7350000000000000001")+"&include_comments=1", nil)
+	recShort := httptest.NewRecorder()
+	shortH.ServeHTTP(recShort, reqShort)
+	if got := shortRemMS.Load(); got <= 0 || got > 2500 {
+		t.Fatalf("expected short test timeout (<15s) preserved at ~2s, got %dms", got)
+	}
+
+	// 3. Explicit larger timeout (>= 60s) MUST NOT be shrunk.
+	var longRemMS atomic.Int64
+	longH := newTimeoutTestServer(t, 90*time.Second, &longRemMS)
+	reqLong := httptest.NewRequest(http.MethodGet, "/api/v1/parse/douyin?url="+url.QueryEscape("https://www.douyin.com/video/7350000000000000001")+"&include_comments=1", nil)
+	recLong := httptest.NewRecorder()
+	longH.ServeHTTP(recLong, reqLong)
+	if got := longRemMS.Load(); got < 85000 || got > 91000 {
+		t.Fatalf("expected larger configured timeout ~90s preserved, got %dms", got)
+	}
+}
+
+func TestRecoverUnencodedQueryURL_ShareTextPlusAndParamBoundaries(t *testing.T) {
+	cases := []struct {
+		name     string
+		rawQuery string
+		want     string
+	}{
+		{
+			name:     "raw_douyin_share_text_with_ampersand_and_outer_marker",
+			rawQuery: "url=6.41%20%E5%A4%8D%E5%88%B6%E6%89%93%E5%BC%80%E6%8A%96%E9%9F%B3%E3%80%90R&B%E9%9F%B3%E4%B9%90%E3%80%91https://v.douyin.com/xxx/&include_comments=1",
+			want:     "6.41 复制打开抖音【R&B音乐】https://v.douyin.com/xxx/",
+		},
+		{
+			name:     "preserves_literal_plus_instead_of_space",
+			rawQuery: "url=https://www.douyin.com/video/7350000000000000001?sig=ab+cd&from_ssr=1&include_comments=1",
+			want:     "https://www.douyin.com/video/7350000000000000001?sig=ab+cd&from_ssr=1",
+		},
+		{
+			name:     "never_matches_foo_url_prefix",
+			rawQuery: "foo_url=https://evil.com/?a=1&b=2",
+			want:     "",
+		},
+		{
+			name:     "skips_foo_url_and_matches_case_insensitive_URL_boundary",
+			rawQuery: "foo_url=1&URL=https://www.douyin.com/video/7350000000000000001?a=1&b=2&INCLUDE_COMMENTS=1",
+			want:     "https://www.douyin.com/video/7350000000000000001?a=1&b=2",
+		},
+		{
+			name:     "truncates_case_insensitively_at_comments_data",
+			rawQuery: "url=https://www.douyin.com/video/7350000000000000001?a=1&b=2&COMMENTS_DATA=%5B%5D",
+			want:     "https://www.douyin.com/video/7350000000000000001?a=1&b=2",
+		},
+		{
+			name:     "truncates_at_initial_state",
+			rawQuery: "url=https://www.xiaohongshu.com/explore/661122?xsec_token=a+b&xsec_source=pc&initial_state=%7B%7D",
+			want:     "https://www.xiaohongshu.com/explore/661122?xsec_token=a+b&xsec_source=pc",
+		},
+		{
+			name:     "truncates_at_token_supplement_and_x_headers_and_p",
+			rawQuery: "url=https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333&vd_source=abc&p=2&token_supplement=t1&x-tt-token-supplement=t2&x-rednote-cookie=c1",
+			want:     "https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333&vd_source=abc",
+		},
+		{
+			name:     "truncates_at_x_rednote_cookie_and_token_supplement",
+			rawQuery: "url=https://www.doubao.com/thread/abc?foo=1&bar=2&X-TT-TOKEN-SUPPLEMENT=tok&x-rednote-cookie=ck",
+			want:     "https://www.doubao.com/thread/abc?foo=1&bar=2",
+		},
+		{
+			name:     "stray_percent_in_share_text_does_not_fail",
+			rawQuery: "url=%E3%80%90100%好评&R&B%E3%80%91https://v.douyin.com/xxx/&include_comments=1",
+			want:     "【100%好评&R&B】https://v.douyin.com/xxx/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := recoverUnencodedQueryURL(tc.rawQuery); got != tc.want {
+				t.Fatalf("recoverUnencodedQueryURL(%q) = %q, want %q", tc.rawQuery, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end decodeParseRequest verification with raw Douyin share text containing `&` and literal `+`
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/parse", nil)
+	req.URL.RawQuery = "url=6.41%20%E5%A4%8D%E5%88%B6%E6%89%93%E5%BC%80%E6%8A%96%E9%9F%B3%E3%80%90R&B%E9%9F%B3%E4%B9%90%E3%80%91https://v.douyin.com/abc+123/&include_comments=1"
+	parsed, err := decodeParseRequest(req)
+	if err != nil {
+		t.Fatalf("decodeParseRequest failed: %v", err)
+	}
+	if parsed.URL != "https://v.douyin.com/abc+123/" {
+		t.Fatalf("expected extracted URL with preserved '+', got %q (raw=%q)", parsed.URL, parsed.RawText)
+	}
+	if parsed.Param("include_comments", "") != "1" {
+		t.Fatalf("expected outer include_comments=1 preserved, got %q", parsed.Param("include_comments", ""))
+	}
+}
+
+func TestDefaultRegistryDouyinHomeSharesQRSessionStoreAndLogout(t *testing.T) {
+	const secUID = "MS4wLjABAAAA_shared_qr_store_1"
+	t.Setenv("DOUYIN_COOKIE", "")
+
+	sessDir := t.TempDir()
+	seedStore := douyin.NewSessionStore(sessDir)
+	if err := seedStore.Save([]douyin.CDPCookie{
+		{Name: "sessionid", Value: "shared_qr_session_val_99", Domain: ".douyin.com", Path: "/", Secure: true, HTTPOnly: true},
+		{Name: "ttwid", Value: "shared_ttwid_99", Domain: ".douyin.com", Path: "/"},
+	}, &douyin.AuthUserSummary{UserID: "u_shared_1", Nickname: "共享会话测试"}); err != nil {
+		t.Fatalf("seedStore.Save failed: %v", err)
+	}
+
+	var homeCalls atomic.Int32
+	var seenCookie atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/aweme/post/" {
+			homeCalls.Add(1)
+			seenCookie.Store(r.Header.Get("Cookie"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"has_more": 0,
+				"max_cursor": 0,
+				"aweme_list": [
+					{
+						"aweme_id": "7351000000000000123",
+						"desc": "共享扫码会话主页作品",
+						"create_time": 1735660800,
+						"author": {"uid": "1001", "sec_uid": "` + secUID + `", "nickname": "主页作者"},
+						"images": [{"url_list": ["https://p3-sign.douyinpic.com/shared_home.jpg"]}]
+					}
+				]
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	reg := NewDefaultRegistryWithOptions(httpxtest.NewHostRewriteClient(upstream), RegistryOptions{
+		EnableDouyinBrowserAuth: true,
+		DouyinSessionDir:        sessDir,
+	})
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	h := srv.Handler()
+
+	// 1. /api/v1/auth/douyin/session sees cold-loaded persisted session without wildcard CORS.
+	sessReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/douyin/session", nil)
+	sessRec := httptest.NewRecorder()
+	h.ServeHTTP(sessRec, sessReq)
+	if !strings.Contains(sessRec.Body.String(), `"logged_in":true`) || !strings.Contains(sessRec.Body.String(), `"nickname":"共享会话测试"`) {
+		t.Fatalf("expected cold-loaded session, got %s", sessRec.Body.String())
+	}
+	if sessRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected no wildcard ACAO on /api/v1/auth/douyin/session, got %q", sessRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 2. Auto-parse on Douyin user profile URL routes to douyinhome (registered BEFORE douyin) and reuses shared SessionStore.
+	parseReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse", strings.NewReader(`{"url":"https://www.douyin.com/user/`+secUID+`"}`))
+	parseReq.Header.Set("Content-Type", "application/json")
+	parseRec := httptest.NewRecorder()
+	h.ServeHTTP(parseRec, parseReq)
+	if !strings.Contains(parseRec.Body.String(), `"code":200`) || !strings.Contains(parseRec.Body.String(), `"共享扫码会话主页作品"`) {
+		t.Fatalf("expected douyinhome to succeed using shared QR SessionStore, got %s", parseRec.Body.String())
+	}
+	gotCookie, _ := seenCookie.Load().(string)
+	if !strings.Contains(gotCookie, "sessionid=shared_qr_session_val_99") {
+		t.Fatalf("expected douyinhome to send shared QR sessionid cookie, got %q", gotCookie)
+	}
+	if homeCalls.Load() != 1 {
+		t.Fatalf("expected 1 douyinhome upstream call, got %d", homeCalls.Load())
+	}
+
+	// 3. Logout via /api/v1/auth/douyin/logout immediately clears the shared SessionStore for douyinhome too.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/logout", nil)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if !strings.Contains(logoutRec.Body.String(), `"code":200`) || !strings.Contains(logoutRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("logout failed: %s", logoutRec.Body.String())
+	}
+
+	afterLogoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse", strings.NewReader(`{"url":"https://www.douyin.com/user/`+secUID+`"}`))
+	afterLogoutReq.Header.Set("Content-Type", "application/json")
+	afterLogoutRec := httptest.NewRecorder()
+	h.ServeHTTP(afterLogoutRec, afterLogoutReq)
+	if !strings.Contains(afterLogoutRec.Body.String(), `"code":401`) || !strings.Contains(afterLogoutRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected 401 after logout cleared shared SessionStore, got %s", afterLogoutRec.Body.String())
+	}
+	if homeCalls.Load() != 1 {
+		t.Fatalf("expected 0 additional upstream calls after logout, got %d", homeCalls.Load())
 	}
 }

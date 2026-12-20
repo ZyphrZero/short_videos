@@ -43,6 +43,7 @@ type Options struct {
 	Client       *httpx.Client
 	PostEndpoint string
 	PageDelay    *time.Duration
+	SessionStore *douyin.SessionStore
 }
 
 // Parser implements registry.Parser and registry.Matcher for Douyin user homepage batch parsing.
@@ -50,6 +51,7 @@ type Parser struct {
 	client       *httpx.Client
 	postEndpoint string
 	pageDelay    time.Duration
+	sessionStore *douyin.SessionStore
 }
 
 // New constructs a DouyinHome Parser using client (or httpx.NewDefaultClient when nil).
@@ -57,7 +59,7 @@ func New(client *httpx.Client) *Parser {
 	return NewWithOptions(Options{Client: client})
 }
 
-// NewWithOptions constructs a DouyinHome Parser with custom endpoint/delay options.
+// NewWithOptions constructs a DouyinHome Parser with custom endpoint/delay/session options.
 func NewWithOptions(opts Options) *Parser {
 	c := opts.Client
 	if c == nil {
@@ -75,6 +77,7 @@ func NewWithOptions(opts Options) *Parser {
 		client:       c,
 		postEndpoint: ep,
 		pageDelay:    delay,
+		sessionStore: opts.SessionStore,
 	}
 }
 
@@ -129,9 +132,13 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, contract.ErrBadRequest("请提供有效的抖音主页链接(url)或用户ID(id)")
 	}
 
-	cookie := resolveCookie(req)
+	if !shareurl.AllowsCredentials("douyinhome", p.postEndpoint) {
+		return nil, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+	}
+
+	cookie := p.resolveCookie(p.postEndpoint, req)
 	if cookie == "" {
-		return nil, contract.ErrUnauthorized("抖音主页解析需要登录 Cookie，请通过请求头/参数传入或配置 DOUYIN_COOKIE 环境变量")
+		return nil, contract.ErrUnauthorized("抖音主页解析需要登录 Cookie，请通过请求头/参数传入、配置 DOUYIN_COOKIE 环境变量或完成抖音 Web 扫码登录")
 	}
 
 	secUID, err := p.resolveSecUID(ctx, req)
@@ -142,7 +149,7 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	count := resolveCount(req)
 	startCursor := resolveMaxCursor(req)
 
-	items, hasMore, nextCursor, err := p.fetchUserWorks(ctx, secUID, cookie, count, startCursor)
+	items, hasMore, nextCursor, err := p.fetchUserWorks(ctx, secUID, req, count, startCursor)
 	if err != nil {
 		return nil, err
 	}
@@ -159,21 +166,41 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	return res, nil
 }
 
-func resolveCookie(req *registry.ParseRequest) string {
+func (p *Parser) resolveCookie(apiURL string, req *registry.ParseRequest) string {
+	if !shareurl.AllowsCredentials("douyinhome", apiURL) {
+		return ""
+	}
+	var reqCookie string
 	if req != nil {
 		if c := strings.TrimSpace(req.Cookie); c != "" {
-			return sanitizeHeaderValue(c)
-		}
-		if c := strings.TrimSpace(req.Param("cookie", "")); c != "" {
-			return sanitizeHeaderValue(c)
+			reqCookie = c
+		} else if c := strings.TrimSpace(req.Param("cookie", "")); c != "" {
+			reqCookie = c
 		}
 	}
-	return sanitizeHeaderValue(strings.TrimSpace(os.Getenv("DOUYIN_COOKIE")))
+	if reqCookie != "" && containsHeaderControlChar(reqCookie) {
+		return ""
+	}
+	envCookie := strings.TrimSpace(os.Getenv("DOUYIN_COOKIE"))
+	if containsHeaderControlChar(envCookie) {
+		envCookie = ""
+	}
+	resolved := douyin.ResolveDouyinCookieHeader(apiURL, reqCookie, p.sessionStore, envCookie)
+	return sanitizeHeaderValue(strings.TrimSpace(resolved))
+}
+
+func containsHeaderControlChar(v string) bool {
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeHeaderValue(v string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == 0 {
+		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
@@ -324,7 +351,7 @@ func ExtractSecUIDFromURL(rawURL string) string {
 	return ""
 }
 
-func (p *Parser) fetchUserWorks(ctx context.Context, secUID, cookie string, targetCount int, startCursor int64) ([]*contract.MediaData, bool, int64, error) {
+func (p *Parser) fetchUserWorks(ctx context.Context, secUID string, req *registry.ParseRequest, targetCount int, startCursor int64) ([]*contract.MediaData, bool, int64, error) {
 	headers := map[string]string{
 		"Accept":             "application/json, text/plain, */*",
 		"Accept-Language":    "zh-CN,zh;q=0.9,en;q=0.8",
@@ -338,7 +365,6 @@ func (p *Parser) fetchUserWorks(ctx context.Context, secUID, cookie string, targ
 		"Sec-Fetch-Mode":     "cors",
 		"Sec-Fetch-Site":     "same-origin",
 		"User-Agent":         httpx.DesktopUA,
-		"Cookie":             cookie,
 	}
 
 	var allRawItems []map[string]any
@@ -372,6 +398,14 @@ func (p *Parser) fetchUserWorks(ctx context.Context, secUID, cookie string, targ
 			pageCount = pageSizeLimit
 		}
 		apiURL := p.buildPostAPIURL(secUID, maxCursor, pageCount, webID)
+		cookie := p.resolveCookie(apiURL, req)
+		if cookie == "" {
+			if len(allRawItems) == 0 {
+				return nil, false, maxCursor, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据或缺少有效 Cookie")
+			}
+			break
+		}
+		headers["Cookie"] = cookie
 
 		body, status, _, err := p.client.GetBytes(ctx, apiURL, headers, 8<<20)
 		if err != nil {

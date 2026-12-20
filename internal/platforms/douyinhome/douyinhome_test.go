@@ -277,3 +277,153 @@ func TestShareURLHardeningZeroOutboundAndExternalRedirectBlock(t *testing.T) {
 		t.Errorf("expected 0 cookie leaks to v.douyin.com, got %d", shortCookieLeaks.Load())
 	}
 }
+
+func TestParse_SessionStoreFallbackAndCookiePriority(t *testing.T) {
+	const secUID = "MS4wLjABAAAA_qr_session_home_1"
+	t.Setenv("DOUYIN_COOKIE", "")
+
+	store := douyin.NewSessionStore(t.TempDir())
+	if err := store.Save([]douyin.CDPCookie{
+		{Name: "sessionid", Value: "qr_sess_token_abc", Domain: ".douyin.com", Path: "/", Secure: true, HTTPOnly: true},
+		{Name: "ttwid", Value: "qr_ttwid_xyz", Domain: ".douyin.com", Path: "/"},
+	}, &douyin.AuthUserSummary{UserID: "u_qr_1", Nickname: "扫码测试用户"}); err != nil {
+		t.Fatalf("store.Save failed: %v", err)
+	}
+
+	var observedCookies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/aweme/post/" {
+			observedCookies = append(observedCookies, r.Header.Get("Cookie"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"has_more": 0,
+				"max_cursor": 0,
+				"aweme_list": [
+					{
+						"aweme_id": "7351000000000000099",
+						"desc": "扫码会话复用主页测试",
+						"create_time": 1735660800,
+						"author": {"uid": "1001", "sec_uid": "` + secUID + `", "nickname": "主页作者"},
+						"images": [{"url_list": ["https://p3-sign.douyinpic.com/qr_home.jpg"]}]
+					}
+				]
+			}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:       httpxtest.NewHostRewriteClient(srv),
+		PageDelay:    &zeroDelay,
+		SessionStore: store,
+	})
+
+	// 1. DOUYIN_COOKIE empty & req.Cookie empty -> falls back to QR SessionStore.
+	res1, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/user/" + secUID,
+	})
+	if err != nil {
+		t.Fatalf("Parse with QR SessionStore fallback failed: %v", err)
+	}
+	items1, ok := res1.CustomData.([]*contract.MediaData)
+	if !ok || len(items1) != 1 {
+		t.Fatalf("expected 1 MediaData item, got %T (%v)", res1.CustomData, res1.CustomData)
+	}
+	if len(observedCookies) != 1 || !strings.Contains(observedCookies[0], "sessionid=qr_sess_token_abc") {
+		t.Fatalf("expected QR SessionStore cookie to be sent, got %v", observedCookies)
+	}
+
+	// 2. DOUYIN_COOKIE set, req.Cookie empty -> SessionStore still takes priority over DOUYIN_COOKIE.
+	t.Setenv("DOUYIN_COOKIE", "sessionid=env_fallback_cookie")
+	if _, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/user/" + secUID,
+	}); err != nil {
+		t.Fatalf("Parse with SessionStore > DOUYIN_COOKIE failed: %v", err)
+	}
+	if len(observedCookies) != 2 || !strings.Contains(observedCookies[1], "sessionid=qr_sess_token_abc") {
+		t.Fatalf("expected SessionStore to beat DOUYIN_COOKIE, got %q", observedCookies[1])
+	}
+
+	// 3. Explicit req.Cookie takes highest priority over both SessionStore and DOUYIN_COOKIE.
+	if _, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/user/" + secUID,
+		Cookie: "sessionid=explicit_req_cookie",
+	}); err != nil {
+		t.Fatalf("Parse with req.Cookie priority failed: %v", err)
+	}
+	if len(observedCookies) != 3 || observedCookies[2] != "sessionid=explicit_req_cookie" {
+		t.Fatalf("expected explicit req.Cookie priority, got %q", observedCookies[2])
+	}
+}
+
+func TestParse_ControlCharCookieRejectionAndUntrustedPostEndpointGating(t *testing.T) {
+	const secUID = "MS4wLjABAAAA_sec_gate_test_1"
+	t.Setenv("DOUYIN_COOKIE", "sessionid=env_valid_cookie")
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:    httpxtest.NewHostRewriteClient(srv),
+		PageDelay: &zeroDelay,
+	})
+
+	// 1. Explicit req.Cookie carrying control chars (< 0x20 or 0x7f) must be rejected with 401 and 0 outbound hits.
+	for _, badCookie := range []string{
+		"sessionid=abc\r\nX-Injected: 1",
+		"sessionid=abc\x00def",
+		"sessionid=abc\x07bell",
+		"sessionid=abc\x1funitsep",
+		"sessionid=abc\x7fdel",
+	} {
+		_, err := parser.Parse(context.Background(), &registry.ParseRequest{
+			URL:    "https://www.douyin.com/user/" + secUID,
+			Cookie: badCookie,
+		})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeUnauthorized {
+			t.Errorf("Parse(badCookie=%q): expected 401 AppError, got %v", badCookie, err)
+		}
+	}
+
+	// 2. sanitizeHeaderValue must strip all control chars < 0x20 and 0x7f.
+	if got := sanitizeHeaderValue("a\x00b\x07c\x09d\x1fe\x7ff\r\ng"); got != "abcdefg" {
+		t.Errorf("sanitizeHeaderValue stripped unexpectedly: got %q, want %q", got, "abcdefg")
+	}
+
+	// 3. Untrusted / non-HTTPS / short-link custom PostEndpoint must be blocked by AllowsCredentials with 0 outbound hits.
+	for _, untrustedEP := range []string{
+		"https://evil.com/aweme/v1/web/aweme/post/",
+		"http://www.douyin.com/aweme/v1/web/aweme/post/",
+		"https://v.douyin.com/aweme/v1/web/aweme/post/",
+		"https://evil.douyin.com/aweme/v1/web/aweme/post/",
+	} {
+		p := NewWithOptions(Options{
+			Client:       httpxtest.NewHostRewriteClient(srv),
+			PostEndpoint: untrustedEP,
+			PageDelay:    &zeroDelay,
+		})
+		_, err := p.Parse(context.Background(), &registry.ParseRequest{
+			URL:    "https://www.douyin.com/user/" + secUID,
+			Cookie: "sessionid=valid_cookie_123",
+		})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeUnauthorized {
+			t.Errorf("untrusted PostEndpoint %q: expected 401 AppError, got %v", untrustedEP, err)
+		}
+	}
+
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("expected 0 outbound hits for control-char cookies and untrusted PostEndpoints, got %d", got)
+	}
+}

@@ -18,13 +18,17 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/registry"
 )
 
-// RegistryOptions configures optional stateful capabilities (such as Xiaohongshu Web QR login
+// RegistryOptions configures optional stateful capabilities (such as Xiaohongshu and Douyin Web QR login
 // and local session persistence) for built-in platform parsers.
 type RegistryOptions struct {
-	EnableXHSBrowserAuth bool
-	XHSSessionDir        string
-	XHSBrowserBin        string
-	XHSBrowserProxy      string
+	EnableXHSBrowserAuth    bool
+	XHSSessionDir           string
+	XHSBrowserBin           string
+	XHSBrowserProxy         string
+	EnableDouyinBrowserAuth bool
+	DouyinSessionDir        string
+	DouyinBrowserBin        string
+	DouyinBrowserProxy      string
 }
 
 // NewDefaultRegistry constructs a hermetic Registry pre-populated with all 13 platform parsers and common aliases.
@@ -39,10 +43,21 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		client = httpx.NewDefaultClient()
 	}
 
+	dyParser := douyin.NewWithOptions(douyin.Options{
+		Client:            client,
+		EnableBrowserAuth: opts.EnableDouyinBrowserAuth,
+		SessionDir:        opts.DouyinSessionDir,
+		BrowserBin:        opts.DouyinBrowserBin,
+		BrowserProxy:      opts.DouyinBrowserProxy,
+	})
+
 	reg := registry.New()
 	reg.MustRegister(
-		douyinhome.New(client),
-		douyin.New(client),
+		douyinhome.NewWithOptions(douyinhome.Options{
+			Client:       client,
+			SessionStore: dyParser.SessionStore(),
+		}),
+		dyParser,
 		kuaishou.New(client),
 		xiaohongshu.NewWithOptions(xiaohongshu.Options{
 			Client:            client,
