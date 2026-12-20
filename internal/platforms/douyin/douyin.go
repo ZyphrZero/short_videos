@@ -528,6 +528,10 @@ func (p *Parser) fetchDetailWithFallback(ctx context.Context, awemeID string) (m
 	// detects that incomplete stub so we can recover real streams from the backup detail mirror below.
 	ssrDetail, ssrErr := p.fetchSharePageSSRDetail(ctx, awemeID)
 	if ssrErr == nil && detailHasPlayableMedia(ssrDetail) {
+		if len(detail) > 0 {
+			mergeMissingStatistics(ssrDetail, detail)
+		}
+		stripMaskedZeroPlayCount(ssrDetail)
 		return ssrDetail, nil
 	}
 
@@ -536,6 +540,9 @@ func (p *Parser) fetchDetailWithFallback(ctx context.Context, awemeID string) (m
 	if p.backupDetailEndpoint != "" && p.backupDetailEndpoint != p.detailEndpoint {
 		backupDetail, backupErr := p.fetchMobileAPIDetailFrom(ctx, p.backupDetailEndpoint, awemeID)
 		if backupErr == nil && detailHasPlayableMedia(backupDetail) {
+			if len(detail) > 0 {
+				mergeMissingStatistics(backupDetail, detail)
+			}
 			return backupDetail, nil
 		}
 	}
@@ -576,10 +583,12 @@ func (p *Parser) fetchMobileAPIDetailFrom(ctx context.Context, endpointBase, awe
 
 	fallbackDetail, fallbackErr := p.requestMobileDetailByAID(ctx, endpointBase, awemeID, "6383")
 	if fallbackErr == nil && len(fallbackDetail) > 0 {
-		// If 392139 returned play_count while 6383 omitted it, preserve play_count from 392139.
+		// If 392139 returned play_count while 6383 omitted/masked it, preserve play_count from 392139;
+		// otherwise strip 6383's masked placeholder `play_count: 0` so unavailable play counts are omitted.
 		if len(primaryDetail) > 0 {
 			mergeMissingStatistics(fallbackDetail, primaryDetail)
 		}
+		stripMaskedZeroPlayCount(fallbackDetail)
 		return fallbackDetail, nil
 	}
 
@@ -702,6 +711,21 @@ func mergeMissingStatistics(dstDetail, srcDetail map[string]any) {
 	}
 	if len(dstStats) > 0 {
 		dstDetail["statistics"] = dstStats
+	}
+}
+
+func stripMaskedZeroPlayCount(detail map[string]any) {
+	if len(detail) == 0 {
+		return
+	}
+	stats := asMap(detail["statistics"])
+	if len(stats) == 0 {
+		return
+	}
+	for _, key := range []string{"play_count", "playCount"} {
+		if v, ok := asInt64(stats[key]); ok && v == 0 {
+			delete(stats, key)
+		}
 	}
 }
 
@@ -2025,12 +2049,10 @@ func extractStatistics(statsMap map[string]any) *contract.Statistics {
 		return nil
 	}
 	out := &contract.Statistics{}
-	hasAny := false
 
 	setCount := func(key string, dst **int64) {
 		if v, ok := asInt64(statsMap[key]); ok && v >= 0 {
 			*dst = contract.Int64(v)
-			hasAny = true
 		}
 	}
 	setCount("play_count", &out.PlayCount)
@@ -2054,7 +2076,19 @@ func extractStatistics(statsMap map[string]any) *contract.Statistics {
 		setCount("shareCount", &out.ShareCount)
 	}
 
-	if !hasAny {
+	// Douyin PC Web (aid=6383) and SSR pages return a masked placeholder `play_count: 0`
+	// even when works have positive engagement; omit masked zeroes instead of reporting 0 plays.
+	if out.PlayCount != nil && *out.PlayCount == 0 {
+		hasPositiveEngagement := (out.DiggCount != nil && *out.DiggCount > 0) ||
+			(out.CommentCount != nil && *out.CommentCount > 0) ||
+			(out.CollectCount != nil && *out.CollectCount > 0) ||
+			(out.ShareCount != nil && *out.ShareCount > 0)
+		if hasPositiveEngagement {
+			out.PlayCount = nil
+		}
+	}
+
+	if out.PlayCount == nil && out.DiggCount == nil && out.CommentCount == nil && out.CollectCount == nil && out.ShareCount == nil {
 		return nil
 	}
 	return out

@@ -427,3 +427,328 @@ func TestParse_ControlCharCookieRejectionAndUntrustedPostEndpointGating(t *testi
 		t.Fatalf("expected 0 outbound hits for control-char cookies and untrusted PostEndpoints, got %d", got)
 	}
 }
+
+func TestParse_Argus403AutoUpgradesToSameOriginBrowserEvalAndRespectsCookiePriority(t *testing.T) {
+	const secUID = "MS4wLjABAAAA_argus_cdp_upgrade_1"
+	t.Setenv("DOUYIN_COOKIE", "")
+
+	store := douyin.NewSessionStore(t.TempDir())
+	if err := store.Save([]douyin.CDPCookie{
+		{Name: "sessionid", Value: "qr_sess_argus_ok", Domain: ".douyin.com", Path: "/", Secure: true, HTTPOnly: true},
+		{Name: "UIFID", Value: "uifid_token_123", Domain: ".douyin.com", Path: "/", Secure: true},
+	}, &douyin.AuthUserSummary{UserID: "u_argus", Nickname: "扫码用户"}); err != nil {
+		t.Fatalf("store.Save failed: %v", err)
+	}
+
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("Blocked by ArgusSecurityPlugin Uifid Not Found"))
+	}))
+	defer srv.Close()
+
+	var (
+		evalCalls       int
+		capturedTarget  string
+		capturedHdr     string
+		capturedCookies []douyin.CDPCookie
+	)
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:            httpxtest.NewHostRewriteClient(srv),
+		PageDelay:         &zeroDelay,
+		SessionStore:      store,
+		EnableBrowserAuth: true,
+		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
+			evalCalls++
+			capturedTarget = targetURL
+			capturedHdr = cookieHeader
+			capturedCookies = cdpCookies
+			return `{
+				"http_status": 200,
+				"status_code": 0,
+				"has_more": true,
+				"max_cursor": 1797180904000,
+				"has_aweme_list": true,
+				"aweme_list": [
+					{
+						"aweme_id": "7718872194121511589",
+						"desc": "同源 bdms 签名拉取成功",
+						"create_time": 1735660800,
+						"author": {"uid": "10001", "sec_uid": "` + secUID + `", "nickname": "测试作者"},
+						"images": [{"url_list": ["https://p3-sign.douyinpic.com/cdp_ok.jpg"]}]
+					}
+				]
+			}`, nil
+		},
+	})
+
+	// 1. SessionStore credentials: injects structured CDPCookies on Argus 403 upgrade.
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/user/" + secUID,
+	})
+	if err != nil {
+		t.Fatalf("Parse failed after Argus 403 -> BrowserEval upgrade: %v", err)
+	}
+	if evalCalls != 1 {
+		t.Fatalf("expected 1 BrowserEval call, got %d", evalCalls)
+	}
+	if capturedTarget != "https://www.douyin.com/user/"+secUID {
+		t.Errorf("unexpected CDP targetURL: %q", capturedTarget)
+	}
+	if len(capturedCookies) == 0 {
+		t.Errorf("expected structured SessionStore CDPCookies to be passed, got empty")
+	}
+	items, ok := res.CustomData.([]*contract.MediaData)
+	if !ok || len(items) != 1 || items[0].Title != "同源 bdms 签名拉取成功" {
+		t.Fatalf("unexpected parsed items: %+v", res.CustomData)
+	}
+
+	// 2. Explicit request cookie override: must NOT leak/mix SessionStore CDPCookies into BrowserEval.
+	if _, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/user/" + secUID,
+		Cookie: "sessionid=override_explicit_token",
+	}); err != nil {
+		t.Fatalf("Parse with explicit req.Cookie failed: %v", err)
+	}
+	if len(capturedCookies) != 0 {
+		t.Errorf("expected nil CDPCookies when explicit req.Cookie is supplied, got %d cookies", len(capturedCookies))
+	}
+	if capturedHdr != "sessionid=override_explicit_token" {
+		t.Errorf("expected explicit req.Cookie header, got %q", capturedHdr)
+	}
+}
+
+func TestParse_BareDouyinUniqueIDRejectedAndSelfProfileResolution(t *testing.T) {
+	const selfSecUID = "MS4wLjABAAAA_mock_self_user_001"
+	t.Setenv("DOUYIN_COOKIE", "sessionid=self_test_cookie")
+
+	var outboundHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outboundHits.Add(1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/user/profile/self/":
+			_, _ = w.Write([]byte(`{"status_code":0,"user":{"uid":"10001","sec_uid":"` + selfSecUID + `","nickname":"测试作者"}}`))
+		case origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/aweme/post/":
+			if got := r.URL.Query().Get("sec_user_id"); got != selfSecUID {
+				t.Errorf("sec_user_id = %q, want %q", got, selfSecUID)
+			}
+			_, _ = w.Write([]byte(`{"status_code":0,"has_more":0,"max_cursor":0,"aweme_list":[{"aweme_id":"7700000000000000001","desc":"我的主页作品","create_time":1735660800,"author":{"uid":"10001","sec_uid":"` + selfSecUID + `","nickname":"测试作者"},"images":[{"url_list":["https://p3-sign.douyinpic.com/self1.jpg"]}]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:    httpxtest.NewHostRewriteClient(srv),
+		PageDelay: &zeroDelay,
+	})
+
+	// 1. Bare numeric Douyin ID (e.g. "618554732") must return 400 BadRequest with 0 outbound calls.
+	for _, nonSecUID := range []string{"618554732", "my_douyin_account"} {
+		_, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: nonSecUID})
+		var appErr *contract.AppError
+		if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
+			t.Fatalf("Parse(ID=%q): expected 400 BadRequest, got %v", nonSecUID, err)
+		}
+	}
+	if got := outboundHits.Load(); got != 0 {
+		t.Fatalf("expected 0 outbound calls for bare non-sec_uid inputs, got %d", got)
+	}
+
+	// 2. `self` and `https://www.douyin.com/user/self` resolve current authenticated user's sec_uid and fetch works.
+	for _, req := range []*registry.ParseRequest{
+		{ID: "self"},
+		{URL: "https://www.douyin.com/user/self"},
+	} {
+		res, err := parser.Parse(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Parse(%+v) failed: %v", req, err)
+		}
+		items, ok := res.CustomData.([]*contract.MediaData)
+		if !ok || len(items) != 1 || items[0].Title != "我的主页作品" {
+			t.Fatalf("unexpected self works: %+v", res.CustomData)
+		}
+	}
+}
+
+func TestParse_DouyinAccountIDLookupViaCDPAndExactNotFound(t *testing.T) {
+	const (
+		anchorSelfSecUID = "MS4wLjABAAAA_self_anchor_001"
+		targetSecUID     = "MS4wLjABAAAAY6Qwlsihn2FMHkGABTlwOQvKDZXTmnWKz1UXEhTn_4E"
+	)
+	t.Setenv("DOUYIN_COOKIE", "sessionid=acct_lookup_cookie")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/user/profile/self/" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status_code":0,"user":{"sec_uid":"` + anchorSelfSecUID + `"}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var capturedAnchor string
+	var capturedJS string
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:            httpxtest.NewHostRewriteClient(srv),
+		PageDelay:         &zeroDelay,
+		EnableBrowserAuth: true,
+		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
+			capturedAnchor = targetURL
+			capturedJS = asyncJSExpr
+			if strings.Contains(asyncJSExpr, `"618554732"`) {
+				return `{
+					"resolved_sec_uid": "` + targetSecUID + `",
+					"http_status": 200,
+					"status_code": 0,
+					"has_more": true,
+					"max_cursor": 1790000000000,
+					"has_aweme_list": true,
+					"aweme_list": [
+						{
+							"aweme_id": "7700000000000000732",
+							"desc": "抖音号精确匹配作品",
+							"create_time": 1735660800,
+							"author": {"uid": "83563846448", "sec_uid": "` + targetSecUID + `", "nickname": "GRZB"},
+							"images": [{"url_list": ["https://p3-sign.douyinpic.com/grzb1.jpg"]}]
+						}
+					]
+				}`, nil
+			}
+			return `{"user_not_found": true, "http_status": 200, "aweme_list": []}`, nil
+		},
+	})
+
+	// 1. Exact Douyin account ID ("@618554732" -> "618554732") resolves sec_uid and returns works + pagination.sec_uid.
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: "@618554732"})
+	if err != nil {
+		t.Fatalf("Parse(@618554732) failed: %v", err)
+	}
+	if capturedAnchor != "https://www.douyin.com/user/"+anchorSelfSecUID {
+		t.Errorf("expected fast self profile anchor URL, got %q", capturedAnchor)
+	}
+	if !strings.Contains(capturedJS, `"618554732"`) {
+		t.Errorf("expected normalized accountId in JS")
+	}
+	pag, ok := res.ExtraFields["pagination"].(Pagination)
+	if !ok || pag.SecUID != targetSecUID || !pag.HasMore {
+		t.Fatalf("expected pagination.SecUID=%q, got %+v", targetSecUID, res.ExtraFields["pagination"])
+	}
+
+	// 2. Non-existent Douyin account ID returns 404 NotFound (never mismatched to similar accounts).
+	_, err = parser.Parse(context.Background(), &registry.ParseRequest{ID: "nonexistent_account_999"})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeNotFound {
+		t.Fatalf("expected 404 NotFound for unmatched account ID, got %v", err)
+	}
+}
+
+func TestParse_EnrichesZeroVideoPlayCountViaCookieFreeAID392139AndOmitsMaskedGalleryZero(t *testing.T) {
+	const (
+		secUID = "MS4wLjABAAAA_enrich_play_count_1"
+		vidID  = "7676367575256706929"
+		imgID  = "7593409182155691173"
+	)
+	t.Setenv("DOUYIN_COOKIE", "sessionid=secret_session_must_not_leak")
+
+	var detailCalls atomic.Int32
+	var detailCookieLeaks atomic.Int32
+	var imgDetailCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/aweme/post/":
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"has_more": 0,
+				"max_cursor": 0,
+				"aweme_list": [
+					{
+						"aweme_id": "` + vidID + `",
+						"desc": "他人主页视频",
+						"create_time": 1735660800,
+						"author": {"uid": "83563846448", "sec_uid": "` + secUID + `", "nickname": "GRZB"},
+						"statistics": {"play_count": 0, "digg_count": 4550, "comment_count": 105},
+						"video": {
+							"duration": 10000,
+							"play_addr": {"url_list": ["https://v3-web.douyinvod.com/play/v1.mp4"]}
+						}
+					},
+					{
+						"aweme_id": "` + imgID + `",
+						"desc": "他人主页图集",
+						"create_time": 1735660700,
+						"author": {"uid": "83563846448", "sec_uid": "` + secUID + `", "nickname": "GRZB"},
+						"statistics": {"play_count": 0, "digg_count": 204782, "comment_count": 844},
+						"images": [{"url_list": ["https://p3-sign.douyinpic.com/img1.jpg"]}]
+					}
+				]
+			}`))
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			detailCalls.Add(1)
+			if r.Header.Get("Cookie") != "" {
+				detailCookieLeaks.Add(1)
+			}
+			if r.URL.Query().Get("aweme_id") == imgID {
+				imgDetailCalls.Add(1)
+			}
+			if r.URL.Query().Get("aid") != "392139" {
+				t.Errorf("expected aid=392139, got %q", r.URL.Query().Get("aid"))
+			}
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "` + vidID + `",
+					"statistics": {"play_count": 41924, "digg_count": 4550}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	parser := NewWithOptions(Options{
+		Client:    httpxtest.NewHostRewriteClient(srv),
+		PageDelay: &zeroDelay,
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: secUID})
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if detailCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 detail call (video only), got %d", detailCalls.Load())
+	}
+	if imgDetailCalls.Load() != 0 {
+		t.Fatalf("expected 0 detail calls for image gallery, got %d", imgDetailCalls.Load())
+	}
+	if detailCookieLeaks.Load() != 0 {
+		t.Fatalf("expected 0 Cookie headers leaked to api.amemv.com, got %d", detailCookieLeaks.Load())
+	}
+
+	items := res.CustomData.([]*contract.MediaData)
+	vidStats := items[0].Extra["statistics"].(*contract.Statistics)
+	if vidStats.PlayCount == nil || *vidStats.PlayCount != 41924 {
+		t.Fatalf("expected enriched video play_count=41924, got %+v", vidStats)
+	}
+	imgStats := items[1].Extra["statistics"].(*contract.Statistics)
+	if imgStats.PlayCount != nil {
+		t.Fatalf("expected masked gallery play_count omitted (nil), got %d", *imgStats.PlayCount)
+	}
+	if imgStats.DiggCount == nil || *imgStats.DiggCount != 204782 {
+		t.Fatalf("expected gallery digg_count=204782 preserved, got %+v", imgStats)
+	}
+}

@@ -33,7 +33,7 @@ var (
 	kuaishouPhotoPathRe    = regexp.MustCompile(`^/fw/photo/[A-Za-z0-9_-]+/?$`)
 
 	// Douyin homepage auto-detection patterns (matching internal/platforms/douyinhome).
-	douyinUserPathRe = regexp.MustCompile(`/user/([A-Za-z0-9_-]{6,256})`)
+	douyinUserPathRe = regexp.MustCompile(`/user/(self|[A-Za-z0-9_-]{6,256})(?:[/?#]|$)`)
 	douyinSecUIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{6,256}$`)
 )
 

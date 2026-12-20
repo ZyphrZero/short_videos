@@ -54,8 +54,11 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 	reg := registry.New()
 	reg.MustRegister(
 		douyinhome.NewWithOptions(douyinhome.Options{
-			Client:       client,
-			SessionStore: dyParser.SessionStore(),
+			Client:            client,
+			SessionStore:      dyParser.SessionStore(),
+			EnableBrowserAuth: opts.EnableDouyinBrowserAuth,
+			BrowserBin:        opts.DouyinBrowserBin,
+			BrowserProxy:      opts.DouyinBrowserProxy,
 		}),
 		dyParser,
 		kuaishou.New(client),

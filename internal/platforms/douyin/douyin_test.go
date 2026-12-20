@@ -1237,3 +1237,48 @@ func TestParserIntegration_QRAuthCookiePriorityAndCommentsWiring(t *testing.T) {
 		t.Fatalf("expected explicit req.Cookie override injected into CDP, got %+v", lastInjectedCookies)
 	}
 }
+
+func TestMaskedZeroPlayCountOmittedOnGalleryAID6383(t *testing.T) {
+	const imgID = "7593409182155691173"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/aweme/v1/aweme/detail/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("aid") == "392139" {
+			_, _ = w.Write([]byte(`{"status_code": 0, "aweme_detail": null}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"status_code": 0,
+			"aweme_detail": {
+				"aweme_id": "` + imgID + `",
+				"desc": "他人图集作品",
+				"create_time": 1735660800,
+				"author": {"uid": "83563846448", "nickname": "GRZB"},
+				"statistics": {"play_count": 0, "digg_count": 204782, "comment_count": 844},
+				"images": [{"url_list": ["https://p3-sign.douyinpic.com/pic1.jpg"]}]
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	parser := New(httpxtest.NewHostRewriteClient(srv))
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: imgID})
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	raw, _ := contract.Marshal(res.ToResponse())
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	stats := env["data"].(map[string]any)["extra"].(map[string]any)["statistics"].(map[string]any)
+	if _, hasPlay := stats["play_count"]; hasPlay {
+		t.Fatalf("expected masked play_count:0 to be omitted from aid=6383 gallery, got %+v", stats)
+	}
+	if stats["digg_count"].(float64) != 204782 {
+		t.Fatalf("expected digg_count=204782 preserved, got %+v", stats)
+	}
+}
