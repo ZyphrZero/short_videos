@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,19 +24,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx/httpxtest"
 	"github.com/jiuhunwl/short_videos/internal/registry"
 )
 
 type mockBrowserPage struct {
-	mu           sync.Mutex
-	currentURL   string
-	navHistory   []string
-	setCookies   []cdpCookie
-	liveCookies  []cdpCookie
-	qrStatusStep int
-	closed       atomic.Bool
-	evalHandler  func(currentURL, expr string, awaitPromise bool) (string, error)
+	mu             sync.Mutex
+	currentURL     string
+	navHistory     []string
+	setCookies     []cdpCookie
+	liveCookies    []cdpCookie
+	getCookiesErr  error
+	qrStatusStep   int
+	closed         atomic.Bool
+	closeDelay     time.Duration
+	onClose        func()
+	evalHandler    func(currentURL, expr string, awaitPromise bool) (string, error)
 }
 
 func (m *mockBrowserPage) Navigate(_ context.Context, targetURL string) error {
@@ -59,6 +65,9 @@ func (m *mockBrowserPage) EvalString(_ context.Context, expression string, await
 func (m *mockBrowserPage) GetCookies(_ context.Context, _ []string) ([]cdpCookie, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.getCookiesErr != nil {
+		return nil, m.getCookiesErr
+	}
 	out := make([]cdpCookie, len(m.liveCookies))
 	copy(out, m.liveCookies)
 	return out, nil
@@ -72,7 +81,13 @@ func (m *mockBrowserPage) SetCookies(_ context.Context, cookies []cdpCookie) err
 }
 
 func (m *mockBrowserPage) Close() {
+	if m.closeDelay > 0 {
+		time.Sleep(m.closeDelay)
+	}
 	m.closed.Store(true)
+	if m.onClose != nil {
+		m.onClose()
+	}
 }
 
 func buildSyntheticPNGBytes() []byte {
@@ -563,5 +578,645 @@ func TestResolveBrowserProxyArgs(t *testing.T) {
 	filtered := envWithoutProxyVars([]string{"PATH=/usr/bin", "HTTP_PROXY=http://127.0.0.1:7890", "https_proxy=http://127.0.0.1:7890", "ALL_PROXY=socks5://127.0.0.1:7890", "HOME=/tmp"})
 	if len(filtered) != 2 || filtered[0] != "PATH=/usr/bin" || filtered[1] != "HOME=/tmp" {
 		t.Fatalf("unexpected envWithoutProxyVars output: %v", filtered)
+	}
+}
+
+func newInstantQRDataURI() string {
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buildSyntheticPNGBytes())
+}
+
+func TestQRAuthSyncCloseLogoutAndPostCloseReject(t *testing.T) {
+	sessionDir := t.TempDir()
+	dataURI := newInstantQRDataURI()
+
+	var pagesMu sync.Mutex
+	var createdPages []*mockBrowserPage
+	var closeCompleted atomic.Int32
+
+	launcher := func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+		mp := &mockBrowserPage{
+			currentURL: initialURL,
+			closeDelay: 60 * time.Millisecond,
+			onClose: func() {
+				closeCompleted.Add(1)
+			},
+		}
+		mp.evalHandler = func(curURL, _ string, _ bool) (string, error) {
+			return fmt.Sprintf(`{"href":%q,"qr_id":"qr_sync_1","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+		}
+		pagesMu.Lock()
+		createdPages = append(createdPages, mp)
+		pagesMu.Unlock()
+		return mp, nil
+	}
+
+	p := NewWithOptions(Options{
+		EnableBrowserAuth: true,
+		SessionDir:        sessionDir,
+		browserLauncher:   launcher,
+	})
+
+	ctx := context.Background()
+	if _, err := p.CreateLoginQRCode(ctx, "rednote"); err != nil {
+		t.Fatalf("first CreateLoginQRCode failed: %v", err)
+	}
+	if _, err := p.CreateLoginQRCode(ctx, "rednote"); err != nil {
+		t.Fatalf("second CreateLoginQRCode failed: %v", err)
+	}
+
+	// Logout MUST synchronously wait for all active browser pages to finish closing,
+	// yet keep the coordinator open for subsequent logins.
+	if err := p.Logout(); err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	if got := closeCompleted.Load(); got != 2 {
+		t.Fatalf("expected Logout to synchronously close both pages before returning, got %d", got)
+	}
+
+	// Coordinator MUST remain usable after Logout.
+	if _, err := p.CreateLoginQRCode(ctx, "rednote"); err != nil {
+		t.Fatalf("CreateLoginQRCode after Logout failed: %v", err)
+	}
+
+	// Close MUST synchronously wait for the active page to finish closing.
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := closeCompleted.Load(); got != 3 {
+		t.Fatalf("expected Close to synchronously close active page before returning, got %d", got)
+	}
+
+	// Subsequent CreateLoginQRCode after Close MUST fail immediately without launching a browser.
+	if _, err := p.CreateLoginQRCode(ctx, "rednote"); err == nil {
+		t.Fatalf("expected CreateLoginQRCode after Close to fail")
+	}
+
+	// Verify in-flight CreateQRCode finishing after Close() closes its newly launched page and never leaks an orphan flow.
+	launchEntered := make(chan struct{})
+	releaseLaunch := make(chan struct{})
+	var orphanPage *mockBrowserPage
+	p2 := NewWithOptions(Options{
+		EnableBrowserAuth: true,
+		SessionDir:        t.TempDir(),
+		browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+			close(launchEntered)
+			<-releaseLaunch
+			mp := &mockBrowserPage{currentURL: initialURL}
+			mp.evalHandler = func(curURL, _ string, _ bool) (string, error) {
+				return fmt.Sprintf(`{"href":%q,"qr_id":"qr_race","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+			}
+			orphanPage = mp
+			return mp, nil
+		},
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p2.CreateLoginQRCode(ctx, "rednote")
+		errCh <- err
+	}()
+	<-launchEntered
+	_ = p2.Close()
+	close(releaseLaunch)
+	if err := <-errCh; err == nil {
+		t.Fatalf("expected in-flight CreateLoginQRCode to fail after Close()")
+	}
+	if orphanPage == nil || !orphanPage.closed.Load() {
+		t.Fatalf("expected newly launched page to be synchronously closed when coordinator was already closed")
+	}
+}
+
+func TestQRAuthPreLaunchConcurrencySemaphore(t *testing.T) {
+	dataURI := newInstantQRDataURI()
+	entered := make(chan struct{}, maxConcurrentQRCreates)
+	release := make(chan struct{})
+	var launchCalls atomic.Int32
+
+	p := NewWithOptions(Options{
+		EnableBrowserAuth: true,
+		SessionDir:        t.TempDir(),
+		browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+			launchCalls.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			mp := &mockBrowserPage{currentURL: initialURL}
+			mp.evalHandler = func(curURL, _ string, _ bool) (string, error) {
+				return fmt.Sprintf(`{"href":%q,"qr_id":"qr_sem","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+			}
+			return mp, nil
+		},
+	})
+	t.Cleanup(func() { _ = p.Close() })
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	errs := make([]error, maxConcurrentQRCreates)
+	for i := 0; i < maxConcurrentQRCreates; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = p.CreateLoginQRCode(ctx, "rednote")
+		}(i)
+	}
+	for i := 0; i < maxConcurrentQRCreates; i++ {
+		<-entered
+	}
+
+	// 3rd concurrent request MUST be rejected with 429 BEFORE launcher() is ever invoked.
+	_, err429 := p.CreateLoginQRCode(ctx, "rednote")
+	if err429 == nil {
+		t.Fatalf("expected 429 error when concurrent CreateQRCode semaphore is saturated")
+	}
+	var appErr *contract.AppError
+	if !errors.As(err429, &appErr) || appErr.Code != contract.CodeTooManyRequests {
+		t.Fatalf("expected CodeTooManyRequests (429), got %v", err429)
+	}
+	if got := launchCalls.Load(); got != int32(maxConcurrentQRCreates) {
+		t.Fatalf("launcher must NOT be called when semaphore saturated: got %d launches, want %d", got, maxConcurrentQRCreates)
+	}
+
+	close(release)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("initial CreateLoginQRCode[%d] failed: %v", i, err)
+		}
+	}
+
+	// After slots are released, a subsequent call succeeds.
+	if _, err := p.CreateLoginQRCode(ctx, "rednote"); err != nil {
+		t.Fatalf("expected CreateLoginQRCode to succeed after semaphore release, got %v", err)
+	}
+}
+
+func TestQRAuthFailFastOnCDPClosedAndDualProbeError(t *testing.T) {
+	dataURI := newInstantQRDataURI()
+
+	t.Run("ErrCDPClosed fails fast to expired", func(t *testing.T) {
+		var mp *mockBrowserPage
+		p := NewWithOptions(Options{
+			EnableBrowserAuth: true,
+			SessionDir:        t.TempDir(),
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				page := &mockBrowserPage{currentURL: initialURL}
+				page.evalHandler = func(curURL, expr string, _ bool) (string, error) {
+					if strings.Contains(expr, "img.qrcode-img") {
+						return fmt.Sprintf(`{"href":%q,"qr_id":"qr_closed","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+					}
+					return "", ErrCDPClosed
+				}
+				mp = page
+				return page, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		created, err := p.CreateLoginQRCode(context.Background(), "rednote")
+		if err != nil {
+			t.Fatalf("CreateLoginQRCode failed: %v", err)
+		}
+		st, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil {
+			t.Fatalf("GetLoginQRCodeStatus failed: %v", err)
+		}
+		if st.Status != "expired" || st.LoggedIn || st.ExpiresIn != 0 {
+			t.Fatalf("expected fail-fast expired status on ErrCDPClosed, got %+v", st)
+		}
+		deadline := time.Now().Add(time.Second)
+		for !mp.closed.Load() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !mp.closed.Load() {
+			t.Fatalf("expected browser page to be closed on ErrCDPClosed")
+		}
+	})
+
+	t.Run("dual probe error fails fast while single transient eval error stays waiting", func(t *testing.T) {
+		var mp *mockBrowserPage
+		p := NewWithOptions(Options{
+			EnableBrowserAuth: true,
+			SessionDir:        t.TempDir(),
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				page := &mockBrowserPage{currentURL: initialURL}
+				page.evalHandler = func(curURL, expr string, _ bool) (string, error) {
+					if strings.Contains(expr, "img.qrcode-img") {
+						return fmt.Sprintf(`{"href":%q,"qr_id":"qr_dual","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+					}
+					return "", errors.New("execution context destroyed")
+				}
+				mp = page
+				return page, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		created, err := p.CreateLoginQRCode(context.Background(), "rednote")
+		if err != nil {
+			t.Fatalf("CreateLoginQRCode failed: %v", err)
+		}
+
+		// Only EvalString fails while GetCookies succeeds -> remains waiting.
+		st1, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || st1.Status != "waiting" {
+			t.Fatalf("expected waiting when only eval fails transiently, got err=%v st=%+v", err, st1)
+		}
+
+		// Now both EvalString and GetCookies fail while ctx is alive -> fail-fast expired.
+		mp.mu.Lock()
+		mp.getCookiesErr = errors.New("broken pipe")
+		mp.mu.Unlock()
+		st2, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || st2.Status != "expired" || st2.ExpiresIn != 0 {
+			t.Fatalf("expected fail-fast expired on dual probe failure, got err=%v st=%+v", err, st2)
+		}
+	})
+}
+
+func TestQRAuthSaveErrorTruthfulMessageAndSkipExpiredVictims(t *testing.T) {
+	dataURI := newInstantQRDataURI()
+
+	t.Run("disk persistence failure reports truthful message instead of claiming persisted", func(t *testing.T) {
+		blockerFile := filepath.Join(t.TempDir(), "not_a_dir")
+		if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile blocker: %v", err)
+		}
+		var mp *mockBrowserPage
+		p := NewWithOptions(Options{
+			EnableBrowserAuth: true,
+			SessionDir:        blockerFile, // MkdirAll(blockerFile) fails because it's a regular file
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				page := &mockBrowserPage{currentURL: initialURL}
+				page.evalHandler = func(curURL, expr string, _ bool) (string, error) {
+					if strings.Contains(expr, "img.qrcode-img") {
+						return fmt.Sprintf(`{"href":%q,"qr_id":"qr_saveerr","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+					}
+					return fmt.Sprintf(`{"href":%q,"qr_id":"qr_saveerr","qr_status":"confirmed","logged_in":true,"is_guest":false,"user_id":"u1","nickname":"内存会话"}`, curURL), nil
+				}
+				mp = page
+				return page, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		created, err := p.CreateLoginQRCode(context.Background(), "rednote")
+		if err != nil {
+			t.Fatalf("CreateLoginQRCode failed: %v", err)
+		}
+		mp.mu.Lock()
+		mp.liveCookies = []cdpCookie{
+			{Name: "web_session", Value: "040069mem_only_token_123456", Domain: ".rednote.com", Path: "/", HTTPOnly: true, Secure: true},
+		}
+		mp.mu.Unlock()
+
+		st, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil {
+			t.Fatalf("GetLoginQRCodeStatus failed: %v", err)
+		}
+		if st.Status != "confirmed" || !st.LoggedIn || st.Session == nil || st.Session.Persisted {
+			t.Fatalf("expected confirmed in-memory session with Persisted=false, got %+v", st)
+		}
+		if strings.Contains(st.Message, "完成受限持久化") || !strings.Contains(st.Message, "持久化保存失败") {
+			t.Fatalf("expected truthful persistence failure message, got %q", st.Message)
+		}
+	})
+
+	t.Run("registerFlow skips expired victims when counting liveIDs", func(t *testing.T) {
+		store := newSessionStore(t.TempDir())
+		coord := newQRAuthCoordinator("", "", store, nil)
+		t.Cleanup(func() { coord.Close() })
+
+		now := time.Now()
+		pageLive := &mockBrowserPage{}
+		pageExpired := &mockBrowserPage{}
+		pageNew := &mockBrowserPage{}
+
+		flowLive := &activeQRFlow{
+			sessionID: "flow_live",
+			site:      scopeRedNote,
+			createdAt: now,
+			expiresAt: now.Add(5 * time.Minute),
+			page:      pageLive,
+		}
+		flowExpired := &activeQRFlow{
+			sessionID: "flow_expired",
+			site:      scopeRedNote,
+			createdAt: now.Add(-6 * time.Minute),
+			expiresAt: now.Add(-10 * time.Second),
+			page:      pageExpired,
+		}
+		coord.mu.Lock()
+		coord.flows[flowLive.sessionID] = flowLive
+		coord.flows[flowExpired.sessionID] = flowExpired
+		coord.order = []string{flowLive.sessionID, flowExpired.sessionID}
+		coord.mu.Unlock()
+
+		flowNew := &activeQRFlow{
+			sessionID: "flow_new",
+			site:      scopeRedNote,
+			createdAt: now,
+			expiresAt: now.Add(5 * time.Minute),
+			page:      pageNew,
+		}
+		if err := coord.registerFlow(flowNew); err != nil {
+			t.Fatalf("registerFlow failed: %v", err)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for !pageExpired.closed.Load() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !pageExpired.closed.Load() {
+			t.Fatalf("expected expired victim page to be closed")
+		}
+		flowLive.mu.Lock()
+		stillHasPage := flowLive.page != nil
+		liveStatus := flowLive.finalStatus
+		flowLive.mu.Unlock()
+		if !stillHasPage || liveStatus != "" || pageLive.closed.Load() {
+			t.Fatalf("legitimate live flow MUST NOT be evicted when expired victim frees a slot: hasPage=%v status=%q closed=%v", stillHasPage, liveStatus, pageLive.closed.Load())
+		}
+	})
+}
+
+func TestSessionStoreConcurrentSaveClearSerialization(t *testing.T) {
+	dir := t.TempDir()
+	st := newSessionStore(dir)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				if (worker+i)%2 == 0 {
+					_ = st.Save(scopeXiaohongshu, []cdpCookie{
+						{Name: "web_session", Value: fmt.Sprintf("040069tok_%d_%d", worker, i), Domain: ".xiaohongshu.com", Path: "/"},
+					}, &AuthUserSummary{UserID: fmt.Sprintf("u_%d", worker)})
+				} else {
+					_ = st.Clear()
+				}
+				_ = st.Info("")
+				_ = st.CookieHeaderForScope(scopeXiaohongshu)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Final Clear must leave memory and disk consistently empty.
+	if err := st.Clear(); err != nil {
+		t.Fatalf("final Clear failed: %v", err)
+	}
+	if info := st.Info(""); info.LoggedIn || info.Persisted {
+		t.Fatalf("expected LoggedIn=false Persisted=false after final Clear, got %+v", info)
+	}
+	if _, err := os.Stat(filepath.Join(dir, sessionFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected session file removed after final Clear, err=%v", err)
+	}
+
+	// Final Save must leave memory and disk consistently populated.
+	if err := st.Save(scopeXiaohongshu, []cdpCookie{
+		{Name: "web_session", Value: "040069final_ok", Domain: ".xiaohongshu.com", Path: "/"},
+	}, &AuthUserSummary{UserID: "u_final"}); err != nil {
+		t.Fatalf("final Save failed: %v", err)
+	}
+	if info := st.Info(""); !info.LoggedIn || !info.Persisted {
+		t.Fatalf("expected LoggedIn=true Persisted=true after final Save, got %+v", info)
+	}
+	if _, err := os.Stat(filepath.Join(dir, sessionFileName)); err != nil {
+		t.Fatalf("expected session file present after final Save, err=%v", err)
+	}
+}
+
+func startMockCDPWSServer(t *testing.T, handler func(conn net.Conn, br *bufio.Reader)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		req, reqErr := http.ReadRequest(br)
+		if reqErr != nil {
+			return
+		}
+		secKey := strings.TrimSpace(req.Header.Get("Sec-WebSocket-Key"))
+		sum := sha1.Sum([]byte(secKey + wsGUID))
+		acceptVal := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acceptVal)
+
+		handler(conn, br)
+	}()
+	return "ws://" + ln.Addr().String() + "/devtools/page/test"
+}
+
+func readOneMaskedClientFrame(br *bufio.Reader) error {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return err
+	}
+	payloadLen := int(hdr[1] & 0x7f)
+	if payloadLen == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return err
+		}
+		payloadLen = int(binary.BigEndian.Uint16(ext[:]))
+	}
+	var maskKey [4]byte
+	if _, err := io.ReadFull(br, maskKey[:]); err != nil {
+		return err
+	}
+	payload := make([]byte, payloadLen)
+	_, err := io.ReadFull(br, payload)
+	return err
+}
+
+func TestCDPWSConnClosesOnErrorCancelAndCloseFrame(t *testing.T) {
+	t.Run("Close opcode 0x8 closes connection and marks closed", func(t *testing.T) {
+		wsURL := startMockCDPWSServer(t, func(conn net.Conn, br *bufio.Reader) {
+			if err := readOneMaskedClientFrame(br); err != nil {
+				return
+			}
+			// Send unmasked RFC 6455 Close frame (FIN=1, opcode=0x8, len=0)
+			_, _ = conn.Write([]byte{0x88, 0x00})
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ws, err := dialCDPWebSocket(ctx, wsURL)
+		if err != nil {
+			t.Fatalf("dialCDPWebSocket failed: %v", err)
+		}
+		defer ws.Close()
+
+		_, callErr := ws.Call(ctx, "Runtime.evaluate", map[string]any{"expression": "1"})
+		if !errors.Is(callErr, ErrCDPClosed) {
+			t.Fatalf("expected ErrCDPClosed on Close frame, got %v", callErr)
+		}
+		if !ws.closed.Load() {
+			t.Fatalf("expected ws.closed=true after receiving Close opcode 0x8")
+		}
+		if _, err2 := ws.Call(ctx, "Runtime.evaluate", nil); !errors.Is(err2, ErrCDPClosed) {
+			t.Fatalf("expected subsequent Call on closed ws to fail immediately with ErrCDPClosed, got %v", err2)
+		}
+	})
+
+	t.Run("timeout mid-read closes connection preventing stream desync", func(t *testing.T) {
+		serverRelease := make(chan struct{})
+		t.Cleanup(func() { close(serverRelease) })
+		wsURL := startMockCDPWSServer(t, func(conn net.Conn, br *bufio.Reader) {
+			if err := readOneMaskedClientFrame(br); err != nil {
+				return
+			}
+			// Send partial frame header without payload so client blocks mid-frame until timeout
+			_, _ = conn.Write([]byte{0x81, 0x10, '{', '"', 'i'})
+			<-serverRelease
+		})
+		ws, err := dialCDPWebSocket(context.Background(), wsURL)
+		if err != nil {
+			t.Fatalf("dialCDPWebSocket failed: %v", err)
+		}
+		defer ws.Close()
+
+		callCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		_, callErr := ws.Call(callCtx, "Runtime.evaluate", map[string]any{"expression": "1"})
+		if !errors.Is(callErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on mid-frame timeout, got %v", callErr)
+		}
+		if !ws.closed.Load() {
+			t.Fatalf("expected ws.closed=true immediately after readMessage timeout error")
+		}
+		if _, err2 := ws.Call(context.Background(), "Runtime.evaluate", nil); !errors.Is(err2, ErrCDPClosed) {
+			t.Fatalf("expected subsequent Call after timeout to return ErrCDPClosed, got %v", err2)
+		}
+	})
+
+	t.Run("Browser.close EOF triggers graceful waitDone and cleans profileDir", func(t *testing.T) {
+		profileDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(profileDir, "Preferences"), []byte("{}"), 0o600); err != nil {
+			t.Fatalf("seed profileDir failed: %v", err)
+		}
+		browserCloseSeen := make(chan struct{})
+		wsURL := startMockCDPWSServer(t, func(conn net.Conn, br *bufio.Reader) {
+			if err := readOneMaskedClientFrame(br); err != nil {
+				return
+			}
+			close(browserCloseSeen)
+			// Simulate Chromium closing TCP immediately upon receiving Browser.close (io.EOF)
+		})
+		ws, err := dialCDPWebSocket(context.Background(), wsURL)
+		if err != nil {
+			t.Fatalf("dialCDPWebSocket failed: %v", err)
+		}
+
+		waitDone := make(chan struct{})
+		go func() {
+			<-browserCloseSeen
+			time.Sleep(80 * time.Millisecond)
+			close(waitDone)
+		}()
+
+		sess := &cdpBrowserSession{
+			profileDir: profileDir,
+			ws:         ws,
+			waitDone:   waitDone,
+		}
+		start := time.Now()
+		sess.Close()
+		elapsed := time.Since(start)
+		if elapsed < 50*time.Millisecond {
+			t.Fatalf("expected Close() to wait for graceful waitDone after Browser.close EOF, returned in %v", elapsed)
+		}
+		if _, statErr := os.Stat(profileDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected profileDir removed after Close(), statErr=%v", statErr)
+		}
+	})
+}
+
+func TestCDPProcHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_XHS_CDP_HELPER_PROCESS") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func TestCDPProcessTreeKillAndCleanup(t *testing.T) {
+	profileDir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCDPProcHelperProcess$")
+	cmd.Env = append(os.Environ(), "GO_WANT_XHS_CDP_HELPER_PROCESS=1")
+	configureCDPProcessAttrs(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper subprocess failed: %v", err)
+	}
+	procHandle := attachCDPProcessTree(cmd)
+	if !procHandle.hasProcessTreeGuard() {
+		t.Fatalf("expected OS process-tree guard (Windows Job Object / Unix pgid) to attach cleanly")
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+	}()
+
+	sess := &cdpBrowserSession{
+		cmd:        cmd,
+		profileDir: profileDir,
+		proc:       procHandle,
+		waitDone:   waitDone,
+	}
+	sess.Close()
+
+	if runtime.GOOS == "windows" && procHandle.hasProcessTreeGuard() {
+		t.Fatalf("expected Windows Job Object handle to be closed and cleared after Close()")
+	}
+
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected helper subprocess tree to terminate cleanly via cdpBrowserSession.Close()")
+	}
+	if _, err := os.Stat(profileDir); !os.IsNotExist(err) {
+		t.Fatalf("expected profileDir removed after process tree exit, err=%v", err)
+	}
+}
+
+func TestCommentStatusErrorReasonSchema(t *testing.T) {
+	clean := CommentStatus{
+		Requested: true,
+		Loaded:    true,
+		Source:    "web_session_paginated",
+	}
+	rawClean, err := json.Marshal(clean)
+	if err != nil {
+		t.Fatalf("marshal clean CommentStatus: %v", err)
+	}
+	if strings.Contains(string(rawClean), "error_reason") {
+		t.Fatalf("expected error_reason omitted when empty, got %s", rawClean)
+	}
+
+	withErr := CommentStatus{
+		Requested:   true,
+		Loaded:      false,
+		HasMore:     true,
+		Source:      "web_session_paginated",
+		ErrorReason: "login_required",
+	}
+	rawErr, err := json.Marshal(withErr)
+	if err != nil {
+		t.Fatalf("marshal error CommentStatus: %v", err)
+	}
+	if !strings.Contains(string(rawErr), `"error_reason":"login_required"`) {
+		t.Fatalf("expected error_reason serialized when non-empty, got %s", rawErr)
 	}
 }

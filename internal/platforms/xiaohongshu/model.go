@@ -566,6 +566,7 @@ type CommentStatus struct {
 	VideoCount     int    `json:"video_count,omitempty"`
 	CommentCount   int    `json:"comment_count,omitempty"`
 	Source         string `json:"source"`
+	ErrorReason    string `json:"error_reason,omitempty"`
 }
 
 // UnifiedMediaItem is the single ordered polymorphic media descriptor under `data.extra.media_items`.

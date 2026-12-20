@@ -125,6 +125,8 @@ type cdpBrowserSession struct {
 	profileDir string
 	port       int
 	ws         *cdpWSConn
+	proc       *cdpProcHandle
+	waitDone   chan struct{}
 	closeOnce  sync.Once
 }
 
@@ -192,6 +194,7 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-background-networking",
+		"--disable-crash-reporter",
 		"--disable-sync",
 		"--disable-extensions",
 		"--disable-popup-blocking",
@@ -205,8 +208,9 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 	args = append(args, initialURL)
 
 	// Detach from caller's short request ctx so QR polling sessions survive across HTTP calls;
-	// explicit Close() or TTL reaper always terminates the subprocess.
+	// explicit Close() or TTL reaper always terminates the subprocess tree.
 	cmd := exec.Command(binPath, args...)
+	configureCDPProcessAttrs(cmd)
 	if stripProxyEnv {
 		cmd.Env = envWithoutProxyVars(os.Environ())
 	}
@@ -215,10 +219,19 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 		return nil, fmt.Errorf("xiaohongshu: start headless browser: %w", startErr)
 	}
 
+	procHandle := attachCDPProcessTree(cmd)
+	waitDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+	}()
+
 	sess := &cdpBrowserSession{
 		cmd:        cmd,
 		profileDir: profileDir,
 		port:       port,
+		proc:       procHandle,
+		waitDone:   waitDone,
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, cdpStartupTimeout)
@@ -323,15 +336,45 @@ func (s *cdpBrowserSession) Close() {
 		return
 	}
 	s.closeOnce.Do(func() {
+		sentBrowserClose := false
 		if s.ws != nil {
-			// Best-effort Browser.close before killing process
+			// Best-effort Browser.close before forcing process-tree termination.
+			// Chromium frequently drops the DevTools WebSocket before sending a JSON-RPC reply
+			// to Browser.close, so nil / ErrCDPClosed / io.EOF on an open connection count as delivered.
+			wasOpen := !s.ws.closed.Load()
 			closeCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-			_, _ = s.ws.Call(closeCtx, "Browser.close", nil)
+			_, err := s.ws.Call(closeCtx, "Browser.close", nil)
 			cancel()
+			if wasOpen && (err == nil || errors.Is(err, ErrCDPClosed) || errors.Is(err, io.EOF)) {
+				sentBrowserClose = true
+			}
 			_ = s.ws.Close()
 		}
-		if s.cmd != nil && s.cmd.Process != nil {
+
+		exited := false
+		if s.waitDone != nil && sentBrowserClose {
+			select {
+			case <-s.waitDone:
+				exited = true
+			case <-time.After(2 * time.Second):
+			}
+		}
+
+		if s.proc != nil {
+			if !exited {
+				s.proc.KillTree()
+			}
+			s.proc.Release()
+		} else if !exited && s.cmd != nil && s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()
+		}
+
+		if s.waitDone != nil && !exited {
+			select {
+			case <-s.waitDone:
+			case <-time.After(2 * time.Second):
+			}
+		} else if s.waitDone == nil && s.cmd != nil && s.cmd.Process != nil {
 			done := make(chan struct{})
 			go func() {
 				_, _ = s.cmd.Process.Wait()
@@ -342,15 +385,35 @@ func (s *cdpBrowserSession) Close() {
 			case <-time.After(2 * time.Second):
 			}
 		}
+
 		if s.profileDir != "" {
-			for attempt := 0; attempt < 4; attempt++ {
-				if os.RemoveAll(s.profileDir) == nil {
-					break
-				}
-				time.Sleep(120 * time.Millisecond)
-			}
+			removeProfileDirWithBackoff(s.profileDir)
 		}
 	})
+}
+
+func removeProfileDirWithBackoff(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	if os.RemoveAll(dir) == nil {
+		return
+	}
+	delays := []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+		500 * time.Millisecond,
+		550 * time.Millisecond,
+	}
+	for _, d := range delays {
+		time.Sleep(d)
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+	}
 }
 
 func pickFreeLoopbackPort() (int, error) {
@@ -491,8 +554,10 @@ func (w *cdpWSConn) Close() error {
 	if w == nil {
 		return nil
 	}
-	w.closed.Store(true)
-	return w.conn.Close()
+	if !w.closed.Swap(true) {
+		return w.conn.Close()
+	}
+	return nil
 }
 
 func (w *cdpWSConn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -504,6 +569,9 @@ func (w *cdpWSConn) Call(ctx context.Context, method string, params any) (json.R
 
 	if w.closed.Load() {
 		return nil, ErrCDPClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	id := w.nextID.Add(1)
@@ -524,20 +592,37 @@ func (w *cdpWSConn) Call(ctx context.Context, method string, params any) (json.R
 		deadline = d
 	}
 	_ = w.conn.SetDeadline(deadline)
-	defer func() { _ = w.conn.SetDeadline(time.Time{}) }()
+	defer func() {
+		if !w.closed.Load() {
+			_ = w.conn.SetDeadline(time.Time{})
+		}
+	}()
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = w.conn.SetDeadline(time.Now())
-	})
-	defer stopCancel()
+	if ctx.Done() != nil {
+		cancelDone := make(chan struct{})
+		stopCancel := context.AfterFunc(ctx, func() {
+			defer close(cancelDone)
+			_ = w.conn.SetDeadline(time.Now())
+		})
+		defer func() {
+			if !stopCancel() {
+				<-cancelDone
+			}
+		}()
+	}
 
 	if err := w.writeFrame(0x1, reqBytes); err != nil {
+		_ = w.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 
 	for {
 		msgBytes, err := w.readMessage()
 		if err != nil {
+			_ = w.Close()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -647,9 +732,13 @@ func (w *cdpWSConn) readMessage() ([]byte, error) {
 
 		switch opcode {
 		case 0x8: // Close
+			_ = w.Close()
 			return nil, ErrCDPClosed
 		case 0x9: // Ping -> reply Pong
-			_ = w.writeFrame(0xA, chunk)
+			if err := w.writeFrame(0xA, chunk); err != nil {
+				_ = w.Close()
+				return nil, err
+			}
 			continue
 		case 0xA: // Pong
 			continue

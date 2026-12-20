@@ -24,6 +24,8 @@ import (
 const (
 	qrSessionTTL              = 300 * time.Second
 	maxActiveQRSessions       = 2
+	maxConcurrentQRCreates    = 2
+	qrCloseWaitTimeout        = 4 * time.Second
 	defaultCommentMaxPages    = 30
 	maxAllowedCommentMaxPages = 60
 	defaultSubCommentMaxPages = 40
@@ -93,14 +95,18 @@ type activeQRFlow struct {
 	finalMsg        string
 }
 
-func (f *activeQRFlow) closeBrowserLocked() {
+func (f *activeQRFlow) detachBrowserLocked() browserPageHandle {
 	if f.timer != nil {
 		f.timer.Stop()
 		f.timer = nil
 	}
-	if f.page != nil {
-		p := f.page
-		f.page = nil
+	p := f.page
+	f.page = nil
+	return p
+}
+
+func (f *activeQRFlow) closeBrowserLocked() {
+	if p := f.detachBrowserLocked(); p != nil {
 		go p.Close()
 	}
 }
@@ -110,6 +116,8 @@ type qrAuthCoordinator struct {
 	browserBin string
 	launcher   browserLauncherFunc
 	store      *SessionStore
+	createSem  chan struct{}
+	closed     bool
 	flows      map[string]*activeQRFlow
 	order      []string
 }
@@ -122,15 +130,29 @@ func newQRAuthCoordinator(browserBin, browserProxy string, store *SessionStore, 
 		browserBin: browserBin,
 		launcher:   launcher,
 		store:      store,
+		createSem:  make(chan struct{}, maxConcurrentQRCreates),
 		flows:      make(map[string]*activeQRFlow),
 	}
 }
 
-func (m *qrAuthCoordinator) Close() {
+func (m *qrAuthCoordinator) isClosed() bool {
+	if m == nil {
+		return true
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	return closed
+}
+
+func (m *qrAuthCoordinator) drainAndCloseFlows(markClosed bool) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	if markClosed {
+		m.closed = true
+	}
 	flows := make([]*activeQRFlow, 0, len(m.flows))
 	for _, f := range m.flows {
 		flows = append(flows, f)
@@ -139,16 +161,74 @@ func (m *qrAuthCoordinator) Close() {
 	m.order = nil
 	m.mu.Unlock()
 
+	closeFlowsSynchronously(flows, qrCloseWaitTimeout)
+}
+
+func closeFlowsSynchronously(flows []*activeQRFlow, timeout time.Duration) {
+	if len(flows) == 0 {
+		return
+	}
+	pages := make([]browserPageHandle, 0, len(flows))
 	for _, f := range flows {
+		if f == nil {
+			continue
+		}
 		f.mu.Lock()
-		f.closeBrowserLocked()
+		if f.finalStatus == "" {
+			f.finalStatus = "expired"
+			f.finalMsg = "扫码会话已关闭"
+		}
+		if p := f.detachBrowserLocked(); p != nil {
+			pages = append(pages, p)
+		}
 		f.mu.Unlock()
 	}
+	if len(pages) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range pages {
+		wg.Add(1)
+		go func(page browserPageHandle) {
+			defer wg.Done()
+			page.Close()
+		}(p)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+func (m *qrAuthCoordinator) Close() {
+	m.drainAndCloseFlows(true)
 }
 
 func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateOptions) (*QRCodeCreateResult, error) {
 	if m == nil {
 		return nil, contract.ErrInternal("二维码登录组件未初始化")
+	}
+	if m.isClosed() {
+		return nil, contract.ErrInternal("二维码登录组件已关闭")
+	}
+	if m.createSem != nil {
+		select {
+		case m.createSem <- struct{}{}:
+			defer func() { <-m.createSem }()
+		default:
+			return nil, contract.ErrTooManyRequests("当前二维码创建请求过多，请稍后重试")
+		}
 	}
 	sitePref := normalizeQRSitePref(opts.Site)
 	initURL := "https://www.xiaohongshu.com/explore"
@@ -187,6 +267,9 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 	defer ticker.Stop()
 
 	for {
+		if m.isClosed() {
+			return nil, contract.ErrInternal("二维码登录组件已关闭")
+		}
 		probeOut, evalErr := m.probeOrOpenQRModal(pollCtx, page)
 		if evalErr == nil && probeOut != nil {
 			if strings.Contains(strings.ToLower(probeOut.Href), "rednote.com") {
@@ -258,17 +341,10 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 		expiresAt:       now.Add(qrSessionTTL),
 		page:            page,
 	}
-	flow.timer = time.AfterFunc(qrSessionTTL, func() {
-		flow.mu.Lock()
-		if flow.finalStatus == "" {
-			flow.finalStatus = "expired"
-			flow.finalMsg = "二维码已过期，请重新获取"
-		}
-		flow.closeBrowserLocked()
-		flow.mu.Unlock()
-	})
 
-	m.registerFlow(flow)
+	if err := m.registerFlow(flow); err != nil {
+		return nil, err
+	}
 	cleanupOnErr = false
 
 	return &QRCodeCreateResult{
@@ -283,12 +359,17 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 	}, nil
 }
 
-func (m *qrAuthCoordinator) registerFlow(flow *activeQRFlow) {
+func (m *qrAuthCoordinator) registerFlow(flow *activeQRFlow) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return contract.ErrInternal("二维码登录组件已关闭")
+	}
 	// Reap finalized/expired flows and cap active headless processes to maxActiveQRSessions.
 	now := time.Now()
-	var victims []*activeQRFlow
+	var victimPages []browserPageHandle
 	aliveOrder := make([]string, 0, len(m.order)+1)
+	liveIDs := make([]string, 0, len(m.order))
 	for _, id := range m.order {
 		existing, ok := m.flows[id]
 		if !ok {
@@ -297,9 +378,17 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeQRFlow) {
 		existing.mu.Lock()
 		expired := now.After(existing.expiresAt)
 		hasPage := existing.page != nil
-		if expired && existing.finalStatus == "" {
-			existing.finalStatus = "expired"
-			existing.finalMsg = "二维码已过期，请重新获取"
+		if expired {
+			if existing.finalStatus == "" {
+				existing.finalStatus = "expired"
+				existing.finalMsg = "二维码已过期，请重新获取"
+			}
+			if hasPage {
+				if p := existing.detachBrowserLocked(); p != nil {
+					victimPages = append(victimPages, p)
+				}
+				hasPage = false
+			}
 		}
 		existing.mu.Unlock()
 
@@ -309,45 +398,52 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeQRFlow) {
 				delete(m.flows, id)
 				continue
 			}
-		} else if expired && hasPage {
-			victims = append(victims, existing)
+		} else if hasPage {
+			liveIDs = append(liveIDs, id)
 		}
 		aliveOrder = append(aliveOrder, id)
 	}
 
-	// Count still-running browser pages
-	liveIDs := make([]string, 0, len(aliveOrder))
-	for _, id := range aliveOrder {
-		if f := m.flows[id]; f != nil {
-			f.mu.Lock()
-			hasP := f.page != nil
-			f.mu.Unlock()
-			if hasP {
-				liveIDs = append(liveIDs, id)
-			}
-		}
-	}
 	for len(liveIDs) >= maxActiveQRSessions {
 		evictID := liveIDs[0]
 		liveIDs = liveIDs[1:]
 		if old := m.flows[evictID]; old != nil {
-			victims = append(victims, old)
+			old.mu.Lock()
+			if old.finalStatus == "" {
+				old.finalStatus = "expired"
+				old.finalMsg = "二维码已被新会话替换或已过期"
+			}
+			if p := old.detachBrowserLocked(); p != nil {
+				victimPages = append(victimPages, p)
+			}
+			old.mu.Unlock()
 		}
 	}
+
+	flow.mu.Lock()
+	ttl := time.Until(flow.expiresAt)
+	if ttl <= 0 {
+		ttl = qrSessionTTL
+	}
+	flow.timer = time.AfterFunc(ttl, func() {
+		flow.mu.Lock()
+		if flow.finalStatus == "" {
+			flow.finalStatus = "expired"
+			flow.finalMsg = "二维码已过期，请重新获取"
+		}
+		flow.closeBrowserLocked()
+		flow.mu.Unlock()
+	})
+	flow.mu.Unlock()
 
 	m.flows[flow.sessionID] = flow
 	m.order = append(aliveOrder, flow.sessionID)
 	m.mu.Unlock()
 
-	for _, v := range victims {
-		v.mu.Lock()
-		if v.finalStatus == "" {
-			v.finalStatus = "expired"
-			v.finalMsg = "二维码已被新会话替换或已过期"
-		}
-		v.closeBrowserLocked()
-		v.mu.Unlock()
+	for _, p := range victimPages {
+		go p.Close()
 	}
+	return nil
 }
 
 func (m *qrAuthCoordinator) lookupFlow(sessionID string) (*activeQRFlow, error) {
@@ -431,6 +527,20 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 	defer cancel()
 
 	state, stateErr := m.inspectLiveQRState(evalCtx, f.page)
+	if errors.Is(stateErr, ErrCDPClosed) {
+		f.finalStatus = "expired"
+		f.finalMsg = "扫码浏览器会话已断开，请重新生成二维码"
+		f.closeBrowserLocked()
+		return &QRCodeStatusResult{
+			SessionID: f.sessionID,
+			QRID:      f.qrID,
+			Site:      f.site,
+			Status:    "expired",
+			Message:   f.finalMsg,
+			LoggedIn:  false,
+			ExpiresIn: 0,
+		}, nil
+	}
 	cookies, ckErr := f.page.GetCookies(evalCtx, []string{
 		"https://www.xiaohongshu.com",
 		"https://edith.xiaohongshu.com",
@@ -438,6 +548,20 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		"https://webapi.rednote.com",
 		"https://edith.rednote.com",
 	})
+	if errors.Is(ckErr, ErrCDPClosed) || (stateErr != nil && ckErr != nil && ctx.Err() == nil) {
+		f.finalStatus = "expired"
+		f.finalMsg = "扫码浏览器会话已断开，请重新生成二维码"
+		f.closeBrowserLocked()
+		return &QRCodeStatusResult{
+			SessionID: f.sessionID,
+			QRID:      f.qrID,
+			Site:      f.site,
+			Status:    "expired",
+			Message:   f.finalMsg,
+			LoggedIn:  false,
+			ExpiresIn: 0,
+		}, nil
+	}
 
 	hasConfirmedScopeCookie := func(part map[string][]cdpCookie) (xhsOK, rnOK bool) {
 		wsXHS := extractWebSessionValue(part[scopeXiaohongshu])
@@ -500,10 +624,14 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 				Avatar:   toHTTPS(state.Avatar),
 			}
 		}
-		_ = m.store.Save(primaryScope, cookies, userSummary)
+		saveErr := m.store.Save(primaryScope, cookies, userSummary)
 		f.site = primaryScope
 		f.finalStatus = "confirmed"
-		f.finalMsg = "扫码登录成功，会话已在内存生效并完成受限持久化"
+		if saveErr != nil {
+			f.finalMsg = "扫码登录成功，会话已在内存生效，但本地持久化保存失败"
+		} else {
+			f.finalMsg = "扫码登录成功，会话已在内存生效并完成受限持久化"
+		}
 		f.closeBrowserLocked()
 
 		info := m.store.Info(m.browserBin)
@@ -593,7 +721,7 @@ func (m *qrAuthCoordinator) Logout() error {
 	if m == nil {
 		return nil
 	}
-	m.Close()
+	m.drainAndCloseFlows(false)
 	if m.store != nil {
 		return m.store.Clear()
 	}

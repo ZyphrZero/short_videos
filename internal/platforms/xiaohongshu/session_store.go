@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -45,6 +46,7 @@ type persistedSessionRecord struct {
 
 // SessionStore manages hot in-memory TLD-isolated Web credentials backed by atomic 0600 file persistence.
 type SessionStore struct {
+	ioMu        sync.Mutex // serializes disk+memory transactions across Save() and Clear()
 	mu          sync.RWMutex
 	storagePath string
 	record      persistedSessionRecord
@@ -81,6 +83,9 @@ func (s *SessionStore) loadFromDisk() error {
 	if s == nil || s.storagePath == "" {
 		return nil
 	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
 	raw, err := os.ReadFile(s.storagePath)
 	if err != nil {
 		return err
@@ -125,6 +130,9 @@ func (s *SessionStore) Save(primaryScope string, rawCookies []cdpCookie, user *A
 		UpdatedAt:    now,
 	}
 
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
 	var persistErr error
 	persistedOK := false
 	if s.storagePath != "" {
@@ -147,6 +155,9 @@ func (s *SessionStore) Clear() error {
 	if s == nil {
 		return nil
 	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+
 	s.mu.Lock()
 	s.record = persistedSessionRecord{Cookies: make(map[string][]cdpCookie)}
 	s.persisted = false
@@ -413,10 +424,29 @@ func writeRestrictedSessionFile(targetPath string, rec persistedSessionRecord) e
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
+	if err := renameSessionFile(tmpName, targetPath); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
 	_ = os.Chmod(targetPath, 0o600)
 	return nil
+}
+
+func renameSessionFile(tmpName, targetPath string) error {
+	maxAttempts := 1
+	if runtime.GOOS == "windows" {
+		maxAttempts = 5
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := os.Rename(tmpName, targetPath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+		}
+	}
+	return lastErr
 }
