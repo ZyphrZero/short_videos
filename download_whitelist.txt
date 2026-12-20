@@ -10,6 +10,7 @@ https://api.zhuceka.cn
 https://apk.dewu.com
 https://aweme.snssdk.com
 https://bdmov.a.yximgs.com
+https://byteimg.com
 https://cdn.pearktrue.cn
 https://ci.rednote.com
 https://ci.xiaohongshu.com
@@ -46,6 +47,7 @@ https://gg.xzgtool.com
 https://gw.alipayobjects.com
 https://hwmov.a.kwimgs.com
 https://hwmov.a.yximgs.com
+https://ibytedtos.com
 https://idouyinvod.com
 https://image-cdn.poizon.com
 https://img.alicdn.com
@@ -373,3 +375,4 @@ https://www.douyin.com
 https://wxapp.tc.qq.com
 https://xhscdn.com
 https://xianyu-video.alicdn.com
+https://zjcdn.com

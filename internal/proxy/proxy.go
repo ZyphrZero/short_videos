@@ -589,7 +589,7 @@ func detectMediaKind(contentType, mediaHint, finalURL string) string {
 			return "image"
 		}
 		p := strings.ToLower(u.Path)
-		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".heif"} {
+		for _, ext := range []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".heic", ".heif", ".image"} {
 			if strings.HasSuffix(p, ext) {
 				return "image"
 			}
@@ -726,6 +726,14 @@ func isImageCDNHost(host string) bool {
 		strings.HasPrefix(host, "sns-avatar-") ||
 		strings.HasPrefix(host, "sns-na-i") ||
 		strings.HasPrefix(host, "sns-web-i") {
+		return true
+	}
+	if host == "douyinpic.com" ||
+		strings.HasSuffix(host, ".douyinpic.com") ||
+		host == "byteimg.com" ||
+		strings.HasSuffix(host, ".byteimg.com") ||
+		host == "ibytedtos.com" ||
+		strings.HasSuffix(host, ".ibytedtos.com") {
 		return true
 	}
 	switch host {

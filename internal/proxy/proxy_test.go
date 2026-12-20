@@ -943,3 +943,141 @@ func TestIdleTimeoutAllowsFlowingStreamAndAbortsStalledUpstream(t *testing.T) {
 		t.Errorf("stalled tail chunk should not have been delivered")
 	}
 }
+
+func TestDouyinCommentCDNWhitelistAndImageSuffixClassification(t *testing.T) {
+	whitelistPath := filepath.Join("..", "..", "download_whitelist.txt")
+	al, err := ssrf.LoadWhitelistFile(whitelistPath)
+	if err != nil {
+		t.Fatalf("LoadWhitelistFile failed: %v", err)
+	}
+
+	allowedDouyinCDNHosts := []string{
+		"p3-bk.byteimg.com",
+		"v9-zj.zjcdn.com",
+		"p1.ibytedtos.com",
+		"p5-ex-gddgtc-sign.douyinpic.com",
+		"v11-cold1.douyinvod.com",
+		"douyinpic.com",
+		"byteimg.com",
+		"ibytedtos.com",
+		"zjcdn.com",
+	}
+	for _, host := range allowedDouyinCDNHosts {
+		if !al.Allows(host) {
+			t.Errorf("expected download_whitelist.txt to allow Douyin CDN host %q", host)
+		}
+	}
+
+	blockedLookalikes := []string{
+		"evilbyteimg.com",
+		"byteimg.com.evil.example",
+		"evilzjcdn.com",
+		"ibytedtos.com.attacker.test",
+	}
+	for _, host := range blockedLookalikes {
+		if al.Allows(host) {
+			t.Errorf("download_whitelist.txt MUST NOT allow spoofed host %q", host)
+		}
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Referer"); got != "https://www.douyin.com/" {
+			http.Error(w, "unexpected referer: "+got, http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/tos-cn-i-0813/cmt_empty_ct~tplv-p14lwwcsbr-7.image":
+			// Intentionally omit Content-Type (HEAD skips magic sniffing)
+			w.WriteHeader(http.StatusOK)
+		case "/tos-cn-i-0813/cmt_octet~tplv-p14lwwcsbr-7.image":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				// Short stub (<12B) so classification relies on .image suffix / image CDN host rather than magic sniffing
+				_, _ = w.Write([]byte("SHORTIMG"))
+			}
+		case "/obj/tos-cn-i-0813/extensionless_avatar":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+		case "/comment_live/clip.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("LIVE_VIDEO_STREAM"))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, al, 0)
+
+	// 1. HEAD on douyinpic.com .image with empty Content-Type -> image/jpeg + douyin-image-proxy + Cache-Control
+	reqHeadEmpty := httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://p5-ex-gddgtc-sign.douyinpic.com/tos-cn-i-0813/cmt_empty_ct~tplv-p14lwwcsbr-7.image?x-expires=999")+"&type=auto", nil)
+	recHeadEmpty := httptest.NewRecorder()
+	h.ServeHTTP(recHeadEmpty, reqHeadEmpty)
+	if recHeadEmpty.Code != http.StatusOK {
+		t.Fatalf("HEAD douyinpic .image (empty CT): expected 200, got %d: %s", recHeadEmpty.Code, recHeadEmpty.Body.String())
+	}
+	if ct := recHeadEmpty.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/") {
+		t.Errorf("HEAD douyinpic .image (empty CT): Content-Type = %q, want image/*", ct)
+	}
+	if xp := recHeadEmpty.Header().Get("X-Proxy"); xp != "douyin-image-proxy" {
+		t.Errorf("HEAD douyinpic .image (empty CT): X-Proxy = %q, want douyin-image-proxy", xp)
+	}
+	if cc := recHeadEmpty.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
+		t.Errorf("HEAD douyinpic .image (empty CT): Cache-Control = %q, want public, max-age=86400", cc)
+	}
+
+	// 2. HEAD on douyinpic.com .image with application/octet-stream -> douyin-image-proxy + Cache-Control
+	reqHeadOctet := httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://p5-ex-gddgtc-sign.douyinpic.com/tos-cn-i-0813/cmt_octet~tplv-p14lwwcsbr-7.image?lk3s=1")+"&type=auto", nil)
+	recHeadOctet := httptest.NewRecorder()
+	h.ServeHTTP(recHeadOctet, reqHeadOctet)
+	if recHeadOctet.Code != http.StatusOK || recHeadOctet.Header().Get("X-Proxy") != "douyin-image-proxy" {
+		t.Fatalf("HEAD douyinpic .image (octet-stream): got code=%d X-Proxy=%q", recHeadOctet.Code, recHeadOctet.Header().Get("X-Proxy"))
+	}
+
+	// 3. GET with dl=1 on p3-bk.byteimg.com .image (octet-stream) -> classified as image with .jpg download extension (not .mp4)
+	reqByteimg := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://p3-bk.byteimg.com/tos-cn-i-0813/cmt_octet~tplv-p14lwwcsbr-7.image")+"&type=auto&dl=1", nil)
+	recByteimg := httptest.NewRecorder()
+	h.ServeHTTP(recByteimg, reqByteimg)
+	if recByteimg.Code != http.StatusOK {
+		t.Fatalf("GET p3-bk.byteimg.com .image: expected 200, got %d: %s", recByteimg.Code, recByteimg.Body.String())
+	}
+	if xp := recByteimg.Header().Get("X-Proxy"); xp != "douyin-image-proxy" {
+		t.Errorf("GET p3-bk.byteimg.com .image: X-Proxy = %q, want douyin-image-proxy", xp)
+	}
+	if disp := recByteimg.Header().Get("Content-Disposition"); !strings.HasSuffix(disp, `.jpg"`) {
+		t.Errorf("GET p3-bk.byteimg.com .image: Content-Disposition = %q, want .jpg suffix", disp)
+	}
+
+	// 4. HEAD on extensionless p1.ibytedtos.com (octet-stream) -> classified as image via isImageCDNHost
+	reqIbytedtos := httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://p1.ibytedtos.com/obj/tos-cn-i-0813/extensionless_avatar")+"&type=auto", nil)
+	recIbytedtos := httptest.NewRecorder()
+	h.ServeHTTP(recIbytedtos, reqIbytedtos)
+	if recIbytedtos.Code != http.StatusOK || recIbytedtos.Header().Get("X-Proxy") != "douyin-image-proxy" {
+		t.Fatalf("HEAD p1.ibytedtos.com: got code=%d X-Proxy=%q", recIbytedtos.Code, recIbytedtos.Header().Get("X-Proxy"))
+	}
+
+	// 5. GET on v9-zj.zjcdn.com and v11-cold1.douyinvod.com video URLs pass whitelist and classify as video
+	for _, vidURL := range []string{
+		"http://v9-zj.zjcdn.com/comment_live/clip.mp4",
+		"http://v11-cold1.douyinvod.com/comment_live/clip.mp4",
+	} {
+		reqVid := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(vidURL)+"&type=auto", nil)
+		recVid := httptest.NewRecorder()
+		h.ServeHTTP(recVid, reqVid)
+		if recVid.Code != http.StatusOK || recVid.Header().Get("X-Proxy") != "douyin-video-proxy" {
+			t.Fatalf("GET %s: got code=%d X-Proxy=%q body=%s", vidURL, recVid.Code, recVid.Header().Get("X-Proxy"), recVid.Body.String())
+		}
+	}
+
+	// 6. Direct detectMediaKind checks: .image suffix works on arbitrary hosts while explicit .mp4 still wins over image CDN host
+	if got := detectMediaKind("application/octet-stream", "", "https://cdn.example.com/path/photo~tplv.image?sig=1"); got != "image" {
+		t.Errorf("detectMediaKind(.image) = %q, want image", got)
+	}
+	if got := detectMediaKind("application/octet-stream", "", "https://p3-bk.byteimg.com/media/clip.mp4"); got != "video" {
+		t.Errorf("detectMediaKind(byteimg .mp4) = %q, want video", got)
+	}
+}
