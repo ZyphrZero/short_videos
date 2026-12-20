@@ -35,6 +35,16 @@ var (
 	ErrCDPClosed       = errors.New("xiaohongshu: CDP websocket connection closed")
 )
 
+func isTransientCDPNavigationContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "execution context was destroyed") ||
+		strings.Contains(msg, "cannot find context") ||
+		strings.Contains(msg, "inspected target navigated")
+}
+
 // DiscoverBrowserBinary locates a local Chrome, Chromium, or Microsoft Edge executable.
 func DiscoverBrowserBinary(explicit string) (string, error) {
 	if p := strings.TrimSpace(explicit); p != "" {

@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -91,13 +94,25 @@ func (m *mockBrowserPage) Close() {
 }
 
 func buildSyntheticPNGBytes() []byte {
-	// Valid PNG magic header + padding > 120 base64 chars so qrcode_auth data URI validation passes.
-	buf := make([]byte, 140)
-	copy(buf, []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
-	for i := 16; i < len(buf); i++ {
-		buf[i] = byte(i & 0xff)
+	return buildSyntheticPNGBytesWithSize(64, 64)
+}
+
+func buildSyntheticPNGBytesWithSize(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if (x/8+y/8)%2 == 0 {
+				img.Set(x, y, color.Black)
+			} else {
+				img.Set(x, y, color.White)
+			}
+		}
 	}
-	return buf
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
 }
 
 func TestQRCodeLoginLifecyclePersistenceAndTLDIsolation(t *testing.T) {
@@ -162,8 +177,12 @@ func TestQRCodeLoginLifecyclePersistenceAndTLDIsolation(t *testing.T) {
 	}
 
 	gotPNG, err := p.GetLoginQRCodeImage(created.SessionID)
-	if err != nil || !bytes.Equal(gotPNG, pngBytes) {
-		t.Fatalf("GetLoginQRCodeImage mismatch: err=%v len=%d", err, len(gotPNG))
+	if err != nil || !isValidQRCodePNG(gotPNG) {
+		t.Fatalf("GetLoginQRCodeImage invalid PNG: err=%v len=%d", err, len(gotPNG))
+	}
+	wantPaddedPNG, err := decodeDataURIPNG(created.QRImage)
+	if err != nil || !bytes.Equal(gotPNG, wantPaddedPNG) {
+		t.Fatalf("GetLoginQRCodeImage must match quiet-zone padded QRImage: err=%v len=%d/%d", err, len(gotPNG), len(wantPaddedPNG))
 	}
 
 	// Step 0 -> waiting
@@ -1220,3 +1239,656 @@ func TestCommentStatusErrorReasonSchema(t *testing.T) {
 		t.Fatalf("expected error_reason serialized when non-empty, got %s", rawErr)
 	}
 }
+
+func TestCookieRFC6265ValidationDomainPathHostPrefixAndRedNotePriority(t *testing.T) {
+	t.Run("RFC 6265 token, domain, path validation and __Host- filtering", func(t *testing.T) {
+		jar := newSafeCookieJar()
+		jar.setSafe("good_name", "good_val_123")
+		jar.setSafe("bad:name", "val")
+		jar.setSafe("bad/name", "val")
+		jar.setSafe("bad@name", "val")
+		jar.setSafe("non_ascii_名", "val")
+		jar.setSafe("space_val", "a b")
+		jar.setSafe("non_ascii_val", "中文值")
+		if got := jar.format(); got != "good_name=good_val_123" {
+			t.Fatalf("expected only RFC 6265 valid token kept, got %q", got)
+		}
+
+		store := newSessionStore(t.TempDir())
+		// Save MUST reject unauthenticated / guest cookie sets.
+		if err := store.Save(scopeXiaohongshu, []cdpCookie{
+			{Name: "web_session", Value: "030037guest_only", Domain: ".xiaohongshu.com", Path: "/"},
+		}, nil); err == nil {
+			t.Fatalf("expected Save to reject guest-only cookie slice")
+		}
+
+		// Save valid session alongside malformed domain/path, __Host-, subdomain edith, and subpath cookies.
+		if err := store.Save(scopeXiaohongshu, []cdpCookie{
+			{Name: "web_session", Value: "040069root_auth_tok", Domain: ".xiaohongshu.com", Path: "/", HTTPOnly: true, Secure: true, SameSite: "Lax", Expires: float64(time.Now().Add(time.Hour).Unix())},
+			{Name: "a1", Value: "root_a1", Domain: ".xiaohongshu.com", Path: "/"},
+			{Name: "a1", Value: "www_exact_a1", Domain: "www.xiaohongshu.com", Path: "/"},
+			{Name: "a1", Value: "explore_path_a1", Domain: "www.xiaohongshu.com", Path: "/explore"},
+			{Name: "a1", Value: "edith_sub_a1", Domain: "edith.xiaohongshu.com", Path: "/"},
+			// Subdomain guest web_session after primary auth web_session MUST NOT invalidate login!
+			{Name: "web_session", Value: "030037edith_guest", Domain: "edith.xiaohongshu.com", Path: "/"},
+			// Primary host guest web_session after primary auth MUST NOT override auth value!
+			{Name: "web_session", Value: "030037www_guest", Domain: "www.xiaohongshu.com", Path: "/"},
+			// __Host- cookie must be omitted from CDP domain injection
+			{Name: "__Host-csrf", Value: "host_tok", Domain: ".xiaohongshu.com", Path: "/", Secure: true},
+			// Malformed domain & path must be stripped by sanitizeScopedCDPCookies
+			{Name: "bad_dom", Value: "x", Domain: "bad\r\n.xiaohongshu.com", Path: "/"},
+			{Name: "bad_path", Value: "x", Domain: ".xiaohongshu.com", Path: "/bad\r\n;x"},
+			{Name: "bad_rel_path", Value: "x", Domain: ".xiaohongshu.com", Path: "relative"},
+		}, nil); err != nil {
+			t.Fatalf("Save valid session failed: %v", err)
+		}
+
+		// Secondary Save with empty/guest slice MUST NOT overwrite existing valid session!
+		if err := store.Save(scopeXiaohongshu, []cdpCookie{}, nil); err == nil {
+			t.Fatalf("expected Save to refuse overwriting valid session with empty slice")
+		}
+		if !store.Info("").LoggedIn {
+			t.Fatalf("existing valid session must stay intact after rejected Save")
+		}
+
+		// RFC 6265 CookieHeaderForURL matching & specificity
+		hdrRoot := store.CookieHeaderForURL(scopeXiaohongshu, "https://www.xiaohongshu.com/")
+		if !strings.Contains(hdrRoot, "a1=www_exact_a1") || strings.Contains(hdrRoot, "edith_sub_a1") || strings.Contains(hdrRoot, "explore_path_a1") {
+			t.Fatalf("unexpected www root cookie header: %q", hdrRoot)
+		}
+		hdrExplore := store.CookieHeaderForURL(scopeXiaohongshu, "https://www.xiaohongshu.com/explore/66112233445566778899aabb")
+		if !strings.Contains(hdrExplore, "a1=explore_path_a1") || !strings.Contains(hdrExplore, "web_session=040069root_auth_tok") {
+			t.Fatalf("expected /explore subpath cookie to outrank / on /explore/: %q", hdrExplore)
+		}
+		hdrEdith := store.CookieHeaderForURL(scopeXiaohongshu, "https://edith.xiaohongshu.com/api/sns/web/v1/feed")
+		if !strings.Contains(hdrEdith, "a1=edith_sub_a1") {
+			t.Fatalf("expected edith exact host cookie on edith URL, got %q", hdrEdith)
+		}
+		if hdrHTTP := store.CookieHeaderForURL(scopeXiaohongshu, "http://www.xiaohongshu.com/explore/1"); hdrHTTP != "" {
+			t.Fatalf("expected empty cookie header on non-HTTPS URL, got %q", hdrHTTP)
+		}
+		if hdrCross := store.CookieHeaderForURL(scopeXiaohongshu, "https://www.rednote.com/explore/1"); hdrCross != "" {
+			t.Fatalf("expected empty cookie header on cross-TLD URL, got %q", hdrCross)
+		}
+
+		// CDPCookiesForScope skips __Host- and preserves structured attributes
+		cdpCks := store.CDPCookiesForScope(scopeXiaohongshu)
+		foundAuthStructured := false
+		for _, c := range cdpCks {
+			if strings.HasPrefix(strings.ToLower(c.Name), "__host-") {
+				t.Fatalf("CDPCookiesForScope must filter __Host- cookies: %+v", c)
+			}
+			if c.Name == "bad_dom" || c.Name == "bad_path" || c.Name == "bad_rel_path" {
+				t.Fatalf("malformed cookie survived sanitization: %+v", c)
+			}
+			if c.Name == "web_session" && c.Value == "040069root_auth_tok" && c.HTTPOnly && c.SameSite == "Lax" && c.Expires > 0 {
+				foundAuthStructured = true
+			}
+		}
+		if !foundAuthStructured {
+			t.Fatalf("expected structured HttpOnly/SameSite/Expires web_session in CDPCookiesForScope, got %+v", cdpCks)
+		}
+
+		// buildScopedCDPCookies uses structured SessionStore cookies (branch 2 no longer dead code!)
+		// AND guards explicit guest 030037... credentials from launching Chrome.
+		p := NewWithOptions(Options{SessionDir: filepath.Dir(store.storagePath)})
+		csFromStore := newScopedCookieStore(&registry.ParseRequest{}, "https://www.xiaohongshu.com/explore/66112233445566778899aabb", "https://www.xiaohongshu.com/explore/66112233445566778899aabb", nil, p.sessions)
+		builtStore := p.buildScopedCDPCookies(scopeXiaohongshu, csFromStore)
+		hasHTTPOnly := false
+		for _, c := range builtStore {
+			if c.Name == "web_session" && c.HTTPOnly && c.SameSite == "Lax" {
+				hasHTTPOnly = true
+			}
+		}
+		if !hasHTTPOnly {
+			t.Fatalf("buildScopedCDPCookies must preserve structured SessionStore cookies, got %+v", builtStore)
+		}
+
+		// Guest explicit cookie MUST return nil from buildScopedCDPCookies (never launch Chrome!)
+		csGuest := newScopedCookieStore(&registry.ParseRequest{Cookie: "web_session=030037guest_abc; a1=g1"}, "https://www.xiaohongshu.com/explore/66112233445566778899aabb", "https://www.xiaohongshu.com/explore/66112233445566778899aabb", nil, p.sessions)
+		if gotGuest := p.buildScopedCDPCookies(scopeXiaohongshu, csGuest); len(gotGuest) != 0 {
+			t.Fatalf("expected nil CDP cookies for guest 030037 web_session, got %+v", gotGuest)
+		}
+
+		// Explicit authenticated cookie skips __Host-
+		csExp := newScopedCookieStore(&registry.ParseRequest{Cookie: "web_session=040069exp_ok; __Host-x=1; a1=e1"}, "https://www.xiaohongshu.com/explore/66112233445566778899aabb", "https://www.xiaohongshu.com/explore/66112233445566778899aabb", nil, nil)
+		builtExp := p.buildScopedCDPCookies(scopeXiaohongshu, csExp)
+		for _, c := range builtExp {
+			if strings.HasPrefix(strings.ToLower(c.Name), "__host-") {
+				t.Fatalf("explicit buildScopedCDPCookies must skip __Host-, got %+v", builtExp)
+			}
+		}
+		if len(builtExp) != 2 {
+			t.Fatalf("expected 2 explicit CDP cookies (web_session, a1), got %+v", builtExp)
+		}
+	})
+
+	t.Run("REDNOTE_COOKIE fallback priority: rednote_cookie > req.Cookie > SessionStore > REDNOTE_COOKIE", func(t *testing.T) {
+		t.Setenv("REDNOTE_COOKIE", "web_session=040069env_rednote; a1=env_rn")
+		rnURL := "https://www.rednote.com/explore/66112233445566778899aabb"
+
+		store := newSessionStore(t.TempDir())
+		if err := store.Save(scopeRedNote, []cdpCookie{
+			{Name: "web_session", Value: "040069store_rednote", Domain: ".rednote.com", Path: "/", Secure: true},
+		}, nil); err != nil {
+			t.Fatalf("Save rednote session: %v", err)
+		}
+
+		// 1. No request cookie, SessionStore present -> SessionStore beats REDNOTE_COOKIE env!
+		cs1 := newScopedCookieStore(&registry.ParseRequest{URL: rnURL}, rnURL, rnURL, nil, store)
+		if hdr, _ := cs1.headerForURL(rnURL); !strings.Contains(hdr, "040069store_rednote") || strings.Contains(hdr, "040069env_rednote") {
+			t.Fatalf("expected SessionStore to outrank REDNOTE_COOKIE env, got %q", hdr)
+		}
+
+		// 2. req.Cookie on rednote target -> req.Cookie beats SessionStore and REDNOTE_COOKIE!
+		cs2 := newScopedCookieStore(&registry.ParseRequest{URL: rnURL, Cookie: "web_session=040069req_rednote"}, rnURL, rnURL, nil, store)
+		if hdr, _ := cs2.headerForURL(rnURL); !strings.Contains(hdr, "040069req_rednote") {
+			t.Fatalf("expected req.Cookie to outrank SessionStore & REDNOTE_COOKIE, got %q", hdr)
+		}
+
+		// 3. Explicit rednote_cookie param -> beats req.Cookie, SessionStore, REDNOTE_COOKIE!
+		cs3 := newScopedCookieStore(&registry.ParseRequest{
+			URL:    rnURL,
+			Cookie: "web_session=040069req_rednote",
+			Params: map[string]string{"rednote_cookie": "web_session=040069param_rednote"},
+		}, rnURL, rnURL, nil, store)
+		if hdr, _ := cs3.headerForURL(rnURL); !strings.Contains(hdr, "040069param_rednote") {
+			t.Fatalf("expected rednote_cookie param to outrank all others, got %q", hdr)
+		}
+
+		// 4. No request cookie and empty SessionStore -> falls back to REDNOTE_COOKIE env!
+		cs4 := newScopedCookieStore(&registry.ParseRequest{URL: rnURL}, rnURL, rnURL, nil, nil)
+		if hdr, _ := cs4.headerForURL(rnURL); !strings.Contains(hdr, "040069env_rednote") {
+			t.Fatalf("expected REDNOTE_COOKIE env fallback when no req/store cookie, got %q", hdr)
+		}
+	})
+}
+
+func TestBrowserCommentPaginationSoftTimeoutNullGuardErrorReasonAndZeroRecovery(t *testing.T) {
+	const noteID = "6ac624ab000000001403bb20"
+
+	t.Run("buildPiniaCommentPaginationJS injects dual-anchor soft deadline and 0-page fast return", func(t *testing.T) {
+		js := buildPiniaCommentPaginationJS(noteID, 0, 0, 12000, 1790000000000)
+		for _, want := range []string{
+			"const maxPages = 0;",
+			"const maxSubPages = 0;",
+			"const softDeadlineMS = 12000;",
+			"const softDeadlineUnixMS = 1790000000000;",
+			"if (maxPages === 0 && maxSubPages === 0)",
+			"classifyCatchErr",
+			"network_restricted",
+			"captcha_required",
+			"truncated_by_budget",
+		} {
+			if !strings.Contains(js, want) {
+				t.Fatalf("expected %q in pagination JS", want)
+			}
+		}
+	})
+
+	t.Run("browser note recovery with include_comments=0 passes maxPages=0 and maxSubPages=0", func(t *testing.T) {
+		sessionDir := t.TempDir()
+		st := newSessionStore(sessionDir)
+		// Authenticated rednote.com QR session recovers a xiaohongshu.com URL whose anonymous direct HTTP hits /login.
+		_ = st.Save(scopeRedNote, []cdpCookie{
+			{Name: "web_session", Value: "040069rec_rn_sess", Domain: ".rednote.com", Path: "/", Secure: true},
+		}, nil)
+
+		// Direct HTTP bounces anonymous xiaohongshu.com request to /login -> triggers browser note recovery!
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/login", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		var capturedExpr string
+		p := NewWithOptions(Options{
+			Client:            httpxtest.NewHostRewriteClient(srv),
+			EnableBrowserAuth: true,
+			SessionDir:        sessionDir,
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				mp := &mockBrowserPage{currentURL: initialURL}
+				mp.evalHandler = func(_, expr string, _ bool) (string, error) {
+					capturedExpr = expr
+					return `{"logged_in":true,"pages":0,"sub_pages":0,"note":{"noteId":"` + noteID + `","type":"normal","title":"Recovered","imageList":[{"fileId":"notes_pre_post/rec_img","width":1080,"height":1440}]}}`, nil
+				}
+				return mp, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		res, err := p.Parse(context.Background(), &registry.ParseRequest{
+			URL: "https://www.xiaohongshu.com/explore/" + noteID,
+		})
+		if err != nil || res.Media == nil || res.Media.Title != "Recovered" {
+			t.Fatalf("expected browser note recovery to succeed, got res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(capturedExpr, "const maxPages = 0;") || !strings.Contains(capturedExpr, "const maxSubPages = 0;") {
+			t.Fatalf("note recovery without include_comments MUST pass maxPages=0, maxSubPages=0, got expr=%s", capturedExpr)
+		}
+	})
+
+	t.Run("null/{}/firstRequestFinish:false never wipe SSR comments and ErrorReason wires cleanly", func(t *testing.T) {
+		ssrHTML := `<script>window.__INITIAL_STATE__ = {
+			"note": {"noteDetailMap": {"` + noteID + `": {
+				"note": {
+					"noteId": "` + noteID + `",
+					"type": "normal",
+					"title": "SSR评论保留测试",
+					"imageList": [{"fileId": "notes_pre_post/main_keep", "width": 1080, "height": 1440}]
+				},
+				"comments": {
+					"hasMore": true,
+					"list": [{
+						"id": "ssr_keep_1",
+						"content": "有效SSR评论",
+						"userInfo": {"userId": "u_s1", "nickname": "SSR用户"},
+						"pictures": [{"fileId": "notes_pre_post/ssr_cmt_img", "width": 800, "height": 800}]
+					}]
+				}
+			}}}
+		};</script>`
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/explore/"+noteID {
+				_, _ = w.Write([]byte(ssrHTML))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		cases := []struct {
+			name           string
+			evalResp       string
+			evalErr        error
+			wantReason     string
+			wantCommentID  string
+			wantLoaded     bool
+			wantMediaCount int
+		}{
+			{
+				name:           "null comments preserves SSR comments",
+				evalResp:       `{"logged_in":true,"comments":null}`,
+				wantReason:     "invalid_response",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "empty object comments preserves SSR comments",
+				evalResp:       `{"logged_in":true,"comments":{}}`,
+				wantReason:     "invalid_response",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "firstRequestFinish:false preserves SSR comments",
+				evalResp:       `{"logged_in":true,"comments":{"list":[],"hasMore":true,"firstRequestFinish":false}}`,
+				wantReason:     "invalid_response",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "logged_in:false sets login_required and preserves SSR",
+				evalResp:       `{"logged_in":false,"login_required":true,"error_reason":"login_required","comments":{"list":[]}}`,
+				wantReason:     "login_required",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "net_risk sets network_restricted and preserves SSR",
+				evalResp:       `{"net_risk":true,"error_reason":"network_restricted"}`,
+				wantReason:     "network_restricted",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "soft timeout preserves partial paginated comments with error_reason=timeout",
+				evalResp:       `{"logged_in":true,"truncated_by_budget":true,"error_reason":"timeout","pages":5,"comments":{"hasMore":true,"list":[{"id":"partial_p5","content":"部分已抓评论","userInfo":{"userId":"u_p5","nickname":"分页用户"}}]}}`,
+				wantReason:     "timeout",
+				wantCommentID:  "partial_p5",
+				wantLoaded:     true,
+				wantMediaCount: 1,
+			},
+			{
+				name:           "risk_blocked sets captcha_required with partial paginated comments",
+				evalResp:       `{"logged_in":true,"risk_blocked":true,"error_reason":"captcha_required","pages":2,"comments":{"hasMore":true,"list":[{"id":"partial_cap","content":"风控前已抓评论","userInfo":{"userId":"u_c","nickname":"用户"}}]}}`,
+				wantReason:     "captcha_required",
+				wantCommentID:  "partial_cap",
+				wantLoaded:     true,
+				wantMediaCount: 1,
+			},
+			{
+				name:           "Go context.DeadlineExceeded sets timeout and preserves SSR",
+				evalErr:        context.DeadlineExceeded,
+				wantReason:     "timeout",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+			{
+				name:           "generic browser error sets browser_error and preserves SSR",
+				evalErr:        errors.New("cdp websocket crash"),
+				wantReason:     "browser_error",
+				wantCommentID:  "ssr_keep_1",
+				wantLoaded:     true,
+				wantMediaCount: 2,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sessionDir := t.TempDir()
+				st := newSessionStore(sessionDir)
+				_ = st.Save(scopeXiaohongshu, []cdpCookie{
+					{Name: "web_session", Value: "040069pag_err_sess", Domain: ".xiaohongshu.com", Path: "/", Secure: true},
+				}, nil)
+
+				p := NewWithOptions(Options{
+					Client:            httpxtest.NewHostRewriteClient(srv),
+					EnableBrowserAuth: true,
+					SessionDir:        sessionDir,
+					browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+						mp := &mockBrowserPage{currentURL: initialURL}
+						mp.evalHandler = func(_, _ string, _ bool) (string, error) {
+							return tc.evalResp, tc.evalErr
+						}
+						return mp, nil
+					},
+				})
+				t.Cleanup(func() { _ = p.Close() })
+
+				res, err := p.Parse(context.Background(), &registry.ParseRequest{
+					URL:    "https://www.xiaohongshu.com/explore/" + noteID,
+					Params: map[string]string{"include_comments": "1"},
+				})
+				if err != nil {
+					t.Fatalf("Parse failed: %v", err)
+				}
+				cs := res.Media.Extra["comment_status"].(CommentStatus)
+				if cs.Loaded != tc.wantLoaded || !cs.HasMore || cs.ErrorReason != tc.wantReason {
+					t.Fatalf("unexpected comment_status: got %+v, want loaded=%v hasMore=true reason=%q", cs, tc.wantLoaded, tc.wantReason)
+				}
+				cmts := res.Media.Extra["comments"].([]CommentItem)
+				if len(cmts) == 0 || cmts[0].CommentID != tc.wantCommentID {
+					t.Fatalf("unexpected comments: got %+v, want first=%q", cmts, tc.wantCommentID)
+				}
+				items := res.Media.Extra["media_items"].([]UnifiedMediaItem)
+				if len(items) != tc.wantMediaCount {
+					t.Fatalf("expected %d media_items, got %d (%+v)", tc.wantMediaCount, len(items), items)
+				}
+			})
+		}
+	})
+}
+
+func TestQRAuthScanSuccessFloorExtensionRotationDOMAndParity(t *testing.T) {
+	dataURI := newInstantQRDataURI()
+	otherPNG := buildSyntheticPNGBytesWithSize(80, 80)
+	otherDataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(otherPNG)
+
+	t.Run("isValidQRCodePNG rejects non-PNG and tiny icons (<64x64)", func(t *testing.T) {
+		if isValidQRCodePNG([]byte("<svg></svg>")) {
+			t.Fatalf("expected SVG rejected")
+		}
+		if isValidQRCodePNG(buildSyntheticPNGBytesWithSize(32, 32)) {
+			t.Fatalf("expected 32x32 PNG rejected")
+		}
+		if !isValidQRCodePNG(buildSyntheticPNGBytesWithSize(64, 64)) {
+			t.Fatalf("expected 64x64 PNG accepted")
+		}
+	})
+
+	t.Run("scan_success, dom_scanned, 60s floor extension, and dom_expired synchronous close", func(t *testing.T) {
+		var mp *mockBrowserPage
+		var probeResp atomic.Value
+		probeResp.Store(`{"href":"https://www.xiaohongshu.com/explore","qr_id":"qr_floor_1","qr_status":"scan_success"}`)
+
+		p := NewWithOptions(Options{
+			EnableBrowserAuth: true,
+			SessionDir:        t.TempDir(),
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				page := &mockBrowserPage{currentURL: initialURL}
+				page.evalHandler = func(curURL, expr string, _ bool) (string, error) {
+					if strings.Contains(expr, "img.qrcode-img") {
+						return fmt.Sprintf(`{"href":%q,"qr_id":"qr_floor_1","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+					}
+					return probeResp.Load().(string), nil
+				}
+				mp = page
+				return page, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		created, err := p.CreateLoginQRCode(context.Background(), "xiaohongshu")
+		if err != nil {
+			t.Fatalf("CreateLoginQRCode failed: %v", err)
+		}
+		if created.ExpiresIn != 300 {
+			t.Fatalf("expected 300s QR pending TTL, got %d", created.ExpiresIn)
+		}
+
+		// Force flow near expiry (15s remaining) so first scan_success triggers 60s floor extension.
+		flow, _ := p.qrAuth.lookupFlow(created.SessionID)
+		flow.mu.Lock()
+		flow.expiresAt = time.Now().Add(15 * time.Second)
+		flow.mu.Unlock()
+
+		stScanned, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || stScanned.Status != "scanned" || stScanned.ExpiresIn < 55 || stScanned.ExpiresIn > 61 {
+			t.Fatalf("expected scan_success -> scanned with 60s floor extension, got err=%v st=%+v", err, stScanned)
+		}
+
+		// Second scan poll with dom_scanned must NOT keep extending endlessly.
+		flow.mu.Lock()
+		prevExp := flow.expiresAt
+		flow.mu.Unlock()
+		probeResp.Store(`{"href":"https://www.xiaohongshu.com/explore","qr_id":"qr_floor_1","qr_status":"un_scanned","dom_scanned":true}`)
+		stDomScan, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || stDomScan.Status != "scanned" {
+			t.Fatalf("expected dom_scanned -> scanned, got err=%v st=%+v", err, stDomScan)
+		}
+		flow.mu.Lock()
+		if !flow.expiresAt.Equal(prevExp) {
+			t.Fatalf("floor extension must apply only once")
+		}
+		flow.mu.Unlock()
+
+		// dom_expired marks expired and synchronously closes browser BEFORE returning.
+		probeResp.Store(`{"href":"https://www.xiaohongshu.com/explore","qr_id":"qr_floor_1","qr_status":"un_scanned","dom_expired":true}`)
+		stExp, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || stExp.Status != "expired" {
+			t.Fatalf("expected dom_expired -> expired, got err=%v st=%+v", err, stExp)
+		}
+		if !mp.closed.Load() {
+			t.Fatalf("expected synchronous browser close on dom_expired before GetLoginQRCodeStatus returns")
+		}
+	})
+
+	t.Run("qr_id and qr_image rotation mark expired and synchronously close browser", func(t *testing.T) {
+		for _, mode := range []string{"qr_id_rotation", "qr_image_rotation"} {
+			t.Run(mode, func(t *testing.T) {
+				var mp *mockBrowserPage
+				p := NewWithOptions(Options{
+					EnableBrowserAuth: true,
+					SessionDir:        t.TempDir(),
+					browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+						page := &mockBrowserPage{currentURL: initialURL}
+						page.evalHandler = func(curURL, expr string, _ bool) (string, error) {
+							if strings.Contains(expr, "img.qrcode-img") {
+								return fmt.Sprintf(`{"href":%q,"qr_id":"qr_orig","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+							}
+							if mode == "qr_id_rotation" {
+								return fmt.Sprintf(`{"href":%q,"qr_id":"qr_rotated_new","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+							}
+							return fmt.Sprintf(`{"href":%q,"qr_id":"qr_orig","qr_status":"un_scanned","qr_image":%q}`, curURL, otherDataURI), nil
+						}
+						mp = page
+						return page, nil
+					},
+				})
+				t.Cleanup(func() { _ = p.Close() })
+
+				created, err := p.CreateLoginQRCode(context.Background(), "xiaohongshu")
+				if err != nil {
+					t.Fatalf("CreateLoginQRCode failed: %v", err)
+				}
+				st, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+				if err != nil || st.Status != "expired" || st.QRID != "qr_orig" {
+					t.Fatalf("expected expired without overwriting original qr_id, got err=%v st=%+v", err, st)
+				}
+				if !mp.closed.Load() {
+					t.Fatalf("expected synchronous browser close on %s", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("GetCookies retry clears transient ckErr, guards SSO overwrite, and retries profile on nav destroy", func(t *testing.T) {
+		var ckCalls atomic.Int32
+		var statusEvalCalls atomic.Int32
+		var capturedURLs []string
+		var urlsMu sync.Mutex
+
+		// Use custom wrapper implementing browserPageHandle to simulate per-call GetCookies transitions.
+		p := NewWithOptions(Options{
+			EnableBrowserAuth: true,
+			SessionDir:        t.TempDir(),
+			browserLauncher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+				mp := &cookieRetryMockPage{
+					currentURL: initialURL,
+					onGetCookies: func(urls []string) ([]cdpCookie, error) {
+						urlsMu.Lock()
+						capturedURLs = append([]string(nil), urls...)
+						urlsMu.Unlock()
+						n := ckCalls.Add(1)
+						switch n {
+						case 1:
+							// Initial snapshot during CreateQRCode
+							return nil, nil
+						case 2:
+							// First GetCookies in GetQRCodeStatus fails transiently
+							return nil, errors.New("transient ipc blip")
+						case 3:
+							// Retry GetCookies succeeds with confirmed cookie
+							return []cdpCookie{
+								{Name: "web_session", Value: "040069confirmed_after_retry", Domain: ".rednote.com", Path: "/", HTTPOnly: true, Secure: true},
+							}, nil
+						default:
+							// Second settle GetCookies during SSO redirect returns guest cookie -> MUST NOT overwrite confirmed!
+							return []cdpCookie{
+								{Name: "web_session", Value: "030037sso_transient_guest", Domain: ".rednote.com", Path: "/"},
+							}, nil
+						}
+					},
+					onEval: func(curURL, expr string) (string, error) {
+						if strings.Contains(expr, "img.qrcode-img") {
+							return fmt.Sprintf(`{"href":%q,"qr_id":"qr_retry","qr_status":"un_scanned","qr_image":%q}`, curURL, dataURI), nil
+						}
+						n := statusEvalCalls.Add(1)
+						switch n {
+						case 1:
+							// Initial status eval reports Pinia logged in (nickname still empty)
+							return fmt.Sprintf(`{"href":%q,"qr_id":"qr_retry","qr_status":"confirmed","logged_in":true,"is_guest":false}`, curURL), nil
+						case 2:
+							// First post-confirm profile eval hits navigation context destroy -> should retry!
+							return "", errors.New("Execution context was destroyed")
+						default:
+							return fmt.Sprintf(`{"href":%q,"qr_id":"qr_retry","qr_status":"confirmed","logged_in":true,"is_guest":false,"user_id":"u_retry","nickname":"重试成功昵称","avatar":"http://sns-avatar-qc.xhscdn.com/a.jpg"}`, curURL), nil
+						}
+					},
+				}
+				return mp, nil
+			},
+		})
+		t.Cleanup(func() { _ = p.Close() })
+
+		created, err := p.CreateLoginQRCode(context.Background(), "rednote")
+		if err != nil {
+			t.Fatalf("CreateLoginQRCode failed: %v", err)
+		}
+		st, err := p.GetLoginQRCodeStatus(context.Background(), created.SessionID)
+		if err != nil || st.Status != "confirmed" || !st.LoggedIn {
+			t.Fatalf("expected confirmed after clearing transient ckErr, got err=%v st=%+v", err, st)
+		}
+		if st.Session == nil || st.Session.User == nil || st.Session.User.Nickname != "重试成功昵称" {
+			t.Fatalf("expected profile recovered after nav-destroy retry, got %+v", st.Session)
+		}
+		if hdr := p.sessions.CookieHeaderForScope(scopeRedNote); !strings.Contains(hdr, "040069confirmed_after_retry") {
+			t.Fatalf("SSO guest cookie must NOT overwrite confirmed web_session, got %q", hdr)
+		}
+		urlsMu.Lock()
+		hasWebAPI := false
+		for _, u := range capturedURLs {
+			if u == "https://webapi.rednote.com" {
+				hasWebAPI = true
+			}
+		}
+		urlsMu.Unlock()
+		if !hasWebAPI {
+			t.Fatalf("expected xhsCookieQueryURLs() to include https://webapi.rednote.com, got %v", capturedURLs)
+		}
+	})
+
+	t.Run("NewWithOptions isolation and GetAuthSessionInfo BrowserBin parity (#52 #8)", func(t *testing.T) {
+		// 1. Only browserLauncher set -> MUST NOT initialize sessions or qrAuth (zero host %APPDATA% access!)
+		pLauncherOnly := NewWithOptions(Options{
+			browserLauncher: func(_ context.Context, _, _ string) (browserPageHandle, error) {
+				return &mockBrowserPage{}, nil
+			},
+			BrowserBin: filepath.Join(t.TempDir(), "nonexistent-browser-bin-xyz"),
+		})
+		if pLauncherOnly.sessions != nil || pLauncherOnly.qrAuth != nil {
+			t.Fatalf("Options{browserLauncher} alone must NOT initialize sessions or qrAuth")
+		}
+		if info := pLauncherOnly.GetAuthSessionInfo(); info.BrowserAvailable {
+			t.Fatalf("GetAuthSessionInfo must pass p.opts.BrowserBin when sessions==nil, got BrowserAvailable=true")
+		}
+
+		// 2. SessionDir without EnableBrowserAuth -> initializes sessions ONLY, NOT qrAuth!
+		pDirOnly := NewWithOptions(Options{
+			EnableBrowserAuth: false,
+			SessionDir:        t.TempDir(),
+		})
+		if pDirOnly.sessions == nil || pDirOnly.qrAuth != nil {
+			t.Fatalf("SessionDir without EnableBrowserAuth must initialize sessions only (qrAuth must be nil)")
+		}
+		if _, err := pDirOnly.CreateLoginQRCode(context.Background(), "auto"); err == nil {
+			t.Fatalf("expected CreateLoginQRCode to fail when EnableBrowserAuth=false")
+		}
+	})
+}
+
+type cookieRetryMockPage struct {
+	currentURL   string
+	closed       atomic.Bool
+	onGetCookies func(urls []string) ([]cdpCookie, error)
+	onEval       func(curURL, expr string) (string, error)
+}
+
+func (m *cookieRetryMockPage) Navigate(_ context.Context, u string) error {
+	m.currentURL = u
+	return nil
+}
+
+func (m *cookieRetryMockPage) EvalString(_ context.Context, expr string, _ bool) (string, error) {
+	if m.onEval != nil {
+		return m.onEval(m.currentURL, expr)
+	}
+	return "{}", nil
+}
+
+func (m *cookieRetryMockPage) GetCookies(_ context.Context, urls []string) ([]cdpCookie, error) {
+	if m.onGetCookies != nil {
+		return m.onGetCookies(urls)
+	}
+	return nil, nil
+}
+
+func (m *cookieRetryMockPage) SetCookies(_ context.Context, _ []cdpCookie) error { return nil }
+func (m *cookieRetryMockPage) Close()                                           { m.closed.Store(true) }

@@ -22,13 +22,18 @@ import (
 )
 
 const (
-	qrSessionTTL              = 300 * time.Second
-	maxActiveQRSessions       = 2
-	maxConcurrentQRCreates    = 2
-	qrCloseWaitTimeout        = 4 * time.Second
-	defaultCommentMaxPages    = 30
-	maxAllowedCommentMaxPages = 60
-	defaultSubCommentMaxPages = 40
+	qrPendingTTL                 = 300 * time.Second
+	qrScannedExtension           = 60 * time.Second
+	maxActiveQRSessions          = 2
+	maxConcurrentQRCreates       = 2
+	qrCloseWaitTimeout           = 4 * time.Second
+	defaultCommentMaxPages       = 30
+	maxAllowedCommentMaxPages    = 60
+	defaultSubCommentMaxPages    = 40
+	commentBrowserTimeout        = 55 * time.Second
+	commentSoftDeadlineReserve   = 3500 * time.Millisecond
+	minCommentSoftDeadlineMS     = int64(4000)
+	defaultCommentSoftDeadlineMS = int64((commentBrowserTimeout - commentSoftDeadlineReserve) / time.Millisecond)
 )
 
 // QRCodeCreateOptions configures QR-code login creation.
@@ -84,14 +89,16 @@ type activeQRFlow struct {
 	sessionID       string
 	qrID            string
 	site            string
+	rawQRDataURI    string // unpadded DOM img.src captured at creation time for rotation detection
 	qrDataURI       string
 	qrPNGBytes      []byte
 	initialSessions map[string]string
 	createdAt       time.Time
 	expiresAt       time.Time
+	scannedExtended bool
 	page            browserPageHandle
 	timer           *time.Timer
-	finalStatus     string // non-empty once terminal ("confirmed" | "expired" | "verification_required")
+	finalStatus     string // non-empty once terminal ("confirmed" | "expired" | "verification_required" | "network_restricted")
 	finalMsg        string
 }
 
@@ -105,9 +112,57 @@ func (f *activeQRFlow) detachBrowserLocked() browserPageHandle {
 	return p
 }
 
-func (f *activeQRFlow) closeBrowserLocked() {
-	if p := f.detachBrowserLocked(); p != nil {
-		go p.Close()
+func (f *activeQRFlow) armTimerLocked(d time.Duration) {
+	if f.timer != nil {
+		f.timer.Stop()
+	}
+	if d < 0 {
+		d = 0
+	}
+	f.timer = time.AfterFunc(d, func() {
+		var p browserPageHandle
+		f.mu.Lock()
+		if f.finalStatus == "" && !time.Now().Before(f.expiresAt) {
+			f.finalStatus = "expired"
+			f.finalMsg = "二维码已过期，请重新获取"
+			p = f.detachBrowserLocked()
+		}
+		f.mu.Unlock()
+		if p != nil {
+			p.Close()
+		}
+	})
+}
+
+func closePagesSynchronously(pages []browserPageHandle, timeout time.Duration) {
+	if len(pages) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range pages {
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(page browserPageHandle) {
+			defer wg.Done()
+			page.Close()
+		}(p)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -183,32 +238,7 @@ func closeFlowsSynchronously(flows []*activeQRFlow, timeout time.Duration) {
 		}
 		f.mu.Unlock()
 	}
-	if len(pages) == 0 {
-		return
-	}
-	var wg sync.WaitGroup
-	for _, p := range pages {
-		wg.Add(1)
-		go func(page browserPageHandle) {
-			defer wg.Done()
-			page.Close()
-		}(p)
-	}
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	if timeout <= 0 {
-		<-done
-		return
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-	}
+	closePagesSynchronously(pages, timeout)
 }
 
 func (m *qrAuthCoordinator) Close() {
@@ -257,10 +287,11 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 	defer cancel()
 
 	var (
-		qrID      string
-		qrDataURI string
-		pngBytes  []byte
-		switched  bool
+		qrID         string
+		rawQRDataURI string
+		qrDataURI    string
+		pngBytes     []byte
+		switched     bool
 	)
 
 	ticker := time.NewTicker(450 * time.Millisecond)
@@ -291,9 +322,10 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 			}
 			if strings.HasPrefix(probeOut.QRImage, "data:image/") && len(probeOut.QRImage) > 120 {
 				decoded, decErr := decodeDataURIPNG(probeOut.QRImage)
-				if decErr == nil && len(decoded) > 0 {
+				if decErr == nil && len(decoded) > 0 && isValidQRCodePNG(decoded) {
 					paddedPNG, paddedURI := ensureQRCodeQuietZonePNG(decoded, probeOut.QRImage)
 					qrID = probeOut.QRID
+					rawQRDataURI = probeOut.QRImage
 					qrDataURI = paddedURI
 					pngBytes = paddedPNG
 					break
@@ -315,13 +347,7 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 	}
 
 	initialSessions := make(map[string]string, 2)
-	if initCookies, ckErr := page.GetCookies(pollCtx, []string{
-		"https://www.xiaohongshu.com",
-		"https://edith.xiaohongshu.com",
-		"https://www.rednote.com",
-		"https://webapi.rednote.com",
-		"https://edith.rednote.com",
-	}); ckErr == nil {
+	if initCookies, ckErr := page.GetCookies(pollCtx, xhsCookieQueryURLs()); ckErr == nil {
 		for sc, list := range partitionCookiesByTLDScope(initCookies) {
 			if wsVal := extractWebSessionValue(list); wsVal != "" {
 				initialSessions[sc] = wsVal
@@ -334,11 +360,12 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 		sessionID:       sessionID,
 		qrID:            qrID,
 		site:            activeSite,
+		rawQRDataURI:    rawQRDataURI,
 		qrDataURI:       qrDataURI,
 		qrPNGBytes:      pngBytes,
 		initialSessions: initialSessions,
 		createdAt:       now,
-		expiresAt:       now.Add(qrSessionTTL),
+		expiresAt:       now.Add(qrPendingTTL),
 		page:            page,
 	}
 
@@ -354,7 +381,7 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 		Status:    "waiting",
 		QRImage:   qrDataURI,
 		ImageURL:  "/api/v1/auth/xiaohongshu/qrcode/image?session_id=" + url.QueryEscape(sessionID),
-		ExpiresIn: int(qrSessionTTL.Seconds()),
+		ExpiresIn: int(qrPendingTTL.Seconds()),
 		CreatedAt: now.In(contract.ShanghaiZone).Format(contract.PublishTimeLayout),
 	}, nil
 }
@@ -423,26 +450,16 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeQRFlow) error {
 	flow.mu.Lock()
 	ttl := time.Until(flow.expiresAt)
 	if ttl <= 0 {
-		ttl = qrSessionTTL
+		ttl = qrPendingTTL
 	}
-	flow.timer = time.AfterFunc(ttl, func() {
-		flow.mu.Lock()
-		if flow.finalStatus == "" {
-			flow.finalStatus = "expired"
-			flow.finalMsg = "二维码已过期，请重新获取"
-		}
-		flow.closeBrowserLocked()
-		flow.mu.Unlock()
-	})
+	flow.armTimerLocked(ttl)
 	flow.mu.Unlock()
 
 	m.flows[flow.sessionID] = flow
 	m.order = append(aliveOrder, flow.sessionID)
 	m.mu.Unlock()
 
-	for _, p := range victimPages {
-		go p.Close()
-	}
+	closePagesSynchronously(victimPages, 2*time.Second)
 	return nil
 }
 
@@ -480,10 +497,20 @@ func (m *qrAuthCoordinator) GetQRCodeImage(sessionID string) ([]byte, error) {
 }
 
 func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID string) (*QRCodeStatusResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	f, err := m.lookupFlow(sessionID)
 	if err != nil {
 		return nil, err
 	}
+
+	var pageToClose browserPageHandle
+	defer func() {
+		if pageToClose != nil {
+			pageToClose.Close()
+		}
+	}()
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -511,7 +538,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 	if now.After(f.expiresAt) || f.page == nil {
 		f.finalStatus = "expired"
 		f.finalMsg = "二维码已过期，请重新生成"
-		f.closeBrowserLocked()
+		pageToClose = f.detachBrowserLocked()
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -530,7 +557,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 	if errors.Is(stateErr, ErrCDPClosed) {
 		f.finalStatus = "expired"
 		f.finalMsg = "扫码浏览器会话已断开，请重新生成二维码"
-		f.closeBrowserLocked()
+		pageToClose = f.detachBrowserLocked()
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -541,17 +568,11 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 			ExpiresIn: 0,
 		}, nil
 	}
-	cookies, ckErr := f.page.GetCookies(evalCtx, []string{
-		"https://www.xiaohongshu.com",
-		"https://edith.xiaohongshu.com",
-		"https://www.rednote.com",
-		"https://webapi.rednote.com",
-		"https://edith.rednote.com",
-	})
+	cookies, ckErr := f.page.GetCookies(evalCtx, xhsCookieQueryURLs())
 	if errors.Is(ckErr, ErrCDPClosed) || (stateErr != nil && ckErr != nil && ctx.Err() == nil) {
 		f.finalStatus = "expired"
 		f.finalMsg = "扫码浏览器会话已断开，请重新生成二维码"
-		f.closeBrowserLocked()
+		pageToClose = f.detachBrowserLocked()
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -573,41 +594,77 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 
 	partitioned := partitionCookiesByTLDScope(cookies)
 	hasXHSAuth, hasRNAuth := hasConfirmedScopeCookie(partitioned)
-	loggedInByCookie := hasXHSAuth || hasRNAuth
+	loggedInByCookie := ckErr == nil && (hasXHSAuth || hasRNAuth)
 	loggedInByPinia := state != nil && state.LoggedIn && !state.IsGuest
 
-	// If Pinia reports loggedIn or cross-region redirect is in flight, allow up to 1.2s for Set-Cookie (`web_session`) to land.
+	// If Pinia reports loggedIn or cross-region redirect is in flight, allow up to ~1s for Set-Cookie (`web_session`) to land.
 	if !loggedInByCookie && loggedInByPinia {
-		time.Sleep(600 * time.Millisecond)
-		if c2, err2 := f.page.GetCookies(evalCtx, []string{
-			"https://www.xiaohongshu.com",
-			"https://edith.xiaohongshu.com",
-			"https://www.rednote.com",
-			"https://edith.rednote.com",
-		}); err2 == nil {
-			cookies = c2
-			partitioned = partitionCookiesByTLDScope(cookies)
-			hasXHSAuth, hasRNAuth = hasConfirmedScopeCookie(partitioned)
-			loggedInByCookie = hasXHSAuth || hasRNAuth
+	waitCookieLoop:
+		for retry := 0; retry < 2 && !loggedInByCookie; retry++ {
+			select {
+			case <-evalCtx.Done():
+				break waitCookieLoop
+			case <-time.After(500 * time.Millisecond):
+			}
+			if c2, err2 := f.page.GetCookies(evalCtx, xhsCookieQueryURLs()); err2 == nil {
+				cookies = c2
+				ckErr = nil
+				partitioned = partitionCookiesByTLDScope(cookies)
+				hasXHSAuth, hasRNAuth = hasConfirmedScopeCookie(partitioned)
+				loggedInByCookie = hasXHSAuth || hasRNAuth
+			} else if errors.Is(err2, ErrCDPClosed) {
+				ckErr = err2
+				break waitCookieLoop
+			}
 		}
+	}
+
+	if errors.Is(ckErr, ErrCDPClosed) {
+		f.finalStatus = "expired"
+		f.finalMsg = "扫码浏览器会话已断开，请重新生成二维码"
+		pageToClose = f.detachBrowserLocked()
+		return &QRCodeStatusResult{
+			SessionID: f.sessionID,
+			QRID:      f.qrID,
+			Site:      f.site,
+			Status:    "expired",
+			Message:   f.finalMsg,
+			LoggedIn:  false,
+			ExpiresIn: 0,
+		}, nil
 	}
 
 	if ckErr == nil && loggedInByCookie {
 		// Allow cross-region SSO redirect / userInfo hydration to settle briefly before closing the browser.
 		if state == nil || state.Nickname == "" || !(hasXHSAuth && hasRNAuth) {
-			time.Sleep(500 * time.Millisecond)
-			if s2, sErr2 := m.inspectLiveQRState(evalCtx, f.page); sErr2 == nil && s2 != nil {
-				state = s2
+			select {
+			case <-evalCtx.Done():
+			case <-time.After(500 * time.Millisecond):
 			}
-			if c2, err2 := f.page.GetCookies(evalCtx, []string{
-				"https://www.xiaohongshu.com",
-				"https://edith.xiaohongshu.com",
-				"https://www.rednote.com",
-				"https://edith.rednote.com",
-			}); err2 == nil {
-				cookies = c2
-				partitioned = partitionCookiesByTLDScope(cookies)
-				hasXHSAuth, hasRNAuth = hasConfirmedScopeCookie(partitioned)
+			for attempt := 0; attempt < 2 && evalCtx.Err() == nil; attempt++ {
+				s2, sErr2 := m.inspectLiveQRState(evalCtx, f.page)
+				if sErr2 == nil && s2 != nil {
+					state = s2
+					if state.Nickname != "" || state.UserID != "" {
+						break
+					}
+				} else if attempt == 0 && isTransientCDPNavigationContextError(sErr2) {
+					select {
+					case <-evalCtx.Done():
+					case <-time.After(350 * time.Millisecond):
+						continue
+					}
+				}
+				break
+			}
+			if c2, err2 := f.page.GetCookies(evalCtx, xhsCookieQueryURLs()); err2 == nil {
+				p2 := partitionCookiesByTLDScope(c2)
+				x2, r2 := hasConfirmedScopeCookie(p2)
+				if x2 || r2 {
+					cookies = c2
+					partitioned = p2
+					hasXHSAuth, hasRNAuth = x2, r2
+				}
 			}
 		}
 		primaryScope := f.site
@@ -632,7 +689,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		} else {
 			f.finalMsg = "扫码登录成功，会话已在内存生效并完成受限持久化"
 		}
-		f.closeBrowserLocked()
+		pageToClose = f.detachBrowserLocked()
 
 		info := m.store.Info(m.browserBin)
 		return &QRCodeStatusResult{
@@ -648,13 +705,13 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 	}
 
 	if stateErr == nil && state != nil {
-		if state.QRID != "" {
+		if state.QRID != "" && f.qrID == "" {
 			f.qrID = state.QRID
 		}
 		if state.NetRisk300012 {
 			f.finalStatus = "network_restricted"
 			f.finalMsg = "扫码确认后跨区跳转至 xiaohongshu.com 时被当前出口网络限制 (300012)，请切换国内/直连网络后重试"
-			f.closeBrowserLocked()
+			pageToClose = f.detachBrowserLocked()
 			return &QRCodeStatusResult{
 				SessionID: f.sessionID,
 				QRID:      f.qrID,
@@ -668,7 +725,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		if state.RiskBlocked {
 			f.finalStatus = "verification_required"
 			f.finalMsg = "触发小红书二次安全验证拦截，请稍后重新生成二维码"
-			f.closeBrowserLocked()
+			pageToClose = f.detachBrowserLocked()
 			return &QRCodeStatusResult{
 				SessionID: f.sessionID,
 				QRID:      f.qrID,
@@ -679,11 +736,17 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 				ExpiresIn: 0,
 			}, nil
 		}
-		switch strings.ToLower(strings.TrimSpace(state.QRStatus)) {
-		case "out_dated", "outdated", "expired", "invalid":
+
+		// QR rotation guard: if the page silently replaced `qr_id` or `<img src>`, mark this session expired
+		// and close the headless browser immediately so callers never scan a stale/mismatched code.
+		qrRotatedByID := f.qrID != "" && state.QRID != "" && state.QRID != f.qrID
+		qrRotatedByImage := strings.HasPrefix(state.QRImage, "data:image/") &&
+			state.QRImage != f.rawQRDataURI &&
+			state.QRImage != f.qrDataURI
+		if qrRotatedByID || qrRotatedByImage {
 			f.finalStatus = "expired"
-			f.finalMsg = "二维码已过期，请重新生成"
-			f.closeBrowserLocked()
+			f.finalMsg = "二维码已过期并发生刷新，请重新生成二维码"
+			pageToClose = f.detachBrowserLocked()
 			return &QRCodeStatusResult{
 				SessionID: f.sessionID,
 				QRID:      f.qrID,
@@ -693,7 +756,33 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 				LoggedIn:  false,
 				ExpiresIn: 0,
 			}, nil
-		case "scanned":
+		}
+
+		qrStatusLower := strings.ToLower(strings.TrimSpace(state.QRStatus))
+		if state.DOMExpired || qrStatusLower == "out_dated" || qrStatusLower == "outdated" || qrStatusLower == "expired" || qrStatusLower == "invalid" {
+			f.finalStatus = "expired"
+			f.finalMsg = "二维码已过期，请重新生成"
+			pageToClose = f.detachBrowserLocked()
+			return &QRCodeStatusResult{
+				SessionID: f.sessionID,
+				QRID:      f.qrID,
+				Site:      f.site,
+				Status:    "expired",
+				Message:   f.finalMsg,
+				LoggedIn:  false,
+				ExpiresIn: 0,
+			}, nil
+		}
+
+		if state.DOMScanned || qrStatusLower == "scan_success" || qrStatusLower == "scanned" {
+			if !f.scannedExtended {
+				f.scannedExtended = true
+				if minExp := now.Add(qrScannedExtension); f.expiresAt.Before(minExp) {
+					f.expiresAt = minExp
+					f.armTimerLocked(time.Until(f.expiresAt))
+				}
+				remSec = max(0, int(f.expiresAt.Sub(now).Seconds()))
+			}
 			return &QRCodeStatusResult{
 				SessionID: f.sessionID,
 				QRID:      f.qrID,
@@ -717,6 +806,16 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 	}, nil
 }
 
+func xhsCookieQueryURLs() []string {
+	return []string{
+		"https://www.xiaohongshu.com",
+		"https://edith.xiaohongshu.com",
+		"https://www.rednote.com",
+		"https://webapi.rednote.com",
+		"https://edith.rednote.com",
+	}
+}
+
 func (m *qrAuthCoordinator) Logout() error {
 	if m == nil {
 		return nil
@@ -733,6 +832,8 @@ type qrModalProbe struct {
 	QRID          string `json:"qr_id"`
 	QRStatus      string `json:"qr_status"`
 	QRImage       string `json:"qr_image"`
+	DOMScanned    bool   `json:"dom_scanned"`
+	DOMExpired    bool   `json:"dom_expired"`
 	LoggedIn      bool   `json:"logged_in"`
 	IsGuest       bool   `json:"is_guest"`
 	UserID        string `json:"user_id"`
@@ -752,6 +853,22 @@ const jsOpenAndReadQRModal = `(() => {
 		return JSON.stringify({ href, risk_blocked: true });
 	}
 
+	const isVisible = (el) => {
+		if (!el) return false;
+		const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+		if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+		return (el.offsetWidth || 0) > 0 && (el.offsetHeight || 0) > 0;
+	};
+	const inspectQRStatusDOM = () => {
+		const statusEl = document.querySelector('.qrcode .status');
+		if (!isVisible(statusEl)) return { dom_scanned: false, dom_expired: false };
+		const txt = String(statusEl.textContent || '');
+		const hasRefresh = Boolean(statusEl.querySelector('.refresh'));
+		const domExpired = hasRefresh || txt.includes('二维码已过期') || txt.includes('点击刷新') || /expired/i.test(txt);
+		const domScanned = !domExpired && (txt.includes('扫码成功') || txt.includes('请在手机上确认') || /scanned|confirm/i.test(txt));
+		return { dom_scanned: domScanned, dom_expired: domExpired };
+	};
+
 	const app = document.querySelector('#app')?.__vue_app__;
 	const stores = app?.config?.globalProperties?.$pinia?._s;
 	const ov = stores?.get('overseasLogin');
@@ -763,17 +880,22 @@ const jsOpenAndReadQRModal = `(() => {
 	}
 
 	let qrImg = document.querySelector('img.qrcode-img');
-	if (!qrImg) {
-		const all = Array.from(document.querySelectorAll('button, a, div, span'));
-		const qrTab = all.find(el => el.children.length === 0 && /^(二维码|扫码登录|QR\s*Code)$/i.test((el.textContent || '').trim()));
-		const phoneOrQr = all.find(el => el.children.length === 0 && /使用手机号或扫码登录|Phone or QR/i.test((el.textContent || '').trim()));
+	if (!qrImg && Date.now() - (window.__svXhsQRClickAt || 0) > 1500) {
+		const all = Array.from(document.querySelectorAll('button, a, div, span')).filter(el => el.children.length === 0 && isVisible(el));
+		const qrTab = all.find(el => /^(二维码|扫码登录|QR\s*Code)$/i.test((el.textContent || '').trim()));
+		const phoneOrQr = all.find(el => /使用手机号或扫码登录|Phone or QR/i.test((el.textContent || '').trim()));
 		if (phoneOrQr) {
+			window.__svXhsQRClickAt = Date.now();
 			phoneOrQr.click();
 		} else if (qrTab && document.querySelector('.xhs-login-tabs')) {
+			window.__svXhsQRClickAt = Date.now();
 			qrTab.click();
 		} else {
-			const loginEl = all.find(el => el.children.length === 0 && /^(登录|Log in)$/i.test((el.textContent || '').trim()));
-			if (loginEl) loginEl.click();
+			const loginEl = all.find(el => /^(登录|Log in)$/i.test((el.textContent || '').trim()));
+			if (loginEl) {
+				window.__svXhsQRClickAt = Date.now();
+				loginEl.click();
+			}
 		}
 	}
 
@@ -781,17 +903,20 @@ const jsOpenAndReadQRModal = `(() => {
 	const activeStore = (ov?.qrData?.image) ? ov : ((lg?.qrData?.image) ? lg : (ov || lg));
 	const imgSrc = (qrImg && qrImg.src) || activeStore?.qrData?.image || '';
 	const uInfo = us?.userInfo || {};
+	const domState = inspectQRStatusDOM();
 
 	return JSON.stringify({
 		href,
 		qr_id: String(activeStore?.qrData?.backend?.qrId || ''),
 		qr_status: String(activeStore?.qrData?.status || ''),
 		qr_image: String(imgSrc),
+		dom_scanned: domState.dom_scanned,
+		dom_expired: domState.dom_expired,
 		logged_in: Boolean(us?.loggedIn && !uInfo.guest),
 		is_guest: Boolean(uInfo.guest),
 		user_id: String(uInfo.userId || uInfo.user_id || ''),
 		nickname: String(uInfo.nickname || uInfo.nickName || ''),
-		avatar: String(uInfo.images || uInfo.imageb || uInfo.avatar || '')
+		avatar: String(uInfo.images || uInfo.imageb || uInfo.image || uInfo.avatar || '')
 	});
 })()`
 
@@ -804,6 +929,22 @@ const jsInspectQRStatusOnly = `(() => {
 	if (lowerHref.includes('/website-login/captcha') || lowerHref.includes('/web-login/captcha')) {
 		return JSON.stringify({ href, risk_blocked: true });
 	}
+	const isVisible = (el) => {
+		if (!el) return false;
+		const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+		if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+		return (el.offsetWidth || 0) > 0 && (el.offsetHeight || 0) > 0;
+	};
+	const inspectQRStatusDOM = () => {
+		const statusEl = document.querySelector('.qrcode .status');
+		if (!isVisible(statusEl)) return { dom_scanned: false, dom_expired: false };
+		const txt = String(statusEl.textContent || '');
+		const hasRefresh = Boolean(statusEl.querySelector('.refresh'));
+		const domExpired = hasRefresh || txt.includes('二维码已过期') || txt.includes('点击刷新') || /expired/i.test(txt);
+		const domScanned = !domExpired && (txt.includes('扫码成功') || txt.includes('请在手机上确认') || /scanned|confirm/i.test(txt));
+		return { dom_scanned: domScanned, dom_expired: domExpired };
+	};
+
 	const app = document.querySelector('#app')?.__vue_app__;
 	const stores = app?.config?.globalProperties?.$pinia?._s;
 	const ov = stores?.get('overseasLogin');
@@ -814,17 +955,23 @@ const jsInspectQRStatusOnly = `(() => {
 		return JSON.stringify({ href, risk_blocked: true });
 	}
 	const activeStore = (ov?.qrData?.backend?.qrId) ? ov : ((lg?.qrData?.backend?.qrId) ? lg : (ov || lg));
+	const qrEl = document.querySelector('.qrcode-img') || document.querySelector('.qrcode img');
+	const imgSrc = (qrEl && qrEl.src) || activeStore?.qrData?.image || '';
 	const uInfo = us?.userInfo || {};
+	const domState = inspectQRStatusDOM();
 
 	return JSON.stringify({
 		href,
 		qr_id: String(activeStore?.qrData?.backend?.qrId || ''),
 		qr_status: String(activeStore?.qrData?.status || ''),
+		qr_image: String(imgSrc),
+		dom_scanned: domState.dom_scanned,
+		dom_expired: domState.dom_expired,
 		logged_in: Boolean(us?.loggedIn && !uInfo.guest),
 		is_guest: Boolean(uInfo.guest),
 		user_id: String(uInfo.userId || uInfo.user_id || ''),
 		nickname: String(uInfo.nickname || uInfo.nickName || ''),
-		avatar: String(uInfo.images || uInfo.imageb || uInfo.avatar || '')
+		avatar: String(uInfo.images || uInfo.imageb || uInfo.image || uInfo.avatar || '')
 	});
 })()`
 
@@ -870,6 +1017,16 @@ func decodeDataURIPNG(dataURI string) ([]byte, error) {
 	}
 	b64 := strings.TrimSpace(dataURI[comma+1:])
 	return base64.StdEncoding.DecodeString(b64)
+}
+
+// isValidQRCodePNG strictly verifies that rawPNG is a decodable PNG image at least 64x64 pixels
+// (fail-closed against non-PNG data URIs like SVG/WebP/JPEG and tiny UI placeholder icons).
+func isValidQRCodePNG(rawPNG []byte) bool {
+	cfg, err := png.DecodeConfig(bytes.NewReader(rawPNG))
+	if err != nil {
+		return false
+	}
+	return cfg.Width >= 64 && cfg.Height >= 64
 }
 
 // ensureQRCodeQuietZonePNG adds a pure-white quiet-zone border (and 2x nearest-neighbor upscale when <= 160px)
@@ -920,18 +1077,42 @@ func generateQRSessionID() (string, error) {
 // --- Logged-In Full Paginated Comment Fetcher via Official Pinia Store ---
 
 type paginatedBrowserCommentsResult struct {
-	LoggedIn    bool            `json:"logged_in"`
-	RiskBlocked bool            `json:"risk_blocked"`
-	NetRisk     bool            `json:"net_risk"`
-	Pages       int             `json:"pages"`
-	SubPages    int             `json:"sub_pages"`
-	Note        json.RawMessage `json:"note"`
-	Comments    json.RawMessage `json:"comments"`
+	LoggedIn          bool            `json:"logged_in"`
+	RiskBlocked       bool            `json:"risk_blocked"`
+	NetRisk           bool            `json:"net_risk"`
+	TruncatedByBudget bool            `json:"truncated_by_budget"`
+	LoginRequired     bool            `json:"login_required"`
+	FetchError        string          `json:"fetch_error,omitempty"`
+	ErrorReason       string          `json:"error_reason,omitempty"`
+	Pages             int             `json:"pages"`
+	SubPages          int             `json:"sub_pages"`
+	Note              json.RawMessage `json:"note"`
+	Comments          json.RawMessage `json:"comments"`
+}
+
+func xhsCommentSoftDeadline(ctx context.Context) (int64, int64) {
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			softAt := dl.Add(-commentSoftDeadlineReserve)
+			budget := time.Until(softAt).Milliseconds()
+			if budget < minCommentSoftDeadlineMS {
+				budget = minCommentSoftDeadlineMS
+			}
+			return budget, softAt.UnixMilli()
+		}
+	}
+	return defaultCommentSoftDeadlineMS, 0
+}
+
+func hasNonEmptyJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 2 && trimmed[0] == '{'
 }
 
 // fetchPaginatedCommentsViaBrowser opens the target note in an isolated headless tab carrying ONLY
 // the authenticated TLD's cookies, drives Pinia `noteStore.noteRequest.fetchComments` & `fetchSubComments`
-// up to `maxPages`, and returns the full hydrated `comments` tree (and optional `note` object).
+// up to `maxPages` / `maxSubPages` (pass `0, 0` for note-only recovery without comment pagination),
+// and returns the hydrated `comments` tree (and optional `note` object) plus structured error flags.
 func (p *Parser) fetchPaginatedCommentsViaBrowser(
 	ctx context.Context,
 	noteID string,
@@ -939,15 +1120,22 @@ func (p *Parser) fetchPaginatedCommentsViaBrowser(
 	xsec xsecPair,
 	cookieStore *scopedCookieStore,
 	maxPages int,
+	maxSubPages int,
 ) (*paginatedBrowserCommentsResult, error) {
 	if p == nil || !reBareNoteID.MatchString(noteID) {
 		return nil, errors.New("invalid note ID")
 	}
-	if maxPages <= 0 {
+	if maxPages < 0 {
 		maxPages = defaultCommentMaxPages
 	}
 	if maxPages > maxAllowedCommentMaxPages {
 		maxPages = maxAllowedCommentMaxPages
+	}
+	if maxSubPages < 0 {
+		maxSubPages = defaultSubCommentMaxPages
+	}
+	if maxSubPages > defaultSubCommentMaxPages {
+		maxSubPages = defaultSubCommentMaxPages
 	}
 
 	targetScope := canonicalScopeForTarget(targetURL)
@@ -958,6 +1146,7 @@ func (p *Parser) fetchPaginatedCommentsViaBrowser(
 
 	launcher := p.browserLauncher()
 	var lastErr error
+	var lastRes *paginatedBrowserCommentsResult
 	for _, sc := range scopesToTry {
 		cdpCookies := p.buildScopedCDPCookies(sc, cookieStore)
 		if len(cdpCookies) == 0 {
@@ -965,19 +1154,33 @@ func (p *Parser) fetchPaginatedCommentsViaBrowser(
 		}
 		notePageURL := buildAuthenticatedNotePageURL(sc, noteID, xsec)
 
-		res, err := runSingleScopeCommentPagination(ctx, launcher, p.opts.BrowserBin, sc, notePageURL, noteID, cdpCookies, maxPages)
+		res, err := runSingleScopeCommentPagination(ctx, launcher, p.opts.BrowserBin, sc, notePageURL, noteID, cdpCookies, maxPages, maxSubPages)
 		if err != nil {
 			lastErr = err
 			continue
 		}
+		lastRes = res
 		if res.NetRisk {
 			// Try alternate authenticated TLD scope ONLY if that scope independently holds its own valid credentials.
 			lastErr = errors.New("upstream returned 300012 network check on " + sc)
 			continue
 		}
-		if len(res.Comments) > 0 {
+		if maxPages == 0 && maxSubPages == 0 {
+			if hasNonEmptyJSONObject(res.Note) {
+				return res, nil
+			}
+			continue
+		}
+		batch := decodeCommentsPayload(res.Comments)
+		if res.LoggedIn && batch.loaded {
 			return res, nil
 		}
+		if batch.loaded && len(batch.nodes) > 0 {
+			return res, nil
+		}
+	}
+	if lastRes != nil {
+		return lastRes, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -1011,33 +1214,44 @@ func (p *Parser) resolveAuthenticatedScopesForComments(preferredScope string, co
 }
 
 // buildScopedCDPCookies returns CDP cookies strictly belonging to `scope` (never mixing across TLDs),
-// requiring `web_session` to be present so we never waste headless browser launches on unauthenticated requests.
+// preferring structured `SessionStore.CDPCookiesForScope` (preserving HttpOnly/Expires/SameSite/Domain/Path)
+// when `cookieStore` resolved credentials from `SessionStore`, and guarding explicit request/env credentials
+// with `isAuthenticatedWebSessionValue` (never launching Chrome for guest `030037...`) while skipping `__Host-`.
 func (p *Parser) buildScopedCDPCookies(scope string, cookieStore *scopedCookieStore) []cdpCookie {
 	if scope != scopeXiaohongshu && scope != scopeRedNote {
 		return nil
 	}
-	// 1. Prefer explicit per-request / env cookies in cookieStore if they include `web_session` for this exact TLD.
 	if cookieStore != nil {
-		if b := cookieStore.buckets[scope]; b != nil && b.businessJar != nil && b.businessJar.values["web_session"] != "" {
-			dom := "." + scope
-			out := make([]cdpCookie, 0, len(b.businessJar.order))
-			for _, k := range b.businessJar.order {
-				v := b.businessJar.values[k]
-				if v == "" {
-					continue
+		if b := cookieStore.buckets[scope]; b != nil {
+			if b.usesSessionStore {
+				if p.sessions != nil {
+					return p.sessions.CDPCookiesForScope(scope)
 				}
-				out = append(out, cdpCookie{
-					Name:   k,
-					Value:  v,
-					Domain: dom,
-					Path:   "/",
-					Secure: true,
-				})
+				return nil
 			}
-			return out
+			if !b.businessJar.isEmpty() {
+				if !isAuthenticatedWebSessionValue(b.businessJar.values["web_session"]) {
+					return nil
+				}
+				dom := "." + scope
+				out := make([]cdpCookie, 0, len(b.businessJar.order))
+				for _, k := range b.businessJar.order {
+					v := b.businessJar.values[k]
+					if v == "" || strings.HasPrefix(strings.ToLower(k), "__host-") {
+						continue
+					}
+					out = append(out, cdpCookie{
+						Name:   k,
+						Value:  v,
+						Domain: dom,
+						Path:   "/",
+						Secure: true,
+					})
+				}
+				return out
+			}
 		}
 	}
-	// 2. Otherwise use hot QR-authenticated session cookies for this exact TLD scope.
 	if p.sessions != nil {
 		return p.sessions.CDPCookiesForScope(scope)
 	}
@@ -1080,6 +1294,7 @@ func runSingleScopeCommentPagination(
 	noteID string,
 	cookies []cdpCookie,
 	maxPages int,
+	maxSubPages int,
 ) (*paginatedBrowserCommentsResult, error) {
 	page, err := launcher(ctx, browserBin, "about:blank")
 	if err != nil {
@@ -1094,7 +1309,8 @@ func runSingleScopeCommentPagination(
 		return nil, err
 	}
 
-	jsExpr := buildPiniaCommentPaginationJS(noteID, maxPages, defaultSubCommentMaxPages)
+	softDeadlineMS, softDeadlineUnixMS := xhsCommentSoftDeadline(ctx)
+	jsExpr := buildPiniaCommentPaginationJS(noteID, maxPages, maxSubPages, softDeadlineMS, softDeadlineUnixMS)
 	raw, err := page.EvalString(ctx, jsExpr, true)
 	if err != nil {
 		return nil, err
@@ -1110,12 +1326,41 @@ func runSingleScopeCommentPagination(
 	return &res, nil
 }
 
-func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int) string {
+func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int, softDeadlineMS int64, softDeadlineUnixMS ...int64) string {
+	if maxPages < 0 {
+		maxPages = defaultCommentMaxPages
+	}
+	if maxPages > maxAllowedCommentMaxPages {
+		maxPages = maxAllowedCommentMaxPages
+	}
+	if maxSubPages < 0 {
+		maxSubPages = defaultSubCommentMaxPages
+	}
+	if maxSubPages > defaultSubCommentMaxPages {
+		maxSubPages = defaultSubCommentMaxPages
+	}
+	if softDeadlineMS <= 0 {
+		softDeadlineMS = defaultCommentSoftDeadlineMS
+	} else if softDeadlineMS < minCommentSoftDeadlineMS {
+		softDeadlineMS = minCommentSoftDeadlineMS
+	}
+	var absDeadlineUnixMS int64
+	if len(softDeadlineUnixMS) > 0 && softDeadlineUnixMS[0] > 0 {
+		absDeadlineUnixMS = softDeadlineUnixMS[0]
+	}
+
 	noteIDJSON, _ := json.Marshal(noteID)
 	return fmt.Sprintf(`(async () => {
 	const targetId = %s;
 	const maxPages = %d;
 	const maxSubPages = %d;
+	const softDeadlineMS = %d;
+	const softDeadlineUnixMS = %d;
+	const now0 = Date.now();
+	const deadlineAt = (softDeadlineUnixMS > 0 && now0 > 1e12)
+		? Math.min(now0 + softDeadlineMS, Math.max(now0 + 1000, softDeadlineUnixMS))
+		: (now0 + softDeadlineMS);
+	const remainingBudgetMS = () => deadlineAt - Date.now();
 	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 	let noteStore = null;
@@ -1123,14 +1368,56 @@ func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int) str
 	let ovStore = null;
 	let lgStore = null;
 	let detail = null;
+	let netRisk = false;
+	let riskBlocked = false;
+	let truncatedByBudget = false;
+	let loginRequired = false;
+	let fetchError = '';
+
+	const isNetRiskActive = () => {
+		const h = String(location.href || '').toLowerCase();
+		return (h.includes('/website-login/error') || h.includes('/404/sec_') || h.includes('/404')) &&
+			(h.includes('300012') || h.includes('300014') || h.includes('300031'));
+	};
+	const isRiskActive = () => {
+		const h = String(location.href || '').toLowerCase();
+		return h.includes('/captcha') || Boolean(
+			ovStore?.inAntiSpamChecking || ovStore?.inAntiSpamCheckQrcodeStatus ||
+			lgStore?.inAntiSpamChecking || lgStore?.inAntiSpamCheckQrcodeStatus
+		);
+	};
+	const classifyCatchErr = (err) => {
+		const code = Number(err?.code ?? err?.data?.code ?? err?.response?.data?.code ?? err?.status ?? err?.response?.status ?? 0);
+		const msg = String(err?.message || err?.msg || err?.data?.msg || err || '').toLowerCase();
+		if (code === 300012 || code === 300014 || code === 300031 || msg.includes('300012')) return 'network_restricted';
+		if (code === 461 || code === 471 || code === 429 || msg.includes('captcha') || msg.includes('verify') || msg.includes('验证')) return 'captcha_required';
+		if (code === -100 || code === 401 || msg.includes('login') || msg.includes('登录') || msg.includes('未登录')) return 'login_required';
+		return 'browser_error';
+	};
+	const recordCatchErr = (err) => {
+		const reason = classifyCatchErr(err);
+		if (reason === 'network_restricted') netRisk = true;
+		else if (reason === 'captcha_required') riskBlocked = true;
+		else if (reason === 'login_required') loginRequired = true;
+		else if (!fetchError) fetchError = String(err?.message || err?.msg || err || 'fetch_error');
+	};
+	const computeErrorReason = () => {
+		if (netRisk) return 'network_restricted';
+		if (riskBlocked) return 'captcha_required';
+		if (loginRequired) return 'login_required';
+		if (truncatedByBudget) return 'timeout';
+		if (fetchError) return 'browser_error';
+		return '';
+	};
 
 	for (let i = 0; i < 24; i++) {
-		const href = String(location.href || '').toLowerCase();
-		if (href.includes('/website-login/error') && href.includes('300012')) {
-			return JSON.stringify({ net_risk: true });
+		if (isNetRiskActive()) {
+			netRisk = true;
+			return JSON.stringify({ net_risk: true, error_reason: 'network_restricted' });
 		}
-		if (href.includes('/website-login/captcha') || href.includes('/web-login/captcha')) {
-			return JSON.stringify({ risk_blocked: true });
+		if (isRiskActive()) {
+			riskBlocked = true;
+			return JSON.stringify({ risk_blocked: true, error_reason: 'captcha_required' });
 		}
 		const app = document.querySelector('#app')?.__vue_app__;
 		const stores = app?.config?.globalProperties?.$pinia?._s;
@@ -1144,48 +1431,117 @@ func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int) str
 				break;
 			}
 		}
+		if (remainingBudgetMS() <= 300) {
+			truncatedByBudget = true;
+			break;
+		}
 		await sleep(300);
 	}
 
+	const loggedIn = Boolean(userStore?.loggedIn && !userStore?.userInfo?.guest);
 	if (!detail || !noteStore) {
-		return JSON.stringify({ logged_in: Boolean(userStore?.loggedIn && !userStore?.userInfo?.guest) });
+		if (!loggedIn && !netRisk && !riskBlocked && !truncatedByBudget) {
+			loginRequired = true;
+		}
+		return JSON.stringify({
+			logged_in: loggedIn,
+			risk_blocked: riskBlocked,
+			net_risk: netRisk,
+			truncated_by_budget: truncatedByBudget,
+			login_required: loginRequired,
+			error_reason: computeErrorReason()
+		});
+	}
+
+	// Note-only recovery mode (maxPages === 0 && maxSubPages === 0): skip ALL comment API waits/fetches.
+	if (maxPages === 0 && maxSubPages === 0) {
+		return JSON.stringify({
+			logged_in: loggedIn,
+			risk_blocked: isRiskActive(),
+			net_risk: isNetRiskActive(),
+			truncated_by_budget: truncatedByBudget,
+			error_reason: computeErrorReason(),
+			pages: 0,
+			sub_pages: 0,
+			note: detail.note
+		});
 	}
 
 	// Wait briefly for initial first-page comment request if already in flight.
 	for (let i = 0; i < 12; i++) {
+		if (isNetRiskActive()) {
+			netRisk = true;
+			break;
+		}
+		if (isRiskActive()) {
+			riskBlocked = true;
+			break;
+		}
 		if (detail.comments && !detail.comments.loading && (detail.comments.firstRequestFinish || (detail.comments.list && detail.comments.list.length > 0))) {
+			break;
+		}
+		if (remainingBudgetMS() <= 250) {
+			truncatedByBudget = true;
 			break;
 		}
 		await sleep(250);
 	}
 
-	const isRiskActive = () => {
-		const h = String(location.href || '').toLowerCase();
-		return h.includes('/captcha') || Boolean(ovStore?.inAntiSpamChecking || lgStore?.inAntiSpamChecking);
-	};
+	if (!loggedIn) {
+		loginRequired = true;
+	}
 
-	const loggedIn = Boolean(userStore?.loggedIn && !userStore?.userInfo?.guest);
 	let pages = 0;
 	let subPages = 0;
 
-	if (loggedIn && noteStore.noteRequest && typeof noteStore.noteRequest.fetchComments === 'function') {
-		if (detail.comments && (!detail.comments.list || detail.comments.list.length === 0) && detail.comments.hasMore !== false) {
-			try {
-				await noteStore.noteRequest.fetchComments(targetId, noteStore.topCommentId || '');
-				pages++;
-			} catch (_) {}
+	if (loggedIn && !netRisk && !riskBlocked && !truncatedByBudget && noteStore.noteRequest && typeof noteStore.noteRequest.fetchComments === 'function') {
+		if (maxPages > 0 && detail.comments && (!detail.comments.list || detail.comments.list.length === 0) && detail.comments.hasMore !== false) {
+			if (remainingBudgetMS() <= 0) {
+				truncatedByBudget = true;
+			} else {
+				try {
+					await noteStore.noteRequest.fetchComments(targetId, noteStore.topCommentId || '');
+					pages++;
+				} catch (err) {
+					recordCatchErr(err);
+				}
+			}
 		}
 
-		while (detail.comments && detail.comments.hasMore && pages < maxPages) {
-			if (isRiskActive()) break;
+		while (!netRisk && !riskBlocked && !loginRequired && !truncatedByBudget && !fetchError && detail.comments && detail.comments.hasMore && pages < maxPages) {
+			if (isNetRiskActive()) {
+				netRisk = true;
+				break;
+			}
+			if (isRiskActive()) {
+				riskBlocked = true;
+				break;
+			}
+			if (remainingBudgetMS() <= 0) {
+				truncatedByBudget = true;
+				break;
+			}
 			const prevLen = (detail.comments.list || []).length;
 			const prevCur = String(detail.comments.cursor || '');
 			try {
 				await noteStore.noteRequest.fetchComments(targetId, noteStore.topCommentId || '');
-			} catch (_) {
+			} catch (err) {
+				recordCatchErr(err);
 				break;
 			}
 			pages++;
+			if (isNetRiskActive()) {
+				netRisk = true;
+				break;
+			}
+			if (isRiskActive()) {
+				riskBlocked = true;
+				break;
+			}
+			if (remainingBudgetMS() <= 160) {
+				truncatedByBudget = true;
+				break;
+			}
 			await sleep(160);
 			const curLen = (detail.comments.list || []).length;
 			const curCur = String(detail.comments.cursor || '');
@@ -1194,22 +1550,54 @@ func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int) str
 			}
 		}
 
-		if (typeof noteStore.noteRequest.fetchSubComments === 'function' && detail.comments && Array.isArray(detail.comments.list)) {
+		if (maxSubPages > 0 && !netRisk && !riskBlocked && !loginRequired && !truncatedByBudget && typeof noteStore.noteRequest.fetchSubComments === 'function' && detail.comments && Array.isArray(detail.comments.list)) {
 			for (const cmt of detail.comments.list) {
-				if (subPages >= maxSubPages || isRiskActive()) break;
+				if (subPages >= maxSubPages || netRisk || riskBlocked || loginRequired || truncatedByBudget) break;
+				if (isNetRiskActive()) {
+					netRisk = true;
+					break;
+				}
+				if (isRiskActive()) {
+					riskBlocked = true;
+					break;
+				}
 				if (!cmt || cmt.invalid) continue;
 				const subCnt = Number(cmt.subCommentCount || 0);
 				let hasUnloadedSub = Boolean(cmt.hasMore) || (!cmt.expended && (Boolean(cmt.subCommentHasMore) || subCnt > ((cmt.subComments || []).length)));
 				while (hasUnloadedSub && subPages < maxSubPages) {
-					if (isRiskActive()) break;
+					if (isNetRiskActive()) {
+						netRisk = true;
+						break;
+					}
+					if (isRiskActive()) {
+						riskBlocked = true;
+						break;
+					}
+					if (remainingBudgetMS() <= 0) {
+						truncatedByBudget = true;
+						break;
+					}
 					const prevSubLen = (cmt.subComments || []).length;
 					const prevSubCur = String(cmt.subCommentCursor || '');
 					try {
 						await noteStore.noteRequest.fetchSubComments(cmt, targetId);
-					} catch (_) {
+					} catch (err) {
+						recordCatchErr(err);
 						break;
 					}
 					subPages++;
+					if (isNetRiskActive()) {
+						netRisk = true;
+						break;
+					}
+					if (isRiskActive()) {
+						riskBlocked = true;
+						break;
+					}
+					if (remainingBudgetMS() <= 140) {
+						truncatedByBudget = true;
+						break;
+					}
 					await sleep(140);
 					const nowSubLen = (cmt.subComments || []).length;
 					const nowSubCur = String(cmt.subCommentCursor || '');
@@ -1222,13 +1610,21 @@ func buildPiniaCommentPaginationJS(noteID string, maxPages, maxSubPages int) str
 		}
 	}
 
+	if (isNetRiskActive()) netRisk = true;
+	if (isRiskActive()) riskBlocked = true;
+
 	return JSON.stringify({
 		logged_in: loggedIn,
-		risk_blocked: isRiskActive(),
+		risk_blocked: riskBlocked,
+		net_risk: netRisk,
+		truncated_by_budget: truncatedByBudget,
+		login_required: loginRequired,
+		fetch_error: fetchError,
+		error_reason: computeErrorReason(),
 		pages,
 		sub_pages: subPages,
 		note: detail.note,
 		comments: detail.comments
 	});
-})()`, string(noteIDJSON), maxPages, maxSubPages)
+})()`, string(noteIDJSON), maxPages, maxSubPages, softDeadlineMS, absDeadlineUnixMS)
 }

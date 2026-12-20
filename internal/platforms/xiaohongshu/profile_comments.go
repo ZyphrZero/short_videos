@@ -301,6 +301,8 @@ func mapStringField(m map[string]any, keys ...string) string {
 // (6-Fold Security Filtering, Converged into `extra.media_items`)
 
 type xhsCommentContainer struct {
+	Code               *flexInt64           `json:"code"`
+	Success            *flexBool            `json:"success"`
 	List               []xhsCommentNode     `json:"list"`
 	Comments           []xhsCommentNode     `json:"comments"`
 	HasMore            *flexBool            `json:"hasMore"`
@@ -356,8 +358,11 @@ type xhsCommentNode struct {
 	Content            flexString        `json:"content"`
 	LikeCount          flexString        `json:"likeCount"`
 	LikeCount2         flexString        `json:"like_count"`
+	LikeViewCount      flexString        `json:"likeViewCount"`
+	LikeViewCount2     flexString        `json:"like_view_count"`
 	CreateTime         flexInt64         `json:"createTime"`
 	CreateTime2        flexInt64         `json:"create_time"`
+	Time               flexString        `json:"time"`
 	IPLocation         flexString        `json:"ipLocation"`
 	IPLocation2        flexString        `json:"ip_location"`
 	UserInfo           xhsUser           `json:"userInfo"`
@@ -395,7 +400,8 @@ func (c xhsCommentNode) resolvedSubComments() []xhsCommentNode {
 
 func (c xhsCommentNode) resolvedUser() xhsUser {
 	for _, u := range []xhsUser{c.UserInfo, c.UserInfo2, c.User} {
-		if u.UserID.trim() != "" || u.UserID2.trim() != "" || u.Nickname.trim() != "" || u.NickName.trim() != "" {
+		if u.UserID.trim() != "" || u.UserID2.trim() != "" || u.Nickname.trim() != "" || u.NickName.trim() != "" ||
+			u.Image.trim() != "" || u.Avatar.trim() != "" || u.Images.trim() != "" || u.ImageB.trim() != "" {
 			return u
 		}
 	}
@@ -407,8 +413,6 @@ func (c xhsCommentNode) hasUnloadedSubComments(exhaustedRoots map[string]bool) b
 	if cid != "" && exhaustedRoots[cid] {
 		return false
 	}
-	// In hydrated Pinia state (`xhs-pc-web`), `fetchSubComments` updates `comment.hasMore` and sets `expended=true`
-	// without clearing the original SSR `subCommentHasMore`. Honor explicit `hasMore` first when present.
 	if c.HasMore != nil {
 		return bool(*c.HasMore)
 	}
@@ -428,31 +432,127 @@ func (c xhsCommentNode) hasUnloadedSubComments(exhaustedRoots map[string]bool) b
 	return subCnt > len(c.resolvedSubComments())
 }
 
+func parseCommentLikeCount(c xhsCommentNode) int64 {
+	for _, raw := range []string{
+		c.LikeCount.trim(),
+		c.LikeCount2.trim(),
+		c.LikeViewCount.trim(),
+		c.LikeViewCount2.trim(),
+	} {
+		if raw == "" {
+			continue
+		}
+		if lp := parseXHSCount(raw); lp != nil && *lp > 0 {
+			return *lp
+		}
+	}
+	return 0
+}
+
+func parseCommentTime(createTime, createTime2 int64, rawTime string) (tsSec int64, pubTime string) {
+	rawTs := createTime
+	if rawTs <= 0 {
+		rawTs = createTime2
+	}
+	if rawTs > 0 {
+		tsSec = contract.NormalizeUnixSeconds(rawTs)
+		if tsSec > 0 {
+			return tsSec, contract.FormatPublishTime(tsSec)
+		}
+	}
+	tStr := strings.TrimSpace(rawTime)
+	if tStr == "" {
+		return 0, ""
+	}
+	if iv, err := strconv.ParseInt(tStr, 10, 64); err == nil && iv > 0 {
+		tsSec = contract.NormalizeUnixSeconds(iv)
+		if tsSec > 0 {
+			return tsSec, contract.FormatPublishTime(tsSec)
+		}
+	}
+	if fv, err := strconv.ParseFloat(tStr, 64); err == nil && fv > 0 && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+		tsSec = contract.NormalizeUnixSeconds(int64(fv))
+		if tsSec > 0 {
+			return tsSec, contract.FormatPublishTime(tsSec)
+		}
+	}
+	if parsed := contract.ParsePublishTime(tStr); parsed > 0 {
+		return parsed, contract.FormatPublishTime(parsed)
+	}
+	return 0, tStr
+}
+
+func classifyCommentAPIErrorCode(code int64) string {
+	switch code {
+	case -100, 401:
+		return "login_required"
+	case 300012, 300014, 300031:
+		return "network_restricted"
+	case 461, 471, 429:
+		return "captcha_required"
+	default:
+		return "invalid_response"
+	}
+}
+
 type decodedCommentsBatch struct {
-	nodes          []xhsCommentNode
-	loaded         bool
-	hasMore        bool
-	exhaustedRoots map[string]bool
+	nodes            []xhsCommentNode
+	repliesByRoot    map[string][]xhsCommentNode
+	replyRootOrder   []string
+	subHasMoreByRoot map[string]bool
+	loaded           bool
+	hasMore          bool
+	exhaustedRoots   map[string]bool
+	errorReason      string
+}
+
+func (b *decodedCommentsBatch) appendReplies(rootID string, nodes []xhsCommentNode) {
+	if rootID == "" {
+		return
+	}
+	if _, exists := b.repliesByRoot[rootID]; !exists {
+		b.replyRootOrder = append(b.replyRootOrder, rootID)
+	}
+	b.repliesByRoot[rootID] = append(b.repliesByRoot[rootID], nodes...)
 }
 
 func decodeCommentsPayload(raw json.RawMessage) decodedCommentsBatch {
 	out := decodedCommentsBatch{
-		exhaustedRoots: make(map[string]bool),
+		repliesByRoot:    make(map[string][]xhsCommentNode),
+		subHasMoreByRoot: make(map[string]bool),
+		exhaustedRoots:   make(map[string]bool),
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
 		return out
 	}
 
-	decodeSingleContainer := func(objBytes []byte) (nodes []xhsCommentNode, loaded bool, hasMore bool, isSubPage bool, rootID string) {
+	decodeSingleContainer := func(objBytes []byte) (nodes []xhsCommentNode, loaded bool, hasMore bool, isSubPage bool, rootID string, errReason string) {
 		var container xhsCommentContainer
 		if err := json.Unmarshal(objBytes, &container); err != nil {
-			return nil, false, false, false, ""
+			return nil, false, false, false, "", ""
 		}
+
+		// Reject upstream API error envelopes (`code != 0` or `success: false`) instead of treating empty data as loaded.
+		if (container.Code != nil && int64(*container.Code) != 0) || (container.Success != nil && !bool(*container.Success)) {
+			var codeVal int64
+			if container.Code != nil {
+				codeVal = int64(*container.Code)
+			}
+			return nil, false, true, false, "", classifyCommentAPIErrorCode(codeVal)
+		}
+
 		target := &container
 		rawCheck := objBytes
 		if container.Data != nil {
 			target = container.Data
+			if (target.Code != nil && int64(*target.Code) != 0) || (target.Success != nil && !bool(*target.Success)) {
+				var codeVal int64
+				if target.Code != nil {
+					codeVal = int64(*target.Code)
+				}
+				return nil, false, true, false, "", classifyCommentAPIErrorCode(codeVal)
+			}
 			var envMap map[string]json.RawMessage
 			if json.Unmarshal(objBytes, &envMap) == nil {
 				if dRaw, ok := envMap["data"]; ok && len(bytes.TrimSpace(dRaw)) > 0 {
@@ -494,16 +594,22 @@ func decodeCommentsPayload(raw json.RawMessage) decodedCommentsBatch {
 		if len(nodes) == 0 && firstFin != nil && !bool(*firstFin) {
 			loaded = false
 		}
-		return nodes, loaded, hasMore, isSubPage, rootID
+		return nodes, loaded, hasMore, isSubPage, rootID, ""
 	}
 
 	if trimmed[0] == '{' {
-		nodes, loaded, hasMore, isSubPage, rootID := decodeSingleContainer(trimmed)
-		out.nodes = nodes
+		nodes, loaded, hasMore, isSubPage, rootID, errReason := decodeSingleContainer(trimmed)
 		out.loaded = loaded
 		out.hasMore = hasMore
-		if isSubPage && !hasMore && rootID != "" {
-			out.exhaustedRoots[rootID] = true
+		out.errorReason = errReason
+		if isSubPage && rootID != "" {
+			out.appendReplies(rootID, nodes)
+			out.subHasMoreByRoot[rootID] = hasMore
+			if !hasMore && loaded {
+				out.exhaustedRoots[rootID] = true
+			}
+		} else {
+			out.nodes = nodes
 		}
 		return out
 	}
@@ -527,10 +633,12 @@ func decodeCommentsPayload(raw json.RawMessage) decodedCommentsBatch {
 				_, hasData := probe["data"]
 				_, hasComments := probe["comments"]
 				_, hasList := probe["list"]
+				_, hasCode := probe["code"]
+				_, hasSuccess := probe["success"]
 				_, hasID := probe["id"]
 				_, hasCID := probe["commentId"]
 				_, hasCID2 := probe["comment_id"]
-				if (hasData || hasComments || hasList) && !hasID && !hasCID && !hasCID2 {
+				if (hasData || hasComments || hasList || hasCode || hasSuccess) && !hasID && !hasCID && !hasCID2 {
 					isEnvelopeArray = true
 				}
 			}
@@ -538,29 +646,45 @@ func decodeCommentsPayload(raw json.RawMessage) decodedCommentsBatch {
 
 		if isEnvelopeArray {
 			topHasMore := false
-			anySubHasMore := false
+			anyErr := false
 			for _, elem := range elemList {
 				eb := bytes.TrimSpace(elem)
 				if len(eb) == 0 || eb[0] != '{' {
 					continue
 				}
-				nodes, loaded, hasMore, isSubPage, rootID := decodeSingleContainer(eb)
+				nodes, loaded, hasMore, isSubPage, rootID, errReason := decodeSingleContainer(eb)
+				if errReason != "" {
+					anyErr = true
+					if out.errorReason == "" {
+						out.errorReason = errReason
+					}
+					continue
+				}
 				if loaded {
 					out.loaded = true
 				}
-				out.nodes = append(out.nodes, nodes...)
-				if isSubPage {
+				if isSubPage && rootID != "" {
+					out.appendReplies(rootID, nodes)
+					out.subHasMoreByRoot[rootID] = hasMore
 					if hasMore {
-						anySubHasMore = true
-					} else if rootID != "" {
+						delete(out.exhaustedRoots, rootID)
+					} else if loaded {
 						out.exhaustedRoots[rootID] = true
 					}
 				} else {
+					out.nodes = append(out.nodes, nodes...)
 					// Later top-level pagination pages supersede earlier `has_more: true` cursors.
 					topHasMore = hasMore
 				}
 			}
-			out.hasMore = topHasMore || anySubHasMore
+			anySubHasMore := false
+			for _, hm := range out.subHasMoreByRoot {
+				if hm {
+					anySubHasMore = true
+					break
+				}
+			}
+			out.hasMore = topHasMore || anySubHasMore || anyErr
 			return out
 		}
 
@@ -598,31 +722,113 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 		exhaustedRoots[k] = true
 	}
 
+	repliesByRoot := make(map[string][]xhsCommentNode)
+	var replyRootOrder []string
+	mergeReplies := func(b decodedCommentsBatch) {
+		for _, rid := range b.replyRootOrder {
+			if _, exists := repliesByRoot[rid]; !exists {
+				replyRootOrder = append(replyRootOrder, rid)
+			}
+			repliesByRoot[rid] = append(repliesByRoot[rid], b.repliesByRoot[rid]...)
+		}
+	}
+
 	var nodes []xhsCommentNode
-	if len(opts.extraCommentsJSON) > 0 && (extraBatch.loaded || len(extraBatch.nodes) > 0) {
+	if len(opts.extraCommentsJSON) > 0 && (extraBatch.loaded || len(extraBatch.nodes) > 0 || len(extraBatch.repliesByRoot) > 0 || extraBatch.errorReason != "") {
 		status.Source = "comments_data"
 		status.Loaded = extraBatch.loaded
 		status.HasMore = extraBatch.hasMore
+		status.ErrorReason = extraBatch.errorReason
 		nodes = append(nodes, extraBatch.nodes...)
 		// Also append primary SSR nodes at the end so any initial comments not repeated in a partial
 		// `comments_data` supplement are retained without duplicating media items.
 		nodes = append(nodes, primaryBatch.nodes...)
+		mergeReplies(extraBatch)
+		mergeReplies(primaryBatch)
 	} else {
 		status.Loaded = primaryBatch.loaded
 		status.HasMore = primaryBatch.hasMore
+		status.ErrorReason = primaryBatch.errorReason
 		nodes = primaryBatch.nodes
+		mergeReplies(primaryBatch)
+	}
+	if status.ErrorReason != "" {
+		status.HasMore = true
 	}
 
-	if len(nodes) == 0 {
+	if len(nodes) == 0 && len(repliesByRoot) == 0 {
 		return nil, nil, status
 	}
 
+	type commentSubState struct {
+		decided          bool
+		hasMore          bool
+		expectedSubCount int
+	}
+
 	var out []UnifiedMediaItem
-	seenMediaKey := make(map[string]bool)
+	seenMediaKey := make(map[string]string)
 	seenCommentID := make(map[string]bool)
 	recordByID := make(map[string]*CommentItem)
+	subStateByCID := make(map[string]commentSubState)
 	var topRecords []*CommentItem
 	idx := startIdx
+
+	recordSubCommentState := func(cid string, c xhsCommentNode) {
+		if cid == "" {
+			if c.hasUnloadedSubComments(exhaustedRoots) {
+				status.HasMore = true
+			}
+			return
+		}
+		// Higher-priority batches (`comments_data`) appear before stale SSR nodes; never let a stale
+		// duplicate overwrite sub-comment completeness already recorded for `cid`.
+		if _, exists := subStateByCID[cid]; exists {
+			return
+		}
+		var st commentSubState
+		switch {
+		case exhaustedRoots[cid]:
+			st.decided = true
+			st.hasMore = false
+		case c.HasMore != nil:
+			st.decided = true
+			st.hasMore = bool(*c.HasMore)
+		case c.HasMore2 != nil:
+			st.decided = true
+			st.hasMore = bool(*c.HasMore2)
+		case c.SubCommentHasMore != nil:
+			st.decided = true
+			st.hasMore = bool(*c.SubCommentHasMore)
+		case c.SubCommentHasMore2 != nil:
+			st.decided = true
+			st.hasMore = bool(*c.SubCommentHasMore2)
+		}
+		subCnt := int(c.SubCommentCount)
+		if subCnt == 0 {
+			subCnt = int(c.SubCommentCount2)
+		}
+		st.expectedSubCount = subCnt
+		subStateByCID[cid] = st
+	}
+
+	attachSubRecord := func(parent, subRec *CommentItem, defaultReplyTo string) {
+		if parent == nil || subRec == nil {
+			return
+		}
+		if subRec.ReplyToID == "" && defaultReplyTo != "" && defaultReplyTo != subRec.CommentID {
+			subRec.ReplyToID = defaultReplyTo
+		}
+		if subRec.CommentID != "" {
+			for i := range parent.SubComments {
+				if parent.SubComments[i].CommentID == subRec.CommentID {
+					parent.SubComments[i] = *subRec
+					return
+				}
+			}
+		}
+		parent.SubComments = append(parent.SubComments, *subRec)
+	}
 
 	var visitComment func(c xhsCommentNode, depth int) *CommentItem
 	visitComment = func(c xhsCommentNode, depth int) *CommentItem {
@@ -638,24 +844,16 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 		if cid != "" {
 			seenCommentID[cid] = true
 		}
-		if c.hasUnloadedSubComments(exhaustedRoots) {
-			status.HasMore = true
+		if depth == 0 {
+			recordSubCommentState(cid, c)
 		}
 
 		uInfo := c.resolvedUser()
 		uid := firstNonEmpty(uInfo.UserID.trim(), uInfo.UserID2.trim())
 		uname := firstNonEmpty(uInfo.Nickname.trim(), uInfo.NickName.trim())
-		uavatar := toHTTPS(firstNonEmpty(uInfo.Avatar.trim(), uInfo.Images.trim(), uInfo.ImageB.trim()))
+		uavatar := sanitizeHTTPURL(firstNonEmpty(uInfo.Image.String(), uInfo.Avatar.trim(), uInfo.Images.trim(), uInfo.ImageB.trim()))
 		content := c.Content.trim()
-		rawTs := int64(c.CreateTime)
-		if rawTs <= 0 {
-			rawTs = int64(c.CreateTime2)
-		}
-		tsSec := contract.NormalizeUnixSeconds(rawTs)
-		pubTime := ""
-		if tsSec > 0 {
-			pubTime = contract.FormatPublishTime(tsSec)
-		}
+		tsSec, pubTime := parseCommentTime(int64(c.CreateTime), int64(c.CreateTime2), c.Time.trim())
 		replyTo := ""
 		if c.TargetComment != nil && c.TargetComment.ID.trim() != "" {
 			replyTo = c.TargetComment.ID.trim()
@@ -669,10 +867,7 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 				rec = existing
 			}
 		}
-		var likeCnt int64
-		if lp := parseXHSCount(firstNonEmpty(c.LikeCount.trim(), c.LikeCount2.trim())); lp != nil {
-			likeCnt = *lp
-		}
+		likeCnt := parseCommentLikeCount(c)
 		isNewRec := false
 		if rec == nil {
 			isNewRec = true
@@ -717,13 +912,10 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 			pics = c.Images
 		}
 		for picIdx, pic := range pics {
-			if len(out) >= maxCommentPictureItem {
-				break
-			}
 			// 6-fold comment media sanitization:
 			// (1) non-empty resolved URL/token, (2) trusted XHS/RedNote CDN host,
 			// (3) exclude sticker/emoji/expression assets, (4) non-negative dimensions,
-			// (5) deduplicate by canonical token/URL, (6) bounded item cap.
+			// (5) deduplicate by canonical token/URL (linking MediaIDs before cap check), (6) bounded item cap.
 			ri := buildResolvedImage(pic, opts.imageFormat)
 			if ri.topURL == "" {
 				continue
@@ -737,29 +929,38 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 
 			liveStreams := filterTrustedCommentStreams(collectLivePhotoStreams(pic, opts))
 			dedupKey := firstNonEmpty(ri.token, ri.topURL)
-			if seenMediaKey[dedupKey] {
+			if existingID, dup := seenMediaKey[dedupKey]; dup {
+				addMediaID(existingID)
 				continue
 			}
-			seenMediaKey[dedupKey] = true
+			if len(out) >= maxCommentPictureItem {
+				status.HasMore = true
+				continue
+			}
 
 			kind := "comment_image"
 			idTag := "cmt"
+			dispW, dispH := max(0, ri.width), max(0, ri.height)
 			if len(liveStreams) > 0 {
 				kind = "comment_live_photo"
 				idTag = "cmtlive"
 				status.LivePhotoCount++
+				if (dispW == 0 || dispH == 0) && liveStreams[0].Width > 0 && liveStreams[0].Height > 0 {
+					dispW, dispH = liveStreams[0].Width, liveStreams[0].Height
+				}
 			}
 			status.PictureCount++
 
 			itemID := makeCommentMediaItemID(noteID, idTag, cid, picIdx, len(out))
+			seenMediaKey[dedupKey] = itemID
 			addMediaID(itemID)
 			out = append(out, UnifiedMediaItem{
 				ID:              itemID,
 				Index:           idx,
 				Kind:            kind,
 				FileID:          ri.token,
-				Width:           max(0, ri.width),
-				Height:          max(0, ri.height),
+				Width:           dispW,
+				Height:          dispH,
 				PreviewURL:      ri.previewURL,
 				OriginalURL:     ri.origURL,
 				ImageCandidates: ri.candidates,
@@ -771,7 +972,7 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 
 		// 2. Extract standalone comment-level `livePhoto` / `live_photo` (`{image: {...}, video: {...}}`) when not in `pictures`.
 		for _, lp := range []xhsLivePhotoField{c.LivePhoto, c.LivePhoto2} {
-			if len(out) >= maxCommentPictureItem || !lp.Active {
+			if !lp.Active {
 				continue
 			}
 			if lp.Image == nil && lp.Stream == nil && lp.VideoURL == "" {
@@ -796,22 +997,32 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 				}
 			}
 			dedupKey := firstNonEmpty(ri.token, liveStreams[0].URL)
-			if seenMediaKey[dedupKey] {
+			if existingID, dup := seenMediaKey[dedupKey]; dup {
+				addMediaID(existingID)
 				continue
 			}
-			seenMediaKey[dedupKey] = true
+			if len(out) >= maxCommentPictureItem {
+				status.HasMore = true
+				continue
+			}
+
+			dispW, dispH := max(0, ri.width), max(0, ri.height)
+			if (dispW == 0 || dispH == 0) && liveStreams[0].Width > 0 && liveStreams[0].Height > 0 {
+				dispW, dispH = liveStreams[0].Width, liveStreams[0].Height
+			}
 
 			status.PictureCount++
 			status.LivePhotoCount++
 			itemID := makeCommentMediaItemID(noteID, "cmtlive", cid, 0, len(out))
+			seenMediaKey[dedupKey] = itemID
 			addMediaID(itemID)
 			out = append(out, UnifiedMediaItem{
 				ID:              itemID,
 				Index:           idx,
 				Kind:            "comment_live_photo",
 				FileID:          ri.token,
-				Width:           max(0, ri.width),
-				Height:          max(0, ri.height),
+				Width:           dispW,
+				Height:          dispH,
 				PreviewURL:      ri.previewURL,
 				OriginalURL:     ri.origURL,
 				ImageCandidates: ri.candidates,
@@ -827,18 +1038,19 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 			vids = []xhsCommentVideo{*c.Video}
 		}
 		for vidIdx, cv := range vids {
-			if len(out) >= maxCommentPictureItem {
-				break
-			}
 			vidStreams, coverImg, isLive := resolveCommentVideoAttachment(cv, opts)
 			if len(vidStreams) == 0 {
 				continue
 			}
 			dedupKey := firstNonEmpty(coverImg.token, vidStreams[0].URL)
-			if seenMediaKey[dedupKey] {
+			if existingID, dup := seenMediaKey[dedupKey]; dup {
+				addMediaID(existingID)
 				continue
 			}
-			seenMediaKey[dedupKey] = true
+			if len(out) >= maxCommentPictureItem {
+				status.HasMore = true
+				continue
+			}
 
 			dispW, dispH := max(0, int(cv.Width)), max(0, int(cv.Height))
 			if (dispW == 0 || dispH == 0) && len(vidStreams) > 0 && vidStreams[0].Width > 0 && vidStreams[0].Height > 0 {
@@ -860,6 +1072,7 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 			}
 
 			itemID := makeCommentMediaItemID(noteID, idTag, cid, vidIdx, len(out))
+			seenMediaKey[dedupKey] = itemID
 			addMediaID(itemID)
 			out = append(out, UnifiedMediaItem{
 				ID:              itemID,
@@ -877,24 +1090,10 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 			idx++
 		}
 
-		// Always recurse into sub-comments even if parent comment had no pictures or was seen in an earlier page.
+		// Always recurse into inline sub-comments even if parent comment had no pictures or was seen in an earlier page.
 		for _, sub := range c.resolvedSubComments() {
 			subRec := visitComment(sub, depth+1)
-			if subRec != nil && rec != nil {
-				dupSub := false
-				if subRec.CommentID != "" {
-					for i := range rec.SubComments {
-						if rec.SubComments[i].CommentID == subRec.CommentID {
-							rec.SubComments[i] = *subRec
-							dupSub = true
-							break
-						}
-					}
-				}
-				if !dupSub {
-					rec.SubComments = append(rec.SubComments, *subRec)
-				}
-			}
+			attachSubRecord(rec, subRec, cid)
 		}
 
 		if depth == 0 && isNewRec {
@@ -903,9 +1102,44 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 		return rec
 	}
 
-	// Also attach standalone `/sub/page` envelopes (whose `root_comment_id` matches an L1 comment) under that root.
+	// Pass 1: Process all top-level L1 comment nodes.
 	for _, c := range nodes {
 		visitComment(c, 0)
+	}
+
+	// Pass 2: Attach standalone `/sub/page` envelopes under their matching L1 root comment
+	// (preserving orphan sub-comments as fallback records when parent L1 was not supplied).
+	for _, rootCID := range replyRootOrder {
+		subList := repliesByRoot[rootCID]
+		if parent, ok := recordByID[rootCID]; ok && parent != nil {
+			for _, sub := range subList {
+				subRec := visitComment(sub, 1)
+				attachSubRecord(parent, subRec, rootCID)
+			}
+			continue
+		}
+		for _, sub := range subList {
+			subRec := visitComment(sub, 0)
+			if subRec != nil && subRec.ReplyToID == "" && rootCID != "" && rootCID != subRec.CommentID {
+				subRec.ReplyToID = rootCID
+			}
+		}
+	}
+
+	// Pass 3: Re-evaluate L1 sub-comment completeness after all inline & `/sub/page` replies are merged.
+	for cid, st := range subStateByCID {
+		if exhaustedRoots[cid] {
+			continue
+		}
+		if st.decided {
+			if st.hasMore {
+				status.HasMore = true
+			}
+			continue
+		}
+		if rec := recordByID[cid]; rec != nil && st.expectedSubCount > len(rec.SubComments) {
+			status.HasMore = true
+		}
 	}
 
 	commentsOut := make([]CommentItem, 0, len(topRecords))
@@ -915,7 +1149,11 @@ func extractCommentMediaAndRecords(commentsRaw json.RawMessage, noteID string, s
 		}
 	}
 
-	status.CommentCount = len(seenCommentID)
+	if len(seenCommentID) > 0 {
+		status.CommentCount = len(seenCommentID)
+	} else if len(commentsOut) > 0 {
+		status.CommentCount = len(commentsOut)
+	}
 	return out, commentsOut, status
 }
 
@@ -1062,7 +1300,7 @@ func filterTrustedCommentStreams(streams []StreamCandidate) []StreamCandidate {
 
 func isTrustedCommentMediaURL(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil {
 		return false
 	}
 	if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
@@ -1086,10 +1324,18 @@ func isStickerOrEmojiImage(token, rawURL string) bool {
 	return false
 }
 
-func isTrustedCommentImageURL(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" {
-		return false
+func sanitizeHTTPURL(raw string) string {
+	s := toHTTPS(raw)
+	if !strings.HasPrefix(strings.ToLower(s), "https://") {
+		return ""
 	}
-	return isXHSImageCDNHost(strings.ToLower(u.Hostname()))
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	return s
+}
+
+func isTrustedCommentImageURL(rawURL string) bool {
+	return isTrustedCommentMediaURL(rawURL)
 }

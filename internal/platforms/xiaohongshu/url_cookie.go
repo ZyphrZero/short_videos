@@ -470,18 +470,8 @@ func parseSafeCookies(raw string) *safeCookieJar {
 func (j *safeCookieJar) setSafe(k, v string) {
 	k = strings.TrimSpace(k)
 	v = strings.TrimSpace(v)
-	if k == "" || v == "" {
+	if !isValidCookieToken(k, v) {
 		return
-	}
-	for i := 0; i < len(k); i++ {
-		if k[i] <= 0x20 || k[i] == 0x7f || k[i] == ';' || k[i] == '=' {
-			return
-		}
-	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < 0x20 || v[i] == 0x7f || v[i] == ';' {
-			return
-		}
 	}
 	if _, exists := j.values[k]; !exists {
 		j.order = append(j.order, k)
@@ -521,17 +511,20 @@ func (j *safeCookieJar) format() string {
 }
 
 type scopeCookieBucket struct {
-	anonJar     *safeCookieJar
-	businessJar *safeCookieJar
-	credJar     *safeCookieJar
+	anonJar          *safeCookieJar
+	businessJar      *safeCookieJar // explicit per-request or env credentials (never flattened from SessionStore)
+	usesSessionStore bool           // true when active business credentials for this scope come from SessionStore
+	credJar          *safeCookieJar
 }
 
 type scopedCookieStore struct {
-	buckets map[string]*scopeCookieBucket
+	sessionStore *SessionStore
+	buckets      map[string]*scopeCookieBucket
 }
 
 func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTargetURL string, anonShortCookies map[string]string, sessionStore *SessionStore) *scopedCookieStore {
 	store := &scopedCookieStore{
+		sessionStore: sessionStore,
 		buckets: map[string]*scopeCookieBucket{
 			scopeXiaohongshu: {
 				anonJar:     newSafeCookieJar(),
@@ -554,21 +547,18 @@ func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTar
 		}
 	}
 
-	// Resolve TLD-isolated business credentials:
-	// - XIAOHONGSHU_COOKIE NEVER enters rednote.com;
-	// - REDNOTE_COOKIE / rednote_cookie NEVER enters xiaohongshu.com;
-	// - Generic per-request `req.Cookie` binds to rednote.com ONLY when initialRawURL explicitly targeted rednote.com.
+	// Resolve TLD-isolated business credentials with unified priority:
+	// - xiaohongshu.com: req.Cookie (when not targeting rednote) > SessionStore(xiaohongshu.com) > XIAOHONGSHU_COOKIE
+	// - rednote.com:     rednote_cookie param > req.Cookie (when targeting rednote) > SessionStore(rednote.com) > REDNOTE_COOKIE
+	// - XIAOHONGSHU_COOKIE NEVER enters rednote.com; REDNOTE_COOKIE / rednote_cookie NEVER enters xiaohongshu.com.
 	reqCookie := ""
-	rednoteCookie := ""
+	rednoteParamCookie := ""
 	if req != nil {
 		reqCookie = strings.TrimSpace(req.Cookie)
 		if reqCookie == "" {
 			reqCookie = strings.TrimSpace(req.Param("cookie", ""))
 		}
-		rednoteCookie = strings.TrimSpace(req.Param("rednote_cookie", ""))
-	}
-	if rednoteCookie == "" {
-		rednoteCookie = strings.TrimSpace(os.Getenv("REDNOTE_COOKIE"))
+		rednoteParamCookie = strings.TrimSpace(req.Param("rednote_cookie", ""))
 	}
 
 	initialIsRedNote := false
@@ -578,31 +568,30 @@ func newScopedCookieStore(req *registry.ParseRequest, initialRawURL, resolvedTar
 		}
 	}
 
-	xhsCred := ""
-	if reqCookie != "" {
-		if initialIsRedNote {
-			if rednoteCookie == "" {
-				rednoteCookie = reqCookie
-			}
-		} else {
-			xhsCred = reqCookie
-		}
+	// 1. xiaohongshu.com scope
+	xhsExplicit := ""
+	if !initialIsRedNote && reqCookie != "" {
+		xhsExplicit = reqCookie
 	}
-	if xhsCred == "" && sessionStore != nil {
-		xhsCred = sessionStore.CookieHeaderForScope(scopeXiaohongshu)
-	}
-	if xhsCred == "" {
-		xhsCred = strings.TrimSpace(os.Getenv("XIAOHONGSHU_COOKIE"))
-	}
-	if rednoteCookie == "" && sessionStore != nil {
-		rednoteCookie = sessionStore.CookieHeaderForScope(scopeRedNote)
+	if jar := parseSafeCookies(xhsExplicit); !jar.isEmpty() {
+		store.buckets[scopeXiaohongshu].businessJar = jar
+	} else if sessionStore != nil && sessionStore.CookieHeaderForScope(scopeXiaohongshu) != "" {
+		store.buckets[scopeXiaohongshu].usesSessionStore = true
+	} else if envJar := parseSafeCookies(strings.TrimSpace(os.Getenv("XIAOHONGSHU_COOKIE"))); !envJar.isEmpty() {
+		store.buckets[scopeXiaohongshu].businessJar = envJar
 	}
 
-	if xhsCred != "" {
-		store.buckets[scopeXiaohongshu].businessJar = parseSafeCookies(xhsCred)
+	// 2. rednote.com scope (`rednote_cookie` > `req.Cookie` when targeting rednote > `SessionStore` > `REDNOTE_COOKIE`)
+	rnExplicit := rednoteParamCookie
+	if rnExplicit == "" && initialIsRedNote && reqCookie != "" {
+		rnExplicit = reqCookie
 	}
-	if rednoteCookie != "" {
-		store.buckets[scopeRedNote].businessJar = parseSafeCookies(rednoteCookie)
+	if jar := parseSafeCookies(rnExplicit); !jar.isEmpty() {
+		store.buckets[scopeRedNote].businessJar = jar
+	} else if sessionStore != nil && sessionStore.CookieHeaderForScope(scopeRedNote) != "" {
+		store.buckets[scopeRedNote].usesSessionStore = true
+	} else if envJar := parseSafeCookies(strings.TrimSpace(os.Getenv("REDNOTE_COOKIE"))); !envJar.isEmpty() {
+		store.buckets[scopeRedNote].businessJar = envJar
 	}
 
 	return store
@@ -613,13 +602,23 @@ func (s *scopedCookieStore) hasBusinessCookie(scope string) bool {
 		return false
 	}
 	b := s.buckets[scope]
-	return b != nil && !b.businessJar.isEmpty()
+	if b == nil {
+		return false
+	}
+	if !b.businessJar.isEmpty() {
+		return true
+	}
+	if b.usesSessionStore && s.sessionStore != nil {
+		return s.sessionStore.CookieHeaderForScope(scope) != ""
+	}
+	return false
 }
 
 // headerForURL computes the outbound Cookie header dynamically on EVERY redirect hop:
 //   - Returns "" for short links, non-HTTPS URLs, and untrusted hosts;
-//   - Merges `anonJar -> businessJar -> credJar` within the exact TLD bucket so anonymous first-hop
-//     cookies never overwrite paired `a1`/`web_session` business credentials and credentials never cross TLDs.
+//   - Merges `anonJar -> (businessJar or RFC 6265 SessionStore cookies for reqURL) -> credJar` within
+//     the exact TLD bucket so anonymous first-hop cookies never overwrite paired `a1`/`web_session`
+//     business credentials and credentials never cross TLDs.
 func (s *scopedCookieStore) headerForURL(reqURL string) (cookieHeader string, scope string) {
 	if s == nil {
 		return "", ""
@@ -632,8 +631,14 @@ func (s *scopedCookieStore) headerForURL(reqURL string) (cookieHeader string, sc
 	if b == nil {
 		return "", scope
 	}
+	bizJar := b.businessJar
+	if b.usesSessionStore && s.sessionStore != nil {
+		if hdr := s.sessionStore.CookieHeaderForURL(scope, reqURL); hdr != "" {
+			bizJar = parseSafeCookies(hdr)
+		}
+	}
 	merged := newSafeCookieJar()
-	for _, jar := range []*safeCookieJar{b.anonJar, b.businessJar, b.credJar} {
+	for _, jar := range []*safeCookieJar{b.anonJar, bizJar, b.credJar} {
 		if jar == nil {
 			continue
 		}

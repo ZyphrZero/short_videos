@@ -149,6 +149,10 @@ func (s *flexString) UnmarshalJSON(data []byte) error {
 	}
 }
 
+func (s flexString) String() string {
+	return string(s)
+}
+
 func (s flexString) trim() string {
 	return strings.TrimSpace(string(s))
 }
@@ -325,6 +329,7 @@ type xhsUser struct {
 	Nickname   flexString `json:"nickname"`
 	NickName   flexString `json:"nickName"`
 	Avatar     flexString `json:"avatar"`
+	Image      flexString `json:"image"`
 	Images     flexString `json:"images"`
 	ImageB     flexString `json:"imageb"`
 	RedID      flexString `json:"redId"`
@@ -352,6 +357,8 @@ type xhsCover struct {
 
 type xhsImageItem struct {
 	URL         flexString        `json:"url"`
+	OriginURL   flexString        `json:"originUrl"`
+	OriginURL2  flexString        `json:"origin_url"`
 	URLDefault  flexString        `json:"urlDefault"`
 	URLDefault2 flexString        `json:"url_default"`
 	URLPre      flexString        `json:"urlPre"`
@@ -717,7 +724,7 @@ func hasNoteContent(n *xhsNote) bool {
 }
 
 func hasStreamMapItems(s *xhsStreamMap) bool {
-	return s != nil && (len(s.H265) > 0 || len(s.H264) > 0 || len(s.AV1) > 0 || len(s.H266) > 0)
+	return s.hasAny()
 }
 
 func bfsFindNoteByID(root any, expectedNoteID string) (*xhsNote, json.RawMessage) {

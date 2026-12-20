@@ -830,6 +830,17 @@ func TestResolveRedIDIsolationCommentsAndOfflineInitialState(t *testing.T) {
 	if items[1].CommentMeta == nil || items[1].CommentMeta.CommentID != "cmt_101" || items[2].CommentMeta.CommentID != "cmt_102" {
 		t.Fatalf("unexpected comment_meta: %+v / %+v", items[1].CommentMeta, items[2].CommentMeta)
 	}
+	// Verify duplicate picture across cmt_101 & cmt_102 preserves MediaIDs linkage on cmt_102 (#52 #4.3).
+	cmts1, ok := res1.Media.Extra["comments"].([]CommentItem)
+	if !ok || len(cmts1) != 1 || len(cmts1[0].SubComments) != 1 {
+		t.Fatalf("expected 1 L1 comment with 1 sub_comment, got %+v", res1.Media.Extra["comments"])
+	}
+	if !slices.Equal(cmts1[0].MediaIDs, []string{items[1].ID}) {
+		t.Fatalf("expected cmt_101 MediaIDs=[%s], got %v", items[1].ID, cmts1[0].MediaIDs)
+	}
+	if !slices.Equal(cmts1[0].SubComments[0].MediaIDs, []string{items[1].ID, items[2].ID}) {
+		t.Fatalf("expected cmt_102 MediaIDs=[%s, %s] (preserving dedup link), got %v", items[1].ID, items[2].ID, cmts1[0].SubComments[0].MediaIDs)
+	}
 
 	// 2. Second note by same author hits in-process TTL `redIDCache` with 0 additional profile requests!
 	res2, err := p.Parse(ctx, &registry.ParseRequest{
@@ -1239,6 +1250,20 @@ func TestCommentLivePhotoCommentVideoMultiPageAndDiscoveryRouting(t *testing.T) 
 	if mpItems[2].VideoCandidates[0].Format != "mov" {
 		t.Fatalf("expected .mov format preserved on comment_live_photo, got %+v", mpItems[2].VideoCandidates[0])
 	}
+	// Verify standalone `/sub/page` envelope (`api_sub_1` with `root_comment_id: "api_c1"`) attached under
+	// `api_c1.SubComments` instead of being flattened as an L1 comment (#52 #4.1).
+	// Note: H5 SSR's `c_h5_text_only` is also retained at the end as a non-duplicate L1 comment.
+	mpComments, ok := resMulti.Media.Extra["comments"].([]CommentItem)
+	if !ok || len(mpComments) != 3 {
+		t.Fatalf("expected 3 L1 comments (api_c1, api_c2, c_h5_text_only) with api_sub_1 nested under api_c1, got %+v", resMulti.Media.Extra["comments"])
+	}
+	if mpComments[0].CommentID != "api_c1" || len(mpComments[0].SubComments) != 1 ||
+		mpComments[0].SubComments[0].CommentID != "api_sub_1" || mpComments[0].SubComments[0].ReplyToID != "api_c1" {
+		t.Fatalf("expected api_sub_1 nested under api_c1.SubComments, got %+v", mpComments[0])
+	}
+	if mpComments[1].CommentID != "api_c2" || len(mpComments[1].SubComments) != 0 || mpComments[2].CommentID != "c_h5_text_only" {
+		t.Fatalf("expected api_c2 and c_h5_text_only as remaining L1 comments, got %+v", mpComments)
+	}
 }
 
 func TestCopywritingExtractionAndPureTextNote(t *testing.T) {
@@ -1290,5 +1315,477 @@ func TestCopywritingExtractionAndPureTextNote(t *testing.T) {
 	}
 	if cw.CharCount <= 0 {
 		t.Fatalf("expected positive char_count, got %d", cw.CharCount)
+	}
+}
+
+func TestCommentAvatarAndMobileH5SSRFields(t *testing.T) {
+	const noteID = "6adec6ab000000000d03ab64"
+	h5HTML := `<script>window.__INITIAL_STATE__ = {
+  "noteData": {
+    "data": {
+      "noteData": {
+        "noteId": "` + noteID + `",
+        "type": "normal",
+        "title": "Mobile H5 SSR 评论字段解析测试",
+        "user": {"userId": "u_auth", "nickname": "作者", "image": "http://sns-avatar-qc.xhscdn.com/avatar/author_img.jpg"},
+        "imageList": [{"fileId": "notes_pre_post/main_h5_1", "width": 1080, "height": 1440}]
+      },
+      "commentData": {
+        "hasMore": true,
+        "comments": [
+          {
+            "id": "h5_c1",
+            "content": "H5 一级评论",
+            "likeCount": 0,
+            "likeViewCount": "52",
+            "time": 1792986722000,
+            "user": {"userId": "u1", "nickname": "小红薯A", "image": "http://sns-avatar-qc.xhscdn.com/avatar/u1.jpg"},
+            "pictures": [
+              {"originUrl": "https://sns-webpic-qc.xhscdn.com/20261026/0123456789abcdef0123456789abcdef/comment/h5_pic_1!nd_dft", "width": 1080, "height": 1440}
+            ],
+            "subComments": [
+              {
+                "id": "h5_sub1",
+                "content": "H5 二级评论",
+                "likeCount": 0,
+                "likeViewCount": "1.2万",
+                "time": "2026-10-26 11:52:02",
+                "user": {"userId": "u2", "nickname": "小红薯B", "image": "https://sns-avatar-qc.xhscdn.com/avatar/u2.jpg"}
+              },
+              {
+                "id": "h5_sub2",
+                "content": "非法头像协议过滤",
+                "likeCount": 0,
+                "likeViewCount": "赞",
+                "time": "昨天 12:30",
+                "user": {"userId": "u3", "nickname": "小红薯C", "image": "javascript://sns-avatar-qc.xhscdn.com/xss"}
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+};</script>`
+
+	p := New(nil)
+	res, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.xiaohongshu.com/discovery/item/" + noteID,
+		Params: map[string]string{
+			"initial_state":    h5HTML,
+			"include_comments": "1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Parse H5 initial_state failed: %v", err)
+	}
+	if res.Media.Author.Avatar != "https://sns-avatar-qc.xhscdn.com/avatar/author_img.jpg" {
+		t.Fatalf("expected author user.image resolved as HTTPS avatar, got %q", res.Media.Author.Avatar)
+	}
+
+	cmts, ok := res.Media.Extra["comments"].([]CommentItem)
+	if !ok || len(cmts) != 1 || len(cmts[0].SubComments) != 2 {
+		t.Fatalf("expected 1 L1 + 2 L2 comments, got %+v", res.Media.Extra["comments"])
+	}
+	c1 := cmts[0]
+	if c1.Avatar != "https://sns-avatar-qc.xhscdn.com/avatar/u1.jpg" {
+		t.Fatalf("expected L1 user.image upgraded to https://, got %q", c1.Avatar)
+	}
+	if c1.LikeCount != 52 {
+		t.Fatalf("expected L1 likeViewCount fallback=52 when likeCount==0, got %d", c1.LikeCount)
+	}
+	if c1.CreateTime != 1792986722 || c1.PublishTime == "" {
+		t.Fatalf("expected L1 time parsed from ms timestamp, got ts=%d pub=%q", c1.CreateTime, c1.PublishTime)
+	}
+	if len(c1.MediaIDs) != 1 {
+		t.Fatalf("expected pictures[].originUrl extracted and linked on L1, got media_ids=%v", c1.MediaIDs)
+	}
+
+	sub1 := c1.SubComments[0]
+	if sub1.Avatar != "https://sns-avatar-qc.xhscdn.com/avatar/u2.jpg" {
+		t.Fatalf("expected L2 user.image avatar, got %q", sub1.Avatar)
+	}
+	if sub1.LikeCount != 12000 {
+		t.Fatalf("expected L2 likeViewCount '1.2万' -> 12000, got %d", sub1.LikeCount)
+	}
+	if sub1.CreateTime != 1792986722 || sub1.PublishTime != "2026-10-26 11:52:02" {
+		t.Fatalf("expected L2 datetime string parsed, got ts=%d pub=%q", sub1.CreateTime, sub1.PublishTime)
+	}
+
+	sub2 := c1.SubComments[1]
+	if sub2.Avatar != "" {
+		t.Fatalf("expected javascript:// avatar rejected, got %q", sub2.Avatar)
+	}
+	if sub2.LikeCount != 0 || sub2.PublishTime != "昨天 12:30" {
+		t.Fatalf("expected placeholder like=0 & relative time preserved, got like=%d pub=%q", sub2.LikeCount, sub2.PublishTime)
+	}
+
+	items := res.Media.Extra["media_items"].([]UnifiedMediaItem)
+	if len(items) != 2 || items[1].Kind != "comment_image" || items[1].OriginalURL != "https://sns-img-bd.xhscdn.com/comment/h5_pic_1" {
+		t.Fatalf("expected pictures[].originUrl lossless token extracted, got %+v", items)
+	}
+}
+
+func TestLoggedInMobileH5HydrationAndWEB_LIVEPHOTO_19Consistency(t *testing.T) {
+	const noteID = "6adec6ab000000000d03ab64"
+
+	// PC /explore/ strips Live Photo stream technical metadata & streamDesc and leaves comments empty shell.
+	pcHTML := `<script>window.__INITIAL_STATE__ = {
+  "note": {
+    "noteDetailMap": {
+      "` + noteID + `": {
+        "note": {
+          "noteId": "` + noteID + `",
+          "type": "normal",
+          "title": "海边餐厅实况",
+          "user": {"userId": "u_auth", "nickname": "博主"},
+          "imageList": [{
+            "fileId": "notes_pre_post/live_slot_0",
+            "width": 1080,
+            "height": 1440,
+            "livePhoto": true,
+            "stream": {"h264": [{"masterUrl": "https://sns-video-v6.xhscdn.com/stream/1/10/19/01e9abc_19.mp4"}]}
+          }]
+        },
+        "comments": {"list": [], "hasMore": true, "firstRequestFinish": false}
+      }
+    }
+  }
+};</script>`
+
+	// Mobile H5 /discovery/item/ returns full Live Photo metadata AND first-page SSR comments.
+	h5HTML := `<script>window.__INITIAL_STATE__ = {
+  "noteData": {
+    "data": {
+      "noteData": {
+        "noteId": "` + noteID + `",
+        "type": "normal",
+        "title": "海边餐厅实况",
+        "user": {"userId": "u_auth", "nickname": "博主"},
+        "imageList": [{
+          "fileId": "notes_pre_post/live_slot_0",
+          "width": 1080,
+          "height": 1440,
+          "livePhoto": true,
+          "stream": {
+            "h264": [{
+              "masterUrl": "https://sns-video-v6.xhscdn.com/stream/1/10/19/01e9abc_19.mp4",
+              "backupUrls": ["https://sns-bak-v1.xhscdn.com/stream/1/10/19/01e9abc_19.mp4"],
+              "width": 1080,
+              "height": 1440,
+              "avgBitrate": 2165672,
+              "size": 595560,
+              "duration": 2200,
+              "fps": 30,
+              "rotate": 0,
+              "audioChannels": 0,
+              "streamType": 19,
+              "streamDesc": "WEB_LIVEPHOTO_19"
+            }]
+          }
+        }]
+      },
+      "commentData": {
+        "hasMore": true,
+        "comments": [{
+          "id": "h5_ssr_c1",
+          "content": "H5 兜底首屏评论",
+          "likeCount": 0,
+          "likeViewCount": "24",
+          "time": 1792986722000,
+          "user": {"userId": "u_c1", "nickname": "游客评论", "image": "https://sns-avatar-qc.xhscdn.com/avatar/c1.jpg"}
+        }]
+      }
+    }
+  }
+};</script>`
+
+	var h5Hits atomic.Int32
+	var return404ForH5 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/explore/" + noteID:
+			_, _ = w.Write([]byte(pcHTML))
+		case "/discovery/item/" + noteID:
+			if return404ForH5.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			// Verify Desktop UA gets PC HTML, Android UA gets Mobile H5 HTML
+			if !strings.Contains(strings.ToLower(r.Header.Get("User-Agent")), "android") {
+				_, _ = w.Write([]byte(pcHTML))
+				return
+			}
+			h5Hits.Add(1)
+			if r.URL.Query().Get("xsec_token") != "tok_h5_hyd" || r.URL.Query().Get("xsec_source") != "app_share" {
+				t.Errorf("expected xsec pair preserved on H5 hydration, got query=%q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(h5HTML))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	t.Run("logged-in comment_all=0 hydrates full Live Photo metadata and H5 first-page SSR comments", func(t *testing.T) {
+		h5Hits.Store(0)
+		return404ForH5.Store(false)
+		res, err := p.Parse(ctx, &registry.ParseRequest{
+			URL:    "https://www.xiaohongshu.com/discovery/item/" + noteID + "?xsec_token=tok_h5_hyd&xsec_source=app_share",
+			Cookie: "web_session=040069auth_tok; a1=a1_val",
+			Params: map[string]string{
+				"include_comments": "1",
+				"comment_all":      "0",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if h5Hits.Load() != 1 {
+			t.Fatalf("expected 1 H5 hydration fetch, got %d", h5Hits.Load())
+		}
+		if wmOnly, _ := res.Media.Extra["has_watermarked_fallback_only"].(bool); !wmOnly {
+			t.Fatalf("expected has_watermarked_fallback_only=true")
+		}
+		items := res.Media.Extra["media_items"].([]UnifiedMediaItem)
+		vc := items[0].VideoCandidates[0]
+		if vc.Width != 1080 || vc.Height != 1440 || vc.BitRate != 2165672 || vc.Size != 595560 ||
+			vc.DurationMS != 2200 || vc.FPS != 30 || vc.StreamType != 19 || vc.StreamDesc != "WEB_LIVEPHOTO_19" ||
+			!vc.Watermarked || vc.AudioChannels == nil || *vc.AudioChannels != 0 {
+			t.Fatalf("Live Photo metadata not hydrated cleanly from H5: %+v", vc)
+		}
+		st := res.Media.Extra["comment_status"].(CommentStatus)
+		if !st.Loaded || st.Source != "ssr_initial_state" || st.CommentCount != 1 {
+			t.Fatalf("expected H5 SSR comments preserved on comment_all=0, got %+v", st)
+		}
+		cmts := res.Media.Extra["comments"].([]CommentItem)
+		if len(cmts) != 1 || cmts[0].CommentID != "h5_ssr_c1" || cmts[0].LikeCount != 24 || cmts[0].Avatar == "" {
+			t.Fatalf("unexpected H5 hydrated comments: %+v", cmts)
+		}
+	})
+
+	t.Run("offline /explore/-only mock returning 404 on /discovery/item/ still succeeds and classifies _19.mp4 watermark", func(t *testing.T) {
+		return404ForH5.Store(true)
+		res, err := p.Parse(ctx, &registry.ParseRequest{
+			URL:    "https://www.xiaohongshu.com/explore/" + noteID + "?xsec_token=tok_h5_hyd&xsec_source=app_share",
+			Cookie: "web_session=040069auth_tok; a1=a1_val",
+		})
+		if err != nil {
+			t.Fatalf("Parse must gracefully ignore 404 on H5 hydration: %v", err)
+		}
+		items := res.Media.Extra["media_items"].([]UnifiedMediaItem)
+		if !items[0].VideoCandidates[0].Watermarked {
+			t.Fatalf("expected _19.mp4 path suffix classified as Watermarked=true even without H5 hydration")
+		}
+		if wmOnly, _ := res.Media.Extra["has_watermarked_fallback_only"].(bool); !wmOnly {
+			t.Fatalf("expected has_watermarked_fallback_only=true for _19.mp4")
+		}
+		if !isWatermarkedStream(19, "", "https://sns-video-v6.xhscdn.com/stream/plain.mp4") {
+			t.Fatalf("expected streamType==19 classified as watermarked")
+		}
+	})
+}
+
+func TestCommentTreeSubPageMultiPage200CapSchemeAndMergingEdgeCases(t *testing.T) {
+	const noteID = "66cc112233445566778899aa"
+
+	t.Run("multi-page /sub/page clears has_more and nests under parent; stale SSR never flips HasMore back", func(t *testing.T) {
+		ssrComments := json.RawMessage(`{
+			"hasMore": true,
+			"list": [
+				{
+					"id": "root_1",
+					"content": "SSR旧节点",
+					"subCommentHasMore": true,
+					"subCommentCount": 2,
+					"subComments": []
+				}
+			]
+		}`)
+		extraPages := json.RawMessage(`[
+			{
+				"code": 0,
+				"success": true,
+				"data": {
+					"has_more": false,
+					"comments": [
+						{
+							"comment_id": "root_1",
+							"content": "完整一级评论",
+							"sub_comment_has_more": true,
+							"sub_comment_count": 2
+						}
+					]
+				}
+			},
+			{
+				"code": 0,
+				"success": true,
+				"root_comment_id": "root_1",
+				"data": {
+					"has_more": true,
+					"comments": [{"comment_id": "sub_1", "content": "子回复第1页"}]
+				}
+			},
+			{
+				"code": 0,
+				"success": true,
+				"root_comment_id": "root_1",
+				"data": {
+					"has_more": false,
+					"comments": [{"comment_id": "sub_2", "content": "子回复第2页完结"}]
+				}
+			}
+		]`)
+		_, records, st := extractCommentMediaAndRecords(ssrComments, noteID, 0, parseOptions{
+			includeComments:   true,
+			extraCommentsJSON: extraPages,
+		})
+		if !st.Loaded || st.HasMore || st.CommentCount != 3 {
+			t.Fatalf("expected HasMore=false after sub/page page2 completed and stale SSR ignored, got %+v", st)
+		}
+		if len(records) != 1 || records[0].CommentID != "root_1" || len(records[0].SubComments) != 2 {
+			t.Fatalf("expected 1 L1 root with 2 nested sub_comments, got %+v", records)
+		}
+	})
+
+	t.Run("non-zero code and success:false rejected in decodeCommentsPayload", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw        string
+			wantReason string
+		}{
+			{`{"code":-100,"success":false,"data":{"comments":[]}}`, "login_required"},
+			{`{"code":300012,"success":false,"msg":"network restricted"}`, "network_restricted"},
+			{`{"code":461,"success":false}`, "captcha_required"},
+			{`{"code":0,"success":false,"data":{"comments":[]}}`, "invalid_response"},
+		} {
+			b := decodeCommentsPayload(json.RawMessage(tc.raw))
+			if b.loaded || !b.hasMore || b.errorReason != tc.wantReason {
+				t.Fatalf("payload %s: got loaded=%v hasMore=%v reason=%q, want false/true/%q",
+					tc.raw, b.loaded, b.hasMore, b.errorReason, tc.wantReason)
+			}
+		}
+	})
+
+	t.Run("200-cap sets HasMore=true while still linking duplicate MediaIDs", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`{"hasMore":false,"list":[`)
+		for i := 0; i < 205; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`{"id":"c_`)
+			sb.WriteString(strings.Repeat("0", 0))
+			sb.WriteString(url.PathEscape(string(rune('a'+i%26))))
+			sb.WriteString(`_`)
+			sb.WriteString(string(rune('0' + (i/100)%10)))
+			sb.WriteString(string(rune('0' + (i/10)%10)))
+			sb.WriteString(string(rune('0' + i%10)))
+			sb.WriteString(`","content":"img","pictures":[{"fileId":"notes_pre_post/cap_pic_`)
+			sb.WriteString(string(rune('0' + (i/100)%10)))
+			sb.WriteString(string(rune('0' + (i/10)%10)))
+			sb.WriteString(string(rune('0' + i%10)))
+			sb.WriteString(`","width":400,"height":400}]}`)
+		}
+		// 206th comment reuses picture 000 after cap reached -> must still link MediaIDs[0]!
+		sb.WriteString(`,{"id":"c_dup_after_cap","content":"dup","pictures":[{"fileId":"notes_pre_post/cap_pic_000","width":400,"height":400}]}`)
+		sb.WriteString(`]}`)
+
+		items, records, st := extractCommentMediaAndRecords(json.RawMessage(sb.String()), noteID, 0, parseOptions{includeComments: true})
+		if len(items) != maxCommentPictureItem {
+			t.Fatalf("expected hard cap %d media items, got %d", maxCommentPictureItem, len(items))
+		}
+		if !st.HasMore {
+			t.Fatalf("expected status.HasMore=true when 200-cap drops additional comment media, got %+v", st)
+		}
+		lastRec := records[len(records)-1]
+		if lastRec.CommentID != "c_dup_after_cap" || len(lastRec.MediaIDs) != 1 || lastRec.MediaIDs[0] != items[0].ID {
+			t.Fatalf("expected post-cap duplicate comment to still link existing MediaID %q, got %+v", items[0].ID, lastRec)
+		}
+	})
+
+	t.Run("non-HTTP scheme rejected in isTrustedCommentImageURL and extractTokenFromImageURL", func(t *testing.T) {
+		for _, evil := range []string{
+			"javascript://sns-img-bd.xhscdn.com/?%0aalert(1)",
+			"javascript://sns-img-bd.xhscdn.com/notes_pre_post/xss_tok",
+			"file://sns-img-bd.xhscdn.com/notes_pre_post/etc_passwd",
+			"data://sns-img-bd.xhscdn.com/notes_pre_post/payload",
+		} {
+			if isTrustedCommentImageURL(evil) {
+				t.Fatalf("SECURITY VIOLATION: isTrustedCommentImageURL accepted %q", evil)
+			}
+			if tok := extractTokenFromImageURL(evil); tok != "" {
+				t.Fatalf("SECURITY VIOLATION: extractTokenFromImageURL accepted %q -> %q", evil, tok)
+			}
+		}
+
+		evilPayload := json.RawMessage(`{"hasMore":false,"list":[{"id":"c_xss","content":"xss","pictures":[{"urlDefault":"javascript://sns-img-bd.xhscdn.com/?%0aalert(1)"},{"urlDefault":"file://sns-img-bd.xhscdn.com/notes_pre_post/secret"}]}]}`)
+		items, _, _ := extractCommentMediaAndRecords(evilPayload, noteID, 0, parseOptions{includeComments: true})
+		if len(items) != 0 {
+			t.Fatalf("SECURITY VIOLATION: non-HTTP comment images leaked into media_items: %+v", items)
+		}
+	})
+
+	t.Run("EF4/EF5 pure video note hasNoteContent and 0x0 comment_live_photo stream dimension fallback", func(t *testing.T) {
+		efNote := &xhsNote{
+			NoteID: noteID,
+			Type:   "video",
+			Video: &xhsVideo{
+				Stream: &xhsStreamMap{
+					EF4: []xhsStreamItem{{MasterURL: "https://sns-video-v6.xhscdn.com/ef4_only.mp4", Width: 720, Height: 1280}},
+				},
+			},
+		}
+		if !hasNoteContent(efNote) {
+			t.Fatalf("expected pure EF4 video note recognized by hasNoteContent via s.hasAny()")
+		}
+
+		lpPayload := json.RawMessage(`{
+			"hasMore": false,
+			"list": [
+				{
+					"id": "c_lp_dims",
+					"content": "0x0 live photos",
+					"pictures": [{
+						"fileId": "notes_pre_post/lp_zero_dim_1",
+						"width": 0,
+						"height": 0,
+						"livePhoto": true,
+						"stream": {"h264": [{"masterUrl": "https://sns-video-v6.xhscdn.com/stream/lp1.mp4", "width": 1080, "height": 1440}]}
+					}],
+					"live_photo": {
+						"image": {"file_id": "notes_pre_post/lp_zero_dim_2", "width": 0, "height": 0},
+						"stream": {"h264": [{"masterUrl": "https://sns-video-v6.xhscdn.com/stream/lp2.mp4", "width": 720, "height": 960}]}
+					}
+				}
+			]
+		}`)
+		items, _, _ := extractCommentMediaAndRecords(lpPayload, noteID, 0, parseOptions{includeComments: true})
+		if len(items) != 2 || items[0].Width != 1080 || items[0].Height != 1440 || items[1].Width != 720 || items[1].Height != 960 {
+			t.Fatalf("expected 0x0 comment_live_photo to fall back to liveStreams[0] dimensions, got %+v", items)
+		}
+	})
+}
+
+func TestDecodeJSStringLiteralSurrogatePairsAndHexEscape(t *testing.T) {
+	// Single-escaped UTF-16 surrogate pairs (\uD83D\uDE00 -> 😀, \uD83C\uDF89 -> 🎉) and high-latin \xA0 (NBSP).
+	rawHTML := `<script>window.__INITIAL_STATE__ = JSON.parse("{\"note\":{\"noteDetailMap\":{\"66112233445566778899aabb\":{\"note\":{\"noteId\":\"66112233445566778899aabb\",\"type\":\"normal\",\"title\":\"Emoji \uD83D\uDE00\uD83C\uDF89 NBSP\xA0end\",\"desc\":\"lone \uD83D\u0041 ok\",\"user\":{\"userId\":\"u1\"},\"imageList\":[{\"fileId\":\"notes_pre_post/emoji_1\"}]}}}}}")</script>`
+	sanitized, ok := extractStateJSONFromHTML(rawHTML)
+	if !ok {
+		t.Fatalf("extractStateJSONFromHTML failed")
+	}
+	note, _, _ := locateNoteAndComments(sanitized, "66112233445566778899aabb")
+	if note == nil {
+		t.Fatalf("locateNoteAndComments returned nil for JSON.parse surrogate payload: %s", sanitized)
+	}
+	wantTitle := "Emoji 😀🎉 NBSP\u00a0end"
+	if note.Title.String() != wantTitle {
+		t.Fatalf("decoded title = %q, want %q", note.Title.String(), wantTitle)
+	}
+	if !strings.Contains(note.Desc.String(), "A ok") {
+		t.Fatalf("lone surrogate must not consume following \\u0041: desc=%q", note.Desc.String())
 	}
 }

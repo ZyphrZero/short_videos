@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 )
 
 var reNextDataScript = regexp.MustCompile(`(?is)<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)</script>`)
@@ -211,7 +213,7 @@ func decodeJSStringLiteral(s string, start int) (string, int, bool) {
 			case 'x':
 				if i+2 < n && isHexByte(s[i+1]) && isHexByte(s[i+2]) {
 					val := (hexVal(s[i+1]) << 4) | hexVal(s[i+2])
-					out.WriteByte(val)
+					out.WriteRune(rune(val))
 					i += 2
 				} else {
 					out.WriteByte('x')
@@ -222,8 +224,20 @@ func decodeJSStringLiteral(s string, start int) (string, int, bool) {
 					for k := 1; k <= 4; k++ {
 						r = (r << 4) | rune(hexVal(s[i+k]))
 					}
-					out.WriteRune(r)
 					i += 4
+					if utf16.IsSurrogate(r) && i+6 < n && s[i+1] == '\\' && s[i+2] == 'u' &&
+						isHexByte(s[i+3]) && isHexByte(s[i+4]) && isHexByte(s[i+5]) && isHexByte(s[i+6]) {
+						var r2 rune
+						for k := 3; k <= 6; k++ {
+							r2 = (r2 << 4) | rune(hexVal(s[i+k]))
+						}
+						if decoded := utf16.DecodeRune(r, r2); decoded != unicode.ReplacementChar {
+							out.WriteRune(decoded)
+							i += 6
+							continue
+						}
+					}
+					out.WriteRune(r)
 				} else {
 					out.WriteByte('u')
 				}

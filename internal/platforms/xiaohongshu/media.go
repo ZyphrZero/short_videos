@@ -77,7 +77,7 @@ func formatNoteMedia(
 	media.Desc = note.Desc.trim()
 
 	authorUID := firstNonEmpty(note.User.UserID.trim(), note.User.UserID2.trim())
-	authorAvatar := toHTTPS(firstNonEmpty(note.User.Avatar.trim(), note.User.Images.trim(), note.User.ImageB.trim()))
+	authorAvatar := toHTTPS(firstNonEmpty(note.User.Avatar.trim(), note.User.Image.trim(), note.User.Images.trim(), note.User.ImageB.trim()))
 	media.Author = contract.Author{
 		Name:   firstNonEmpty(note.User.Nickname.trim(), note.User.NickName.trim()),
 		ID:     authorUID,
@@ -365,7 +365,8 @@ func makeMediaItemID(noteID, kind string, idx int) string {
 // --- Lossless Multi-Directory Image De-Watermarking & Candidate Generation ---
 
 func buildResolvedImage(img xhsImageItem, requestedFormat string) resolvedImage {
-	if img.URL.trim() == "" && img.URLDefault.trim() == "" && img.URLDefault2.trim() == "" &&
+	if img.URL.trim() == "" && img.OriginURL.trim() == "" && img.OriginURL2.trim() == "" &&
+		img.URLDefault.trim() == "" && img.URLDefault2.trim() == "" &&
 		img.URLPre.trim() == "" && img.URLPre2.trim() == "" &&
 		img.FileID.trim() == "" && img.FileID2.trim() == "" &&
 		img.TraceID.trim() == "" && img.TraceID2.trim() == "" &&
@@ -393,14 +394,15 @@ func buildResolvedImage(img xhsImageItem, requestedFormat string) resolvedImage 
 		}
 	}
 
+	originURL := sanitizeGluedURL(firstNonEmpty(img.OriginURL.trim(), img.OriginURL2.trim()))
 	urlDefault := sanitizeGluedURL(firstNonEmpty(img.URLDefault.trim(), img.URLDefault2.trim()))
 	urlMain := sanitizeGluedURL(img.URL.trim())
 	urlPre := sanitizeGluedURL(firstNonEmpty(img.URLPre.trim(), img.URLPre2.trim()))
 	fileID := firstNonEmpty(img.FileID.trim(), img.FileID2.trim())
 	traceID := firstNonEmpty(img.TraceID.trim(), img.TraceID2.trim())
 
-	signedSource := toHTTPS(firstNonEmpty(urlDefault, dftSceneURL, urlMain, urlPre, prvSceneURL))
-	token := extractXHSImageToken(fileID, traceID, urlDefault, dftSceneURL, urlMain, urlPre)
+	signedSource := toHTTPS(firstNonEmpty(originURL, urlDefault, dftSceneURL, urlMain, urlPre, prvSceneURL))
+	token := extractXHSImageToken(fileID, traceID, originURL, urlDefault, dftSceneURL, urlMain, urlPre)
 
 	w, h := int(img.Width), int(img.Height)
 	if (w <= 0 || h <= 0) && sceneW > 0 && sceneH > 0 {
@@ -575,7 +577,10 @@ func extractTokenFromImageURL(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(toHTTPS(raw))
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
 		return ""
 	}
 	host := strings.ToLower(u.Hostname())
@@ -1087,7 +1092,7 @@ func buildVideoBackups(candidates []StreamCandidate) []contract.VideoBackupItem 
 }
 
 func isWatermarkedStream(streamType int, streamDesc, rawURL string) bool {
-	if streamType == 259 || streamType == 309 {
+	if streamType == 19 || streamType == 259 || streamType == 309 {
 		return true
 	}
 	desc := strings.TrimSpace(streamDesc)
@@ -1099,7 +1104,7 @@ func isWatermarkedStream(streamType int, streamDesc, rawURL string) bool {
 	}
 	if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
 		lowerPath := strings.ToLower(u.Path)
-		if strings.Contains(lowerPath, "_wm.") || strings.Contains(lowerPath, "/watermark/") {
+		if strings.Contains(lowerPath, "_wm.") || strings.Contains(lowerPath, "/watermark/") || strings.HasSuffix(lowerPath, "_19.mp4") {
 			return true
 		}
 	}

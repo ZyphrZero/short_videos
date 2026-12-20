@@ -2,7 +2,9 @@ package xiaohongshu
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jiuhunwl/short_videos/internal/contract"
+	"github.com/jiuhunwl/short_videos/internal/shareurl"
 )
 
 const sessionFileName = "web_session.json"
@@ -95,10 +98,13 @@ func (s *SessionStore) loadFromDisk() error {
 		return err
 	}
 	cleaned := sanitizeScopedCDPCookies(rec.Cookies)
-	if len(cleaned) == 0 {
+	if !hasAuthCookieInSlice(cleaned[scopeXiaohongshu]) && !hasAuthCookieInSlice(cleaned[scopeRedNote]) {
 		return nil
 	}
 	rec.Cookies = cleaned
+	if rec.User != nil && rec.User.Avatar != "" {
+		rec.User.Avatar = toHTTPS(rec.User.Avatar)
+	}
 
 	s.mu.Lock()
 	s.record = rec
@@ -108,30 +114,54 @@ func (s *SessionStore) loadFromDisk() error {
 }
 
 // Save atomically updates the hot in-memory session and writes it to the restricted 0600 disk file.
+// It rejects cookie sets that contain no authenticated `web_session` for xiaohongshu.com or rednote.com.
 func (s *SessionStore) Save(primaryScope string, rawCookies []cdpCookie, user *AuthUserSummary) error {
 	if s == nil {
 		return nil
 	}
 	partitioned := partitionCookiesByTLDScope(rawCookies)
 	cleaned := sanitizeScopedCDPCookies(partitioned)
-	if primaryScope == "" {
-		if hasAuthCookieInSlice(cleaned[scopeXiaohongshu]) {
+	hasXHS := hasAuthCookieInSlice(cleaned[scopeXiaohongshu])
+	hasRN := hasAuthCookieInSlice(cleaned[scopeRedNote])
+	if !hasXHS && !hasRN {
+		return errors.New("xiaohongshu: refusing to persist unauthenticated cookie set (missing authenticated web_session)")
+	}
+	switch primaryScope {
+	case scopeXiaohongshu:
+		if !hasXHS {
+			primaryScope = scopeRedNote
+		}
+	case scopeRedNote:
+		if !hasRN {
 			primaryScope = scopeXiaohongshu
-		} else if hasAuthCookieInSlice(cleaned[scopeRedNote]) {
+		}
+	default:
+		if hasXHS {
+			primaryScope = scopeXiaohongshu
+		} else {
 			primaryScope = scopeRedNote
 		}
 	}
+
+	var normUser *AuthUserSummary
+	if user != nil && (strings.TrimSpace(user.UserID) != "" || strings.TrimSpace(user.Nickname) != "" || strings.TrimSpace(user.Avatar) != "") {
+		normUser = &AuthUserSummary{
+			UserID:   strings.TrimSpace(user.UserID),
+			Nickname: strings.TrimSpace(user.Nickname),
+			Avatar:   toHTTPS(user.Avatar),
+		}
+	}
+
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
 
 	now := time.Now().Unix()
 	rec := persistedSessionRecord{
 		PrimaryScope: primaryScope,
 		Cookies:      cleaned,
-		User:         user,
+		User:         normUser,
 		UpdatedAt:    now,
 	}
-
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
 
 	var persistErr error
 	persistedOK := false
@@ -165,38 +195,158 @@ func (s *SessionStore) Clear() error {
 	s.mu.Unlock()
 
 	if path != "" {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := removeFileWithWindowsRetry(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
 	return nil
 }
 
-// CookieHeaderForScope formats the sanitized HTTP Cookie header for a specific TLD scope
-// (`xiaohongshu.com` or `rednote.com`), returning "" when that scope has no authenticated `web_session`.
-func (s *SessionStore) CookieHeaderForScope(scope string) string {
-	if s == nil || (scope != scopeXiaohongshu && scope != scopeRedNote) {
+func defaultOriginURLForScope(scope string) string {
+	switch scope {
+	case scopeXiaohongshu:
+		return "https://www.xiaohongshu.com/"
+	case scopeRedNote:
+		return "https://www.rednote.com/"
+	default:
 		return ""
 	}
+}
+
+func isAllowedCookieHeaderURL(scope, targetURL string) (*url.URL, bool) {
+	if scope != scopeXiaohongshu && scope != scopeRedNote {
+		return nil, false
+	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u == nil || u.Hostname() == "" || u.User != nil {
+		return nil, false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, false
+	}
+	if shareurl.CredentialScope("xiaohongshu", targetURL) == scope {
+		return u, true
+	}
+	host := strings.ToLower(u.Hostname())
+	switch scope {
+	case scopeXiaohongshu:
+		if host == "edith.xiaohongshu.com" {
+			return u, true
+		}
+	case scopeRedNote:
+		if host == "edith.rednote.com" || host == "webapi.rednote.com" {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
+// CookieHeaderForURL formats the sanitized HTTP Cookie header for a specific HTTPS targetURL
+// within `scope` (`xiaohongshu.com` or `rednote.com`), following RFC 6265 Domain/Path matching
+// and specificity ordering. Returns "" when targetURL is outside the scope or lacks an authenticated `web_session`.
+func (s *SessionStore) CookieHeaderForURL(scope, targetURL string) string {
+	if s == nil {
+		return ""
+	}
+	u, ok := isAllowedCookieHeaderURL(scope, targetURL)
+	if !ok {
+		return ""
+	}
+	reqHost := strings.ToLower(u.Hostname())
+	reqPath := u.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	isHTTPS := strings.EqualFold(u.Scheme, "https")
+
 	s.mu.RLock()
 	list := s.record.Cookies[scope]
 	s.mu.RUnlock()
 
-	if !hasAuthCookieInSlice(list) {
+	active := filterNonExpiredScopedCookies(list, scope)
+	if !hasAuthCookieInSlice(active) {
 		return ""
 	}
-	now := float64(time.Now().Unix())
-	jar := newSafeCookieJar()
-	for _, c := range list {
-		if c.Expires > 0 && c.Expires < now {
+
+	type matchedCookie struct {
+		cookie    cdpCookie
+		pathLen   int
+		exactHost bool
+		domainLen int
+		origIdx   int
+	}
+	matched := make([]matchedCookie, 0, len(active))
+	for i, c := range active {
+		if c.Secure && !isHTTPS {
 			continue
 		}
-		jar.setSafe(c.Name, c.Value)
+		if c.Name == "web_session" && !isAuthenticatedWebSessionValue(c.Value) {
+			continue
+		}
+		if !isValidCookieToken(c.Name, c.Value) {
+			continue
+		}
+		domOK, exactHost, domLen := cookieMatchesHost(c.Domain, reqHost)
+		if !domOK {
+			continue
+		}
+		cPath := c.Path
+		if cPath == "" {
+			cPath = "/"
+		}
+		if !cookieMatchesPath(cPath, reqPath) {
+			continue
+		}
+		matched = append(matched, matchedCookie{
+			cookie:    c,
+			pathLen:   len(cPath),
+			exactHost: exactHost,
+			domainLen: domLen,
+			origIdx:   i,
+		})
 	}
-	return jar.format()
+	if len(matched) == 0 {
+		return ""
+	}
+
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].pathLen != matched[j].pathLen {
+			return matched[i].pathLen > matched[j].pathLen
+		}
+		if matched[i].exactHost != matched[j].exactHost {
+			return matched[i].exactHost
+		}
+		if matched[i].domainLen != matched[j].domainLen {
+			return matched[i].domainLen > matched[j].domainLen
+		}
+		return matched[i].origIdx < matched[j].origIdx
+	})
+
+	seenName := make(map[string]struct{}, len(matched))
+	parts := make([]string, 0, len(matched))
+	for _, mc := range matched {
+		if _, dup := seenName[mc.cookie.Name]; dup {
+			continue
+		}
+		seenName[mc.cookie.Name] = struct{}{}
+		parts = append(parts, mc.cookie.Name+"="+mc.cookie.Value)
+	}
+	return strings.Join(parts, "; ")
 }
 
-// CDPCookiesForScope returns a copy of non-expired CDP cookies for injecting into a headless tab of that exact TLD scope.
+// CookieHeaderForScope formats the sanitized HTTP Cookie header for the primary Web origin of `scope`
+// (`xiaohongshu.com` -> `https://www.xiaohongshu.com/`, `rednote.com` -> `https://www.rednote.com/`),
+// returning "" when that scope has no authenticated `web_session`.
+func (s *SessionStore) CookieHeaderForScope(scope string) string {
+	origin := defaultOriginURLForScope(scope)
+	if origin == "" {
+		return ""
+	}
+	return s.CookieHeaderForURL(scope, origin)
+}
+
+// CDPCookiesForScope returns a copy of non-expired CDP cookies for injecting into a headless tab of that exact TLD scope,
+// preserving HttpOnly/Secure/SameSite/Expires/Domain/Path while skipping `__Host-` domain cookies that CDP rejects.
 func (s *SessionStore) CDPCookiesForScope(scope string) []cdpCookie {
 	if s == nil || (scope != scopeXiaohongshu && scope != scopeRedNote) {
 		return nil
@@ -205,13 +355,14 @@ func (s *SessionStore) CDPCookiesForScope(scope string) []cdpCookie {
 	list := s.record.Cookies[scope]
 	s.mu.RUnlock()
 
-	if !hasAuthCookieInSlice(list) {
+	active := filterNonExpiredScopedCookies(list, scope)
+	if !hasAuthCookieInSlice(active) {
 		return nil
 	}
-	now := float64(time.Now().Unix())
-	out := make([]cdpCookie, 0, len(list))
-	for _, c := range list {
-		if c.Expires > 0 && c.Expires < now {
+	out := make([]cdpCookie, 0, len(active))
+	for _, c := range active {
+		// CDP Network.setCookies rejects `__Host-` cookies when a Domain attribute is supplied.
+		if c.Domain != "" && strings.HasPrefix(strings.ToLower(c.Name), "__host-") {
 			continue
 		}
 		out = append(out, c)
@@ -259,17 +410,9 @@ func (s *SessionStore) Info(browserBin string) AuthSessionInfo {
 	persisted := s.persisted
 	s.mu.RUnlock()
 
-	now := float64(time.Now().Unix())
 	nameSet := make(map[string]struct{})
 	for _, sc := range []string{scopeXiaohongshu, scopeRedNote} {
-		list := rec.Cookies[sc]
-		var active []cdpCookie
-		for _, c := range list {
-			if c.Expires > 0 && c.Expires < now {
-				continue
-			}
-			active = append(active, c)
-		}
+		active := filterNonExpiredScopedCookies(rec.Cookies[sc], sc)
 		if hasAuthCookieInSlice(active) {
 			info.Scopes = append(info.Scopes, sc)
 			for _, c := range active {
@@ -301,17 +444,160 @@ func (s *SessionStore) Info(browserBin string) AuthSessionInfo {
 	return info
 }
 
+func isRFC6265CookieNameByte(b byte) bool {
+	if b < 0x21 || b > 0x7e {
+		return false
+	}
+	switch b {
+	case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=', '{', '}':
+		return false
+	default:
+		return true
+	}
+}
+
+func isValidCookieToken(k, v string) bool {
+	if k == "" || v == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if !isRFC6265CookieNameByte(k[i]) {
+			return false
+		}
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x21 || v[i] > 0x7e || v[i] == ';' {
+			return false
+		}
+	}
+	return true
+}
+
+func isScopedCookieDomain(domain, scope string) bool {
+	if scope != scopeXiaohongshu && scope != scopeRedNote {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimSpace(domain))
+	if dom == "" {
+		return false
+	}
+	for i := 0; i < len(dom); i++ {
+		ch := dom[i]
+		isValidChar := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'
+		if !isValidChar {
+			return false
+		}
+	}
+	if strings.Contains(dom, "..") || strings.HasSuffix(dom, ".") {
+		return false
+	}
+	base := strings.TrimPrefix(dom, ".")
+	if base == "" || strings.HasPrefix(base, "-") || strings.HasSuffix(base, "-") {
+		return false
+	}
+	return base == scope || strings.HasSuffix(base, "."+scope)
+}
+
+func isPrimaryAuthCookieDomain(domain string) bool {
+	dom := strings.ToLower(strings.TrimSpace(domain))
+	if !isScopedCookieDomain(dom, scopeXiaohongshu) && !isScopedCookieDomain(dom, scopeRedNote) {
+		return false
+	}
+	switch dom {
+	case ".xiaohongshu.com", "xiaohongshu.com", "www.xiaohongshu.com",
+		".rednote.com", "rednote.com", "www.rednote.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidCookiePath(path string) bool {
+	if path == "" {
+		return true
+	}
+	if path[0] != '/' {
+		return false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x21 || path[i] > 0x7e || path[i] == ';' {
+			return false
+		}
+	}
+	return true
+}
+
+func cookieMatchesHost(cookieDomain, reqHost string) (matched bool, exactHost bool, domainLen int) {
+	dom := strings.ToLower(strings.TrimSpace(cookieDomain))
+	host := strings.ToLower(strings.TrimSpace(reqHost))
+	if dom == "" || host == "" {
+		return false, false, 0
+	}
+	if strings.HasPrefix(dom, ".") {
+		base := strings.TrimPrefix(dom, ".")
+		if base == "" {
+			return false, false, 0
+		}
+		if host == base || strings.HasSuffix(host, "."+base) {
+			return true, false, len(base)
+		}
+		return false, false, 0
+	}
+	if host == dom {
+		return true, true, len(dom)
+	}
+	return false, false, 0
+}
+
+func cookieMatchesPath(cookiePath, reqPath string) bool {
+	cp := cookiePath
+	if cp == "" {
+		cp = "/"
+	}
+	rp := reqPath
+	if rp == "" {
+		rp = "/"
+	}
+	if rp == cp {
+		return true
+	}
+	if !strings.HasPrefix(rp, cp) {
+		return false
+	}
+	if strings.HasSuffix(cp, "/") {
+		return true
+	}
+	return len(rp) > len(cp) && rp[len(cp)] == '/'
+}
+
+func filterNonExpiredScopedCookies(list []cdpCookie, scope string) []cdpCookie {
+	if len(list) == 0 {
+		return nil
+	}
+	now := float64(time.Now().Unix())
+	out := make([]cdpCookie, 0, len(list))
+	for _, c := range list {
+		if c.Expires > 0 && c.Expires < now {
+			continue
+		}
+		if !isScopedCookieDomain(c.Domain, scope) || !isValidCookiePath(c.Path) || !isValidCookieToken(c.Name, c.Value) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func partitionCookiesByTLDScope(cookies []cdpCookie) map[string][]cdpCookie {
 	out := map[string][]cdpCookie{
 		scopeXiaohongshu: {},
 		scopeRedNote:     {},
 	}
 	for _, c := range cookies {
-		dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
 		switch {
-		case dom == scopeXiaohongshu || strings.HasSuffix(dom, "."+scopeXiaohongshu):
+		case isScopedCookieDomain(c.Domain, scopeXiaohongshu):
 			out[scopeXiaohongshu] = append(out[scopeXiaohongshu], c)
-		case dom == scopeRedNote || strings.HasSuffix(dom, "."+scopeRedNote):
+		case isScopedCookieDomain(c.Domain, scopeRedNote):
 			out[scopeRedNote] = append(out[scopeRedNote], c)
 		}
 	}
@@ -331,22 +617,19 @@ func sanitizeScopedCDPCookies(in map[string][]cdpCookie) map[string][]cdpCookie 
 			name := strings.TrimSpace(c.Name)
 			val := strings.TrimSpace(c.Value)
 			dom := strings.TrimSpace(c.Domain)
-			checkDom := strings.TrimPrefix(strings.ToLower(dom), ".")
-			if name == "" || val == "" || (checkDom != sc && !strings.HasSuffix(checkDom, "."+sc)) {
+			path := strings.TrimSpace(c.Path)
+			if !isValidCookieToken(name, val) || !isScopedCookieDomain(dom, sc) {
 				continue
 			}
-			// Reject control bytes or cookie separator injection.
-			tmpJar := newSafeCookieJar()
-			tmpJar.setSafe(name, val)
-			if tmpJar.isEmpty() {
+			if path == "" {
+				path = "/"
+			} else if !isValidCookiePath(path) {
 				continue
-			}
-			if c.Path == "" {
-				c.Path = "/"
 			}
 			c.Name = name
 			c.Value = val
 			c.Domain = dom
+			c.Path = path
 			key := strings.ToLower(dom) + "|" + c.Path + "|" + name
 			if idx, dup := seen[key]; dup {
 				clean[idx] = c
@@ -374,16 +657,30 @@ func isAuthenticatedWebSessionValue(val string) bool {
 
 func extractWebSessionValue(list []cdpCookie) string {
 	now := float64(time.Now().Unix())
-	v := ""
+	var authVal string
+	var fallbackVal string
 	for _, c := range list {
 		if c.Expires > 0 && c.Expires < now {
 			continue
 		}
-		if c.Name == "web_session" && strings.TrimSpace(c.Value) != "" {
-			v = strings.TrimSpace(c.Value)
+		if !isPrimaryAuthCookieDomain(c.Domain) || !isValidCookiePath(c.Path) {
+			continue
+		}
+		name := strings.TrimSpace(c.Name)
+		val := strings.TrimSpace(c.Value)
+		if name != "web_session" || !isValidCookieToken(name, val) {
+			continue
+		}
+		if isAuthenticatedWebSessionValue(val) {
+			authVal = val
+		} else {
+			fallbackVal = val
 		}
 	}
-	return v
+	if authVal != "" {
+		return authVal
+	}
+	return fallbackVal
 }
 
 func hasAuthCookieInSlice(list []cdpCookie) bool {
@@ -449,4 +746,18 @@ func renameSessionFile(tmpName, targetPath string) error {
 		}
 	}
 	return lastErr
+}
+
+func removeFileWithWindowsRetry(path string) error {
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) || runtime.GOOS != "windows" {
+		return err
+	}
+	for attempt := 1; attempt <= 4; attempt++ {
+		time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+		if err = os.Remove(path); err == nil || os.IsNotExist(err) {
+			return err
+		}
+	}
+	return err
 }
