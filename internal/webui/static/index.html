@@ -90,17 +90,35 @@
     <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>
     </symbol>
-    <symbol id="i-external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
-    </symbol>
     <symbol id="i-chevron-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
       <path d="m15 18-6-6 6-6"/>
     </symbol>
     <symbol id="i-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
       <path d="m9 18 6-6-6-6"/>
     </symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m6 9 6 6 6-6"/>
+    </symbol>
     <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>
+    </symbol>
+    <symbol id="i-link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+    </symbol>
+    <symbol id="i-list-checks" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>
+    </symbol>
+    <symbol id="i-video" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/>
+    </symbol>
+    <symbol id="i-cookie" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/><path d="M8.5 8.5v.01"/><path d="M16 15.5v.01"/><path d="M12 12v.01"/><path d="M11 17v.01"/><path d="M7 14v.01"/>
+    </symbol>
+    <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
     </symbol>
   </svg>
 
@@ -111,488 +129,709 @@
     <div class="ambient-grid"></div>
   </div>
 
-  <!-- Top Navigation Header -->
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <img src="/ui/favicon.svg" alt="" class="brand-logo" width="34" height="34" />
-        <div class="brand-text">
-          <div class="brand-title-row">
-            <span class="brand-name">ShortVideos</span>
-            <span class="brand-tag">v3.0 Go</span>
+  <div class="app-shell">
+    <!-- ==================== SIDEBAR NAVIGATION ==================== -->
+    <aside class="sidebar" aria-label="应用导航">
+      <div class="sidebar-head">
+        <div class="brand">
+          <img src="/ui/favicon.svg" alt="" class="brand-logo" width="36" height="36" />
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <span class="brand-name">ShortVideos</span>
+              <span class="brand-tag">v3.0 Go</span>
+            </div>
+            <span class="brand-sub">13 平台无水印媒体解析工作台</span>
           </div>
-          <span class="brand-sub">13 平台无水印视频 · 原图 · 实况 · AI · 音乐解析</span>
         </div>
       </div>
 
-      <nav class="nav-tabs" role="tablist" aria-label="功能模块导航">
-        <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" data-tab="single">
-          <svg class="icon"><use href="#i-sparkles"></use></svg>
-          <span>单作品解析</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="batch">
-          <svg class="icon"><use href="#i-layers"></use></svg>
-          <span>批量混排</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="douyinhome">
-          <svg class="icon"><use href="#i-user-grid"></use></svg>
-          <span>抖音主页</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="auth">
-          <svg class="icon"><use href="#i-qrcode"></use></svg>
-          <span>扫码会话</span>
-          <span id="navAuthDot" class="status-dot" hidden title="已有生效登录会话"></span>
-        </button>
+      <nav class="sidebar-nav" aria-label="功能模块导航">
+        <div class="nav-group">
+          <p class="nav-group-label">解析工作台</p>
+          <div class="nav-group-items" role="tablist" aria-label="解析工作台">
+            <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" aria-controls="panel-single" data-tab="single">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-sparkles"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title">单作品解析</span>
+                <span class="nav-tab-sub">口令 / 链接 / ID 一键去水印</span>
+              </span>
+            </button>
+            <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-batch" data-tab="batch">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-layers"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title">批量解析</span>
+                <span class="nav-tab-sub">混排文本提取 · 分批并发</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="nav-group">
+          <p class="nav-group-label">账号与主页</p>
+          <div class="nav-group-items" role="tablist" aria-label="账号与主页">
+            <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-douyinhome" data-tab="douyinhome">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-user-grid"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title">抖音主页</span>
+                <span class="nav-tab-sub">作者作品游标分页拉取</span>
+              </span>
+            </button>
+            <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-auth" data-tab="auth">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-qrcode"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title">扫码会话</span>
+                <span class="nav-tab-sub">抖音 · 小红书 Web 登录</span>
+              </span>
+              <span id="navAuthDot" class="status-dot" hidden title="已有生效登录会话"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="nav-group">
+          <p class="nav-group-label">设置</p>
+          <div class="nav-group-items">
+            <button type="button" id="btnOpenCredentials" class="nav-item" title="配置 API Key 访问密钥与可选平台请求凭证">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-key"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title" id="credBtnLabel">密钥与凭证</span>
+                <span class="nav-tab-sub">API Key · 平台 Cookie</span>
+              </span>
+              <span id="credStatusBadge" class="mini-badge mini-badge-success" hidden>已配置</span>
+            </button>
+          </div>
+        </div>
       </nav>
 
-      <div class="topbar-actions">
+      <div class="sidebar-foot">
         <div id="healthPill" class="health-pill" title="后端健康状态与已注册平台数量">
           <span class="health-dot"></span>
           <span id="healthText">连接中...</span>
         </div>
-
-        <button type="button" id="btnOpenCredentials" class="btn btn-ghost btn-sm" title="配置 API Key 访问密钥与可选平台请求凭证">
-          <svg class="icon"><use href="#i-key"></use></svg>
-          <span id="credBtnLabel">密钥与凭证</span>
-        </button>
-
-        <a href="/openapi.yaml" target="_blank" rel="noopener" class="btn btn-ghost btn-sm hide-sm" title="查看 OpenAPI 3.0.3 接口规范">
-          <svg class="icon"><use href="#i-code"></use></svg>
-          <span>OpenAPI</span>
-        </a>
-
-        <button type="button" id="btnToggleTheme" class="btn btn-icon btn-ghost" aria-label="切换深浅色主题" title="切换深色 / 浅色主题">
+        <button type="button" id="btnToggleTheme" class="btn btn-icon btn-ghost theme-toggle" aria-label="切换深浅色主题" title="切换深色 / 浅色主题">
           <svg class="icon" id="themeIcon"><use href="#i-sun"></use></svg>
         </button>
       </div>
-    </div>
-  </header>
+    </aside>
 
-  <!-- Main Workspace -->
-  <main class="workspace">
-    <!-- Global Auth Required Banner (shown automatically if API_KEY is enabled on server and not yet entered) -->
-    <div id="authAlertBanner" class="alert-banner alert-warn" hidden>
-      <div class="alert-banner-content">
-        <svg class="icon"><use href="#i-key"></use></svg>
-        <div>
-          <strong>当前服务端已启用 API Key 访问鉴权</strong>
-          <p>点击右侧按钮输入访问密钥（仅保存在当前浏览器标签页会话中，关闭即自动销毁）。</p>
-        </div>
-      </div>
-      <button type="button" id="btnBannerEnterKey" class="btn btn-primary btn-sm">输入 API Key</button>
-    </div>
-
-    <!-- ==================== TAB 1: SINGLE PARSE ==================== -->
-    <section id="panel-single" class="tab-panel is-active" role="tabpanel">
-      <div class="card composer-card">
-        <div class="composer-header">
-          <div>
-            <h1 class="section-title">智能去水印解析</h1>
-            <p class="section-desc">粘贴任意受支持平台的分享口令文案、短链、网页链接或作品 ID（快捷键 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>）</p>
-          </div>
-          <div class="platform-selector-wrap">
-            <label for="singlePlatformSelect" class="sr-only">目标平台路由</label>
-            <select id="singlePlatformSelect" class="select-input">
-              <option value="auto">✨ 自动识别平台 (/api/v1/parse)</option>
-              <option value="douyin">抖音 (douyin)</option>
-              <option value="xiaohongshu">小红书 / RedNote (xiaohongshu)</option>
-              <option value="bilibili">哔哩哔哩 (bilibili)</option>
-              <option value="kuaishou">快手 (kuaishou)</option>
-              <option value="weibo">微博 (weibo)</option>
-              <option value="doubao">豆包 AI (doubao)</option>
-              <option value="jimeng">即梦 AI (jimeng)</option>
-              <option value="netease">网易云音乐 (netease)</option>
-              <option value="toutiao">今日头条 (toutiao)</option>
-              <option value="pipixia">皮皮虾 (pipixia)</option>
-              <option value="pipigx">皮皮搞笑 (pipigx)</option>
-              <option value="zuiyou">最右 (zuiyou)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="input-stage">
-          <textarea
-            id="singleInput"
-            class="share-textarea"
-            rows="3"
-            spellcheck="false"
-            placeholder="在此粘贴分享文案或链接，例如：&#10;• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链&#10;• B站链接或 BV 号（支持分P） · 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID"
-          ></textarea>
-          <div class="input-toolbar">
-            <div class="input-toolbar-left">
-              <button type="button" id="btnPasteSingle" class="btn btn-subtle btn-xs">
-                <svg class="icon"><use href="#i-clipboard"></use></svg>
-                <span>粘贴剪贴板</span>
-              </button>
-              <button type="button" id="btnClearSingle" class="btn btn-subtle btn-xs">
-                <svg class="icon"><use href="#i-trash"></use></svg>
-                <span>清空</span>
-              </button>
-              <button type="button" id="btnToggleAdvanced" class="btn btn-subtle btn-xs" aria-expanded="false">
-                <svg class="icon"><use href="#i-sliders"></use></svg>
-                <span>高级参数 &amp; 评论提取</span>
-                <span id="advActiveBadge" class="mini-badge" hidden>已启用</span>
-              </button>
+    <!-- ==================== MAIN COLUMN ==================== -->
+    <div class="main-col">
+      <main class="workspace">
+        <!-- Global Auth Required Banner (shown automatically if API_KEY is enabled on server and not yet entered) -->
+        <div id="authAlertBanner" class="alert-banner alert-warn" hidden>
+          <div class="alert-banner-content">
+            <span class="alert-icon"><svg class="icon"><use href="#i-key"></use></svg></span>
+            <div>
+              <strong>当前服务端已启用 API Key 访问鉴权</strong>
+              <p>输入访问密钥后即可使用全部功能（仅保存在当前浏览器标签页会话中，关闭即自动销毁）。</p>
             </div>
-            <div class="input-toolbar-right">
+          </div>
+          <button type="button" id="btnBannerEnterKey" class="btn btn-primary btn-sm">输入 API Key</button>
+        </div>
+
+        <!-- ==================== PANEL: SINGLE PARSE ==================== -->
+        <section id="panel-single" class="tab-panel is-active" role="tabpanel" aria-label="单作品解析">
+          <header class="page-head">
+            <div class="page-head-text">
+              <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-sparkles"></use></svg>解析工作台</span>
+              <h1 class="page-title">单作品智能去水印解析</h1>
+              <p class="page-desc">粘贴任意受支持平台的分享口令、短链、网页链接或作品 ID，获取无水印视频、原图、实况、音乐与评论区媒体。</p>
+            </div>
+          </header>
+
+          <div class="card composer-card">
+            <div class="composer-route">
+              <div class="route-field">
+                <label for="singlePlatformSelect" class="route-label">解析路由</label>
+                <select id="singlePlatformSelect" class="select-input route-select">
+                  <option value="auto">✨ 自动识别平台 (/api/v1/parse)</option>
+                  <option value="douyin">抖音 (douyin)</option>
+                  <option value="xiaohongshu">小红书 / RedNote (xiaohongshu)</option>
+                  <option value="bilibili">哔哩哔哩 (bilibili)</option>
+                  <option value="kuaishou">快手 (kuaishou)</option>
+                  <option value="weibo">微博 (weibo)</option>
+                  <option value="doubao">豆包 AI (doubao)</option>
+                  <option value="jimeng">即梦 AI (jimeng)</option>
+                  <option value="netease">网易云音乐 (netease)</option>
+                  <option value="toutiao">今日头条 (toutiao)</option>
+                  <option value="pipixia">皮皮虾 (pipixia)</option>
+                  <option value="pipigx">皮皮搞笑 (pipigx)</option>
+                  <option value="zuiyou">最右 (zuiyou)</option>
+                </select>
+              </div>
               <span id="detectedPlatformHint" class="detected-pill" hidden></span>
-              <button type="button" id="btnSubmitSingle" class="btn btn-primary btn-lg">
-                <svg class="icon"><use href="#i-sparkles"></use></svg>
-                <span>立即解析</span>
+            </div>
+
+            <div class="input-stage">
+              <textarea
+                id="singleInput"
+                class="share-textarea"
+                rows="4"
+                spellcheck="false"
+                placeholder="在此粘贴分享文案或链接，例如：&#10;• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链&#10;• B站链接或 BV 号（支持分P） · 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID"
+              ></textarea>
+              <div class="input-toolbar">
+                <div class="input-toolbar-left">
+                  <button type="button" id="btnPasteSingle" class="btn btn-subtle btn-sm">
+                    <svg class="icon"><use href="#i-clipboard"></use></svg>
+                    <span>粘贴</span>
+                  </button>
+                  <button type="button" id="btnClearSingle" class="btn btn-subtle btn-sm">
+                    <svg class="icon"><use href="#i-trash"></use></svg>
+                    <span>清空</span>
+                  </button>
+                  <span class="toolbar-divider" aria-hidden="true"></span>
+                  <button type="button" id="btnToggleAdvanced" class="btn btn-subtle btn-sm btn-disclosure" aria-expanded="false" aria-controls="advancedOptionsPanel">
+                    <svg class="icon"><use href="#i-sliders"></use></svg>
+                    <span>高级参数 &amp; 评论提取</span>
+                    <span id="advActiveBadge" class="mini-badge" hidden>已启用</span>
+                    <svg class="icon icon-xs disclosure-caret"><use href="#i-chevron-down"></use></svg>
+                  </button>
+                </div>
+                <div class="input-toolbar-right">
+                  <span class="kbd-hint hide-sm"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
+                  <button type="button" id="btnSubmitSingle" class="btn btn-primary btn-lg">
+                    <svg class="icon"><use href="#i-sparkles"></use></svg>
+                    <span>立即解析</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Advanced Options Drawer (grouped by purpose) -->
+            <div id="advancedOptionsPanel" class="advanced-panel" hidden>
+              <div class="adv-groups">
+                <fieldset class="adv-group">
+                  <legend class="adv-group-head">
+                    <span class="adv-group-icon"><svg class="icon"><use href="#i-message"></use></svg></span>
+                    <span class="adv-group-title">评论提取</span>
+                    <span class="adv-group-scope">抖音 · 小红书</span>
+                  </legend>
+                  <label class="switch-field" for="optIncludeComments">
+                    <input type="checkbox" id="optIncludeComments" class="switch" />
+                    <span class="switch-text">
+                      <span class="switch-title">提取评论与评论区图片 / 实况</span>
+                      <span class="switch-desc"><code>include_comments=1</code> · 约需 15~55 秒</span>
+                    </span>
+                  </label>
+                  <div class="form-field">
+                    <label for="optCommentPages">评论最大翻页数 <code>comment_max_pages</code></label>
+                    <input type="number" id="optCommentPages" class="text-input" min="1" max="60" placeholder="默认自动（可填 1~60）" />
+                  </div>
+                </fieldset>
+
+                <fieldset class="adv-group">
+                  <legend class="adv-group-head">
+                    <span class="adv-group-icon"><svg class="icon"><use href="#i-video"></use></svg></span>
+                    <span class="adv-group-title">画质与格式</span>
+                    <span class="adv-group-scope">B站 · 小红书 · 通用</span>
+                  </legend>
+                  <div class="adv-field-grid">
+                    <div class="form-field">
+                      <label for="optQuality">期望画质 <code>quality</code></label>
+                      <select id="optQuality" class="select-input">
+                        <option value="">默认最高无水印画质</option>
+                        <option value="original">original · 原画</option>
+                        <option value="4k">4k / qn=120</option>
+                        <option value="1080p">1080p / qn=80</option>
+                        <option value="720p">720p / qn=64</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label for="optBiliPage">B站分 P <code>p</code></label>
+                      <input type="number" id="optBiliPage" class="text-input" min="1" placeholder="分P (p=1)" />
+                    </div>
+                    <div class="form-field">
+                      <label for="optCodec">视频编码 <code>codec</code></label>
+                      <select id="optCodec" class="select-input" title="小红书等平台视频编码偏好">
+                        <option value="">编码: 自动</option>
+                        <option value="h264">H.264 (兼容性佳)</option>
+                        <option value="h265">H.265 / HEVC</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label for="optImageFormat">图片格式 <code>image_format</code></label>
+                      <select id="optImageFormat" class="select-input" title="小红书图片格式偏好">
+                        <option value="">图格式: 自动</option>
+                        <option value="png">PNG</option>
+                        <option value="webp">WebP</option>
+                        <option value="jpg">JPG</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label class="switch-field" for="optProbeSize" title="探测主视频真实字节大小 (probe_size=1)">
+                    <input type="checkbox" id="optProbeSize" class="switch" />
+                    <span class="switch-text">
+                      <span class="switch-title">探测主视频真实大小</span>
+                      <span class="switch-desc"><code>probe_size=1</code></span>
+                    </span>
+                  </label>
+                </fieldset>
+
+                <fieldset class="adv-group">
+                  <legend class="adv-group-head">
+                    <span class="adv-group-icon"><svg class="icon"><use href="#i-music"></use></svg></span>
+                    <span class="adv-group-title">平台专属</span>
+                    <span class="adv-group-scope">网易云 · 豆包</span>
+                  </legend>
+                  <div class="form-field">
+                    <label for="optNeteaseLevel">网易云音质档位 <code>level</code></label>
+                    <select id="optNeteaseLevel" class="select-input">
+                      <option value="">默认 (exhigh 极高音质)</option>
+                      <option value="standard">standard · 标准音质</option>
+                      <option value="exhigh">exhigh · 极高音质</option>
+                      <option value="lossless">lossless · 无损音质</option>
+                      <option value="hires">hires · Hi-Res 音质</option>
+                      <option value="sky">sky · 沉浸环绕声</option>
+                      <option value="jyeffect">jyeffect · 高清环绕声</option>
+                      <option value="jymaster">jymaster · 超清母带</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label for="optDoubaoMode">豆包解析模式 <code>mode</code></label>
+                    <select id="optDoubaoMode" class="select-input">
+                      <option value="">豆包 mode: 自动</option>
+                      <option value="video">video (单视频)</option>
+                      <option value="duihua">duihua (对话图文视频)</option>
+                    </select>
+                  </div>
+                </fieldset>
+              </div>
+
+              <details class="offline-json-details">
+                <summary>
+                  <svg class="icon icon-xs disclosure-caret"><use href="#i-chevron-down"></use></svg>
+                  <span>离线预提取数据注入</span>
+                  <span class="summary-hint">高级：小红书 <code>initial_state</code> / 评论 <code>comments_data</code> JSON</span>
+                </summary>
+                <div class="offline-json-grid">
+                  <div class="form-field">
+                    <label for="optInitialState">客户端 <code>window.__INITIAL_STATE__</code> JSON（小红书零笔记页请求离线直解）</label>
+                    <textarea id="optInitialState" class="code-textarea" rows="3" placeholder="可选：粘贴 JSON 对象文本"></textarea>
+                  </div>
+                  <div class="form-field">
+                    <label for="optCommentsData">离线评论载荷 <code>comments_data</code> JSON（抖音 / 小红书评论离线合并提取）</label>
+                    <textarea id="optCommentsData" class="code-textarea" rows="3" placeholder="可选：粘贴评论 API 原始 JSON"></textarea>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- Supported Platforms Quick Picker -->
+            <div class="composer-foot">
+              <span class="composer-foot-label">快捷选择平台</span>
+              <div id="platformChipsBar" class="platform-chips" aria-label="支持平台列表"></div>
+            </div>
+          </div>
+
+          <!-- Recent Session History Bar -->
+          <div id="historyBar" class="history-bar" hidden>
+            <div class="history-bar-title">
+              <svg class="icon"><use href="#i-history"></use></svg>
+              <span>本次会话记录</span>
+            </div>
+            <div id="historyList" class="history-chips"></div>
+            <button type="button" id="btnClearHistory" class="btn btn-ghost btn-xs">清空记录</button>
+          </div>
+
+          <!-- Single Parse Result Container -->
+          <div id="singleResultArea" class="result-stage"></div>
+
+          <div class="empty-state">
+            <p class="empty-state-title">解析结果将展示在这里</p>
+            <p class="empty-state-desc">一次解析即可获得以下全部可用内容</p>
+            <div class="feature-tiles">
+              <div class="feature-tile">
+                <span class="feature-icon fi-video"><svg class="icon"><use href="#i-play"></use></svg></span>
+                <strong>无水印视频</strong>
+                <span>多码率 / 编码流切换</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-image"><svg class="icon"><use href="#i-image"></use></svg></span>
+                <strong>原图图集</strong>
+                <span>全屏预览 · 批量下载</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-live"><svg class="icon"><use href="#i-live"></use></svg></span>
+                <strong>实况 Live Photo</strong>
+                <span>悬停播放 · 视频 + 静态图</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-music"><svg class="icon"><use href="#i-music"></use></svg></span>
+                <strong>音乐与歌词</strong>
+                <span>网易云多音质 · 双语歌词</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-comment"><svg class="icon"><use href="#i-message"></use></svg></span>
+                <strong>评论区媒体</strong>
+                <span>评论图片 / 实况提取</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PANEL: BATCH PARSE ==================== -->
+        <section id="panel-batch" class="tab-panel" role="tabpanel" aria-label="批量解析" hidden>
+          <header class="page-head">
+            <div class="page-head-text">
+              <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-layers"></use></svg>解析工作台</span>
+              <h1 class="page-title">批量混排链接提取与并发解析</h1>
+              <p class="page-desc">粘贴包含多条分享口令或 URL 的聊天记录、收藏清单，先预提取去重（最多 50 条），再自动分批并发解析（服务端每批上限 10 条）。</p>
+            </div>
+          </header>
+
+          <div class="card composer-card">
+            <textarea
+              id="batchInput"
+              class="share-textarea"
+              rows="6"
+              spellcheck="false"
+              placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、快手、微博、网易云音乐等不同平台链接）..."
+            ></textarea>
+
+            <div class="input-toolbar">
+              <div class="input-toolbar-left">
+                <button type="button" id="btnPasteBatch" class="btn btn-subtle btn-sm">
+                  <svg class="icon"><use href="#i-clipboard"></use></svg>
+                  <span>追加粘贴</span>
+                </button>
+                <button type="button" id="btnClearBatch" class="btn btn-subtle btn-sm">
+                  <svg class="icon"><use href="#i-trash"></use></svg>
+                  <span>清空</span>
+                </button>
+              </div>
+              <div class="input-toolbar-right">
+                <button type="button" id="btnExtractOnly" class="btn btn-secondary btn-lg">
+                  <svg class="icon"><use href="#i-list-checks"></use></svg>
+                  <span>仅提取识别链接</span>
+                </button>
+                <button type="button" id="btnSubmitBatch" class="btn btn-primary btn-lg">
+                  <svg class="icon"><use href="#i-layers"></use></svg>
+                  <span>开始批量解析</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Progress bar when running multi-chunk batch -->
+            <div id="batchProgressWrap" class="progress-wrap" hidden>
+              <div class="progress-meta">
+                <span id="batchProgressLabel">正在解析...</span>
+                <span id="batchProgressPercent">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="batchProgressFill" class="progress-fill"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="batchExtractArea" class="result-stage" hidden></div>
+
+          <!-- Batch Results Toolbar (auto hidden until results exist) -->
+          <div class="results-toolbar">
+            <div class="results-toolbar-left">
+              <span class="results-title">批量解析结果</span>
+              <span id="batchHeaderSummary" hidden></span>
+            </div>
+            <div class="results-toolbar-right">
+              <button type="button" id="btnCopyBatchLinks" class="btn btn-secondary btn-sm" hidden>
+                <svg class="icon"><use href="#i-copy"></use></svg>
+                <span>复制全部媒体直链</span>
+              </button>
+              <button type="button" id="btnExportBatchJSON" class="btn btn-secondary btn-sm" hidden>
+                <svg class="icon"><use href="#i-download"></use></svg>
+                <span>导出结果 JSON</span>
               </button>
             </div>
           </div>
-        </div>
 
-        <!-- Collapsible Advanced Options Drawer -->
-        <div id="advancedOptionsPanel" class="advanced-panel" hidden>
-          <div class="adv-grid">
-            <div class="form-field">
-              <label for="optIncludeComments">评论与评论区图片/实况提取</label>
-              <div class="switch-row">
-                <input type="checkbox" id="optIncludeComments" />
-                <span>开启 <code>include_comments=1</code>（支持抖音 &amp; 小红书）</span>
+          <div id="batchResultArea" class="result-stage"></div>
+
+          <div class="empty-state">
+            <p class="empty-state-title">三步完成批量解析</p>
+            <ol class="step-flow">
+              <li class="step-item">
+                <span class="step-num">1</span>
+                <div><strong>粘贴混排文本</strong><span>聊天记录、收藏清单均可，多平台混合</span></div>
+              </li>
+              <li class="step-item">
+                <span class="step-num">2</span>
+                <div><strong>预提取并勾选（可选）</strong><span>「仅提取识别链接」去重后按需勾选</span></div>
+              </li>
+              <li class="step-item">
+                <span class="step-num">3</span>
+                <div><strong>分批解析与导出</strong><span>逐条预览下载，支持导出 JSON / 复制直链</span></div>
+              </li>
+            </ol>
+          </div>
+        </section>
+
+        <!-- ==================== PANEL: DOUYIN HOME ==================== -->
+        <section id="panel-douyinhome" class="tab-panel" role="tabpanel" aria-label="抖音主页" hidden>
+          <header class="page-head">
+            <div class="page-head-text">
+              <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-user-grid"></use></svg>账号与主页</span>
+              <h1 class="page-title">抖音作者主页作品拉取</h1>
+              <p class="page-desc">输入<strong>抖音号</strong>、抖音 App「分享主页」口令 / 链接或 <code>sec_uid</code>，自动游标分页加载全量无水印视频、图集与实况。</p>
+            </div>
+            <div class="page-head-actions">
+              <div id="dyHomeAuthHint" class="auth-status-chip"></div>
+            </div>
+          </header>
+
+          <div class="card composer-card">
+            <div class="home-form-row">
+              <div class="input-with-icon home-main-input-wrap">
+                <svg class="icon input-icon"><use href="#i-user"></use></svg>
+                <input
+                  type="text"
+                  id="dyHomeInput"
+                  class="text-input home-main-input"
+                  spellcheck="false"
+                  placeholder="输入抖音号（如 123456789）、粘贴抖音主页分享口令/链接 或 sec_uid"
+                />
               </div>
+              <button type="button" id="btnSubmitDyHome" class="btn btn-primary btn-lg">
+                <svg class="icon"><use href="#i-user-grid"></use></svg>
+                <span>拉取主页作品</span>
+              </button>
             </div>
-
-            <div class="form-field">
-              <label for="optCommentPages">评论最大翻页数 (<code>comment_max_pages</code>)</label>
-              <input type="number" id="optCommentPages" class="text-input" min="1" max="60" placeholder="默认自动（可填 1~60）" />
-            </div>
-
-            <div class="form-field">
-              <label for="optNeteaseLevel">网易云音质档位 (<code>level</code>)</label>
-              <select id="optNeteaseLevel" class="select-input">
-                <option value="">默认 (exhigh 极高音质)</option>
-                <option value="standard">standard · 标准音质</option>
-                <option value="exhigh">exhigh · 极高音质</option>
-                <option value="lossless">lossless · 无损音质</option>
-                <option value="hires">hires · Hi-Res 音质</option>
-                <option value="sky">sky · 沉浸环绕声</option>
-                <option value="jyeffect">jyeffect · 高清环绕声</option>
-                <option value="jymaster">jymaster · 超清母带</option>
-              </select>
-            </div>
-
-            <div class="form-field">
-              <label for="optBiliPage">B站分 P / 期望画质</label>
-              <div class="inline-inputs">
-                <input type="number" id="optBiliPage" class="text-input" min="1" placeholder="分P (p=1)" />
-                <select id="optQuality" class="select-input">
-                  <option value="">默认最高无水印画质</option>
-                  <option value="original">original · 原画</option>
-                  <option value="4k">4k / qn=120</option>
-                  <option value="1080p">1080p / qn=80</option>
-                  <option value="720p">720p / qn=64</option>
+            <div class="home-options-row">
+              <div class="home-count-wrap">
+                <label for="dyHomeCount">单页条数</label>
+                <select id="dyHomeCount" class="select-input select-sm">
+                  <option value="12">12 条 / 页</option>
+                  <option value="18" selected>18 条 / 页</option>
+                  <option value="30">30 条 / 页</option>
                 </select>
               </div>
+              <span class="toolbar-divider" aria-hidden="true"></span>
+              <button type="button" id="btnDyHomeSelf" class="btn btn-subtle btn-sm" title="直接拉取当前扫码登录抖音账号自己的主页作品">
+                <svg class="icon"><use href="#i-user"></use></svg>
+                <span>拉取当前账号主页</span>
+              </button>
+              <span class="home-options-hint hide-sm">按 <kbd>Enter</kbd> 快速提交</span>
             </div>
+          </div>
 
-            <div class="form-field">
-              <label for="optCodec">偏好编码 / 图片格式 / 探测大小</label>
-              <div class="inline-inputs">
-                <select id="optCodec" class="select-input" title="小红书等平台视频编码偏好">
-                  <option value="">编码: 自动</option>
-                  <option value="h264">H.264 (兼容性佳)</option>
-                  <option value="h265">H.265 / HEVC</option>
+          <div id="dyHomeSummaryBar" class="home-summary-bar" hidden></div>
+          <div id="dyHomeGrid" class="works-grid"></div>
+          <div id="dyHomePaginationBar" class="pagination-bar" hidden>
+            <button type="button" id="btnDyHomeLoadMore" class="btn btn-secondary btn-lg">
+              <svg class="icon"><use href="#i-chevron-down"></use></svg>
+              <span>加载下一页作品</span>
+            </button>
+          </div>
+
+          <!-- Multi-select bulk actions (sticky at viewport bottom while browsing works) -->
+          <div id="dyHomeSelectBar" class="home-select-bar" hidden>
+            <div class="home-select-left">
+              <label class="checkbox-pill select-all-toggle">
+                <input type="checkbox" id="dyHomeSelectAll" />
+                <span>全选已加载</span>
+              </label>
+              <span id="dyHomeSelectCount" class="select-count">已选 0 / 0 个作品</span>
+              <button type="button" id="btnDyHomeClearSelection" class="btn btn-ghost btn-xs" hidden>清空选择</button>
+              <span class="select-hint hide-sm">勾选作品卡片右上角，按住 <kbd>Shift</kbd> 可连选</span>
+            </div>
+            <div class="home-select-actions">
+              <button type="button" id="btnDyHomeCopySelected" class="btn btn-secondary btn-sm" disabled>
+                <svg class="icon"><use href="#i-copy"></use></svg>
+                <span>复制所选直链</span>
+              </button>
+              <button type="button" id="btnDyHomeDownloadSelected" class="btn btn-primary btn-sm" disabled>
+                <svg class="icon"><use href="#i-download"></use></svg>
+                <span id="dyHomeDownloadLabel">下载所选</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="empty-state">
+            <p class="empty-state-title">支持的主页输入方式</p>
+            <div class="feature-tiles feature-tiles-compact">
+              <div class="feature-tile">
+                <span class="feature-icon fi-video"><svg class="icon"><use href="#i-user"></use></svg></span>
+                <strong>抖音号</strong>
+                <span>如 123456789</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-image"><svg class="icon"><use href="#i-link"></use></svg></span>
+                <strong>主页分享口令 / 链接</strong>
+                <span>抖音 App「分享主页」</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-live"><svg class="icon"><use href="#i-code"></use></svg></span>
+                <strong>sec_uid</strong>
+                <span>作者唯一标识</span>
+              </div>
+              <div class="feature-tile">
+                <span class="feature-icon fi-comment"><svg class="icon"><use href="#i-qrcode"></use></svg></span>
+                <strong>当前登录账号</strong>
+                <span>需先完成抖音扫码会话</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== PANEL: WEB QR AUTH ==================== -->
+        <section id="panel-auth" class="tab-panel" role="tabpanel" aria-label="扫码会话" hidden>
+          <header class="page-head">
+            <div class="page-head-text">
+              <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-qrcode"></use></svg>账号与主页</span>
+              <h1 class="page-title">平台 Web 扫码登录与会话管理</h1>
+              <p class="page-desc">基于服务端本地无头浏览器 CDP 协议完成扫码认证，登录态自动持久化并在相关功能中复用。</p>
+            </div>
+            <div class="page-head-actions">
+              <button type="button" id="btnRefreshAllSessions" class="btn btn-secondary btn-sm">
+                <svg class="icon"><use href="#i-refresh"></use></svg>
+                <span>刷新会话状态</span>
+              </button>
+            </div>
+          </header>
+
+          <div class="info-strip">
+            <div class="info-item">
+              <span class="info-icon"><svg class="icon"><use href="#i-qrcode"></use></svg></span>
+              <div><strong>本地 CDP 扫码</strong><span>服务端本机 Chrome / Edge / Chromium 无头驱动</span></div>
+            </div>
+            <div class="info-item">
+              <span class="info-icon"><svg class="icon"><use href="#i-shield"></use></svg></span>
+              <div><strong>安全持久化</strong><span>以 <code>0600</code> 权限保存在用户配置目录，绝不暴露 Cookie 明文</span></div>
+            </div>
+            <div class="info-item">
+              <span class="info-icon"><svg class="icon"><use href="#i-refresh"></use></svg></span>
+              <div><strong>自动复用</strong><span>抖音主页批量提取 · 抖音评论与评论实况 · 小红书/RedNote 评论提取</span></div>
+            </div>
+          </div>
+
+          <div class="auth-cards-grid">
+            <!-- Douyin Auth Card -->
+            <article class="card auth-card" data-auth-platform="douyin">
+              <div class="auth-card-head">
+                <div class="auth-platform-brand">
+                  <span class="platform-avatar plat-douyin">抖</span>
+                  <div>
+                    <h2>抖音 Web 会话</h2>
+                    <p>适用：抖音主页批量解析 (<code>douyinhome</code>) · 单作品评论与评论图片/实况</p>
+                  </div>
+                </div>
+                <span id="dySessionBadge" class="badge badge-neutral">检测中</span>
+              </div>
+
+              <div id="dySessionBody" class="auth-session-info"></div>
+
+              <div id="dyQRStage" class="qr-stage" hidden>
+                <div class="qr-box">
+                  <img id="dyQRImg" alt="抖音扫码登录二维码" />
+                  <div id="dyQROverlay" class="qr-overlay" hidden></div>
+                </div>
+                <p id="dyQRStatusText" class="qr-status-text">请打开抖音 App 扫描二维码</p>
+              </div>
+
+              <div class="auth-card-actions">
+                <button type="button" id="btnDyCreateQR" class="btn btn-primary">
+                  <svg class="icon"><use href="#i-qrcode"></use></svg>
+                  <span>获取抖音登录二维码</span>
+                </button>
+                <button type="button" id="btnDyLogout" class="btn btn-danger-ghost" hidden>
+                  <span>退出并清除会话</span>
+                </button>
+              </div>
+            </article>
+
+            <!-- Xiaohongshu Auth Card -->
+            <article class="card auth-card" data-auth-platform="xiaohongshu">
+              <div class="auth-card-head">
+                <div class="auth-platform-brand">
+                  <span class="platform-avatar plat-xhs">红</span>
+                  <div>
+                    <h2>小红书 / RedNote Web 会话</h2>
+                    <p>适用：小红书与国际版 RedNote 笔记增强解析 · 评论及评论图片/实况提取</p>
+                  </div>
+                </div>
+                <span id="xhsSessionBadge" class="badge badge-neutral">检测中</span>
+              </div>
+
+              <div class="xhs-site-row">
+                <label for="xhsAuthSite">扫码目标站点 <code>site</code></label>
+                <select id="xhsAuthSite" class="select-input select-sm">
+                  <option value="auto">auto · 自动选择（优先 xiaohongshu.com，受限时回退 rednote.com）</option>
+                  <option value="xiaohongshu">xiaohongshu · 中国大陆主站</option>
+                  <option value="rednote">rednote · 国际版域名</option>
                 </select>
-                <select id="optImageFormat" class="select-input" title="小红书图片格式偏好">
-                  <option value="">图格式: 自动</option>
-                  <option value="png">PNG</option>
-                  <option value="webp">WebP</option>
-                  <option value="jpg">JPG</option>
-                </select>
               </div>
-            </div>
 
-            <div class="form-field">
-              <label for="optDoubaoMode">豆包模式 / 额外开关</label>
-              <div class="inline-inputs">
-                <select id="optDoubaoMode" class="select-input">
-                  <option value="">豆包 mode: 自动</option>
-                  <option value="video">video (单视频)</option>
-                  <option value="duihua">duihua (对话图文视频)</option>
-                </select>
-                <label class="checkbox-pill" title="探测主视频真实字节大小 (probe_size=1)">
-                  <input type="checkbox" id="optProbeSize" />
-                  <span>探测大小</span>
-                </label>
+              <div id="xhsSessionBody" class="auth-session-info"></div>
+
+              <div id="xhsQRStage" class="qr-stage" hidden>
+                <div class="qr-box">
+                  <img id="xhsQRImg" alt="小红书扫码登录二维码" />
+                  <div id="xhsQROverlay" class="qr-overlay" hidden></div>
+                </div>
+                <p id="xhsQRStatusText" class="qr-status-text">请打开小红书 App 扫描二维码</p>
               </div>
-            </div>
-          </div>
 
-          <details class="offline-json-details">
-            <summary>离线预提取数据注入（高级：小红书 <code>initial_state</code> / 评论 <code>comments_data</code> JSON）</summary>
-            <div class="offline-json-grid">
-              <div class="form-field">
-                <label for="optInitialState">客户端 <code>window.__INITIAL_STATE__</code> JSON（小红书零笔记页请求离线直解）</label>
-                <textarea id="optInitialState" class="code-textarea" rows="3" placeholder="可选：粘贴 JSON 对象文本"></textarea>
+              <div class="auth-card-actions">
+                <button type="button" id="btnXhsCreateQR" class="btn btn-primary">
+                  <svg class="icon"><use href="#i-qrcode"></use></svg>
+                  <span>获取小红书登录二维码</span>
+                </button>
+                <button type="button" id="btnXhsLogout" class="btn btn-danger-ghost" hidden>
+                  <span>退出并清除会话</span>
+                </button>
               </div>
-              <div class="form-field">
-                <label for="optCommentsData">离线评论载荷 <code>comments_data</code> JSON（抖音 / 小红书评论离线合并提取）</label>
-                <textarea id="optCommentsData" class="code-textarea" rows="3" placeholder="可选：粘贴评论 API 原始 JSON"></textarea>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <!-- Supported Platforms Ribbon -->
-        <div id="platformChipsBar" class="platform-chips" aria-label="支持平台列表"></div>
-      </div>
-
-      <!-- Recent Session History Bar -->
-      <div id="historyBar" class="history-bar" hidden>
-        <div class="history-bar-title">
-          <svg class="icon"><use href="#i-history"></use></svg>
-          <span>本次会话记录</span>
-        </div>
-        <div id="historyList" class="history-chips"></div>
-        <button type="button" id="btnClearHistory" class="btn btn-ghost btn-xs">清空记录</button>
-      </div>
-
-      <!-- Single Parse Result Container -->
-      <div id="singleResultArea" class="result-stage"></div>
-    </section>
-
-    <!-- ==================== TAB 2: BATCH PARSE ==================== -->
-    <section id="panel-batch" class="tab-panel" role="tabpanel" hidden>
-      <div class="card composer-card">
-        <div class="composer-header">
-          <div>
-            <h1 class="section-title">批量混排链接提取与并发解析</h1>
-            <p class="section-desc">粘贴包含多条分享口令或 URL 的大段聊天记录、收藏清单，支持先预提取去重（最多 50 条）再自动分批并发解析（服务端每批上限 10 条）</p>
+            </article>
           </div>
-          <div class="batch-stats-badge" id="batchHeaderSummary" hidden></div>
-        </div>
+        </section>
+      </main>
 
-        <textarea
-          id="batchInput"
-          class="share-textarea"
-          rows="5"
-          spellcheck="false"
-          placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、快手、微博、网易云音乐等不同平台链接）..."
-        ></textarea>
-
-        <div class="input-toolbar">
-          <div class="input-toolbar-left">
-            <button type="button" id="btnPasteBatch" class="btn btn-subtle btn-xs">
-              <svg class="icon"><use href="#i-clipboard"></use></svg>
-              <span>粘贴剪贴板</span>
-            </button>
-            <button type="button" id="btnClearBatch" class="btn btn-subtle btn-xs">
-              <svg class="icon"><use href="#i-trash"></use></svg>
-              <span>清空</span>
-            </button>
-            <button type="button" id="btnExtractOnly" class="btn btn-secondary btn-sm">
-              <span>仅提取识别链接</span>
-            </button>
-          </div>
-          <div class="input-toolbar-right">
-            <button type="button" id="btnExportBatchJSON" class="btn btn-ghost btn-sm" hidden>
-              <svg class="icon"><use href="#i-download"></use></svg>
-              <span>导出结果 JSON</span>
-            </button>
-            <button type="button" id="btnCopyBatchLinks" class="btn btn-ghost btn-sm" hidden>
-              <svg class="icon"><use href="#i-copy"></use></svg>
-              <span>复制全部媒体直链</span>
-            </button>
-            <button type="button" id="btnSubmitBatch" class="btn btn-primary btn-lg">
-              <svg class="icon"><use href="#i-layers"></use></svg>
-              <span>开始批量解析</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- Progress bar when running multi-chunk batch -->
-        <div id="batchProgressWrap" class="progress-wrap" hidden>
-          <div class="progress-meta">
-            <span id="batchProgressLabel">正在解析...</span>
-            <span id="batchProgressPercent">0%</span>
-          </div>
-          <div class="progress-track">
-            <div id="batchProgressFill" class="progress-fill"></div>
-          </div>
-        </div>
-      </div>
-
-      <div id="batchExtractArea" class="result-stage" hidden></div>
-      <div id="batchResultArea" class="result-stage"></div>
-    </section>
-
-    <!-- ==================== TAB 3: DOUYIN HOME ==================== -->
-    <section id="panel-douyinhome" class="tab-panel" role="tabpanel" hidden>
-      <div class="card composer-card">
-        <div class="composer-header">
-          <div>
-            <h1 class="section-title">抖音作者主页作品分页拉取</h1>
-            <p class="section-desc">支持直接输入<strong>抖音号</strong>（如 <code>123456789</code>）、抖音 App「分享主页」口令/链接或 <code>sec_uid</code>，自动游标分页加载全量无水印视频、图集与实况</p>
-          </div>
-          <div id="dyHomeAuthHint" class="auth-status-chip"></div>
-        </div>
-
-        <div class="home-form-row">
-          <input
-            type="text"
-            id="dyHomeInput"
-            class="text-input home-main-input"
-            spellcheck="false"
-            placeholder="输入抖音号（如 123456789）、粘贴抖音主页分享口令/链接 或 sec_uid"
-          />
-          <div class="home-count-wrap">
-            <label for="dyHomeCount">单页条数</label>
-            <select id="dyHomeCount" class="select-input">
-              <option value="12">12 条 / 页</option>
-              <option value="18" selected>18 条 / 页</option>
-              <option value="30">30 条 / 页</option>
-            </select>
-          </div>
-          <button type="button" id="btnDyHomeSelf" class="btn btn-secondary btn-lg" title="直接拉取当前扫码登录抖音账号自己的主页作品">
-            <span>拉取当前账号主页</span>
-          </button>
-          <button type="button" id="btnSubmitDyHome" class="btn btn-primary btn-lg">
-            <svg class="icon"><use href="#i-user-grid"></use></svg>
-            <span>拉取主页作品</span>
-          </button>
-        </div>
-      </div>
-
-      <div id="dyHomeSummaryBar" class="home-summary-bar" hidden></div>
-      <div id="dyHomeGrid" class="works-grid"></div>
-      <div id="dyHomePaginationBar" class="pagination-bar" hidden>
-        <button type="button" id="btnDyHomeLoadMore" class="btn btn-secondary btn-lg">
-          <span>加载下一页作品</span>
-        </button>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 4: WEB QR AUTH ==================== -->
-    <section id="panel-auth" class="tab-panel" role="tabpanel" hidden>
-      <div class="section-intro">
-        <div>
-          <h1 class="section-title">平台 Web 扫码登录与持久化会话管理</h1>
-          <p class="section-desc">基于服务端本地无头浏览器 CDP 协议完成扫码认证。登录态自动以 <code>0600</code> 权限持久化在用户配置目录（绝不暴露原始 Cookie 明文），供<strong>抖音主页批量提取</strong>、<strong>抖音评论与评论实况</strong>及<strong>小红书/RedNote 评论提取</strong>自动复用。</p>
-        </div>
-        <button type="button" id="btnRefreshAllSessions" class="btn btn-secondary btn-sm">
-          <svg class="icon"><use href="#i-refresh"></use></svg>
-          <span>刷新会话状态</span>
-        </button>
-      </div>
-
-      <div class="auth-cards-grid">
-        <!-- Douyin Auth Card -->
-        <article class="card auth-card" data-auth-platform="douyin">
-          <div class="auth-card-head">
-            <div class="auth-platform-brand">
-              <span class="platform-avatar plat-douyin">抖</span>
-              <div>
-                <h2>抖音 Web 会话</h2>
-                <p>适用：抖音主页批量解析 (<code>douyinhome</code>) · 单作品评论与评论图片/实况</p>
-              </div>
-            </div>
-            <span id="dySessionBadge" class="badge badge-neutral">检测中</span>
-          </div>
-
-          <div id="dySessionBody" class="auth-session-info"></div>
-
-          <div id="dyQRStage" class="qr-stage" hidden>
-            <div class="qr-box">
-              <img id="dyQRImg" alt="抖音扫码登录二维码" />
-              <div id="dyQROverlay" class="qr-overlay" hidden></div>
-            </div>
-            <p id="dyQRStatusText" class="qr-status-text">请打开抖音 App 扫描二维码</p>
-          </div>
-
-          <div class="auth-card-actions">
-            <button type="button" id="btnDyCreateQR" class="btn btn-primary">
-              <svg class="icon"><use href="#i-qrcode"></use></svg>
-              <span>获取抖音登录二维码</span>
-            </button>
-            <button type="button" id="btnDyLogout" class="btn btn-danger-ghost" hidden>
-              <span>退出并清除会话</span>
-            </button>
-          </div>
-        </article>
-
-        <!-- Xiaohongshu Auth Card -->
-        <article class="card auth-card" data-auth-platform="xiaohongshu">
-          <div class="auth-card-head">
-            <div class="auth-platform-brand">
-              <span class="platform-avatar plat-xhs">红</span>
-              <div>
-                <h2>小红书 / RedNote Web 会话</h2>
-                <p>适用：小红书与国际版 RedNote 笔记增强解析 · 评论及评论图片/实况提取</p>
-              </div>
-            </div>
-            <span id="xhsSessionBadge" class="badge badge-neutral">检测中</span>
-          </div>
-
-          <div class="xhs-site-row">
-            <label for="xhsAuthSite">扫码目标站点 (<code>site</code>)：</label>
-            <select id="xhsAuthSite" class="select-input select-sm">
-              <option value="auto">auto · 自动选择（优先 xiaohongshu.com，受限时回退 rednote.com）</option>
-              <option value="xiaohongshu">xiaohongshu · 中国大陆主站</option>
-              <option value="rednote">rednote · 国际版域名</option>
-            </select>
-          </div>
-
-          <div id="xhsSessionBody" class="auth-session-info"></div>
-
-          <div id="xhsQRStage" class="qr-stage" hidden>
-            <div class="qr-box">
-              <img id="xhsQRImg" alt="小红书扫码登录二维码" />
-              <div id="xhsQROverlay" class="qr-overlay" hidden></div>
-            </div>
-            <p id="xhsQRStatusText" class="qr-status-text">请打开小红书 App 扫描二维码</p>
-          </div>
-
-          <div class="auth-card-actions">
-            <button type="button" id="btnXhsCreateQR" class="btn btn-primary">
-              <svg class="icon"><use href="#i-qrcode"></use></svg>
-              <span>获取小红书登录二维码</span>
-            </button>
-            <button type="button" id="btnXhsLogout" class="btn btn-danger-ghost" hidden>
-              <span>退出并清除会话</span>
-            </button>
-          </div>
-        </article>
-      </div>
-    </section>
-  </main>
+      <footer class="app-footer">
+        <p>ShortVideos Go Studio · 统一 JSON 格式 3.0 · 零第三方依赖单二进制架构 · 仅供技术学习交流，解析内容权益归原作者与平台所有</p>
+      </footer>
+    </div>
+  </div>
 
   <!-- ==================== MODAL: CREDENTIALS & API KEY ==================== -->
   <div id="credentialsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="credModalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <div>
-          <h2 id="credModalTitle">访问密钥与可选请求级凭证</h2>
-          <p class="modal-sub">安全保护：以下内容仅暂存于当前标签页内存 / <code>sessionStorage</code>，绝不写入持久磁盘或外发第三方。</p>
+        <div class="modal-header-main">
+          <span class="modal-header-icon"><svg class="icon"><use href="#i-key"></use></svg></span>
+          <div>
+            <h2 id="credModalTitle">访问密钥与可选请求级凭证</h2>
+            <p class="modal-sub">仅暂存于当前标签页内存 / <code>sessionStorage</code>，绝不写入持久磁盘或外发第三方。</p>
+          </div>
         </div>
         <button type="button" class="btn btn-icon btn-ghost" data-close-modal="credentialsModal" aria-label="关闭弹窗">
           <svg class="icon"><use href="#i-x"></use></svg>
         </button>
       </div>
       <div class="modal-body">
-        <div class="form-field">
-          <label for="inputApiKey">服务端访问密钥 (<code>X-API-Key</code>)</label>
-          <input type="password" id="inputApiKey" class="text-input" autocomplete="off" placeholder="若服务端配置了 API_KEY 环境变量，请在此填入" />
-          <span class="field-help">所有 API 请求自动通过 <code>X-API-Key</code> 请求头携带；同源流式代理播放将自动附加鉴权参数。</span>
-        </div>
+        <section class="modal-section">
+          <h3 class="modal-section-title"><svg class="icon icon-xs"><use href="#i-shield"></use></svg>服务端访问鉴权</h3>
+          <div class="form-field">
+            <label for="inputApiKey">访问密钥 <code>X-API-Key</code></label>
+            <input type="password" id="inputApiKey" class="text-input" autocomplete="off" placeholder="若服务端配置了 API_KEY 环境变量，请在此填入" />
+            <span class="field-help">所有 API 请求自动通过 <code>X-API-Key</code> 请求头携带；同源流式代理播放将自动附加鉴权参数。</span>
+          </div>
+        </section>
 
-        <div class="form-field">
-          <label for="inputPlatformCookie">单次/会话覆盖平台 Cookie (<code>X-Platform-Cookie</code>，可选)</label>
-          <textarea id="inputPlatformCookie" class="code-textarea" rows="2" placeholder="可选：如 B站高码率 SESSDATA、网易云无损 MUSIC_U、豆包或抖音临时 Cookie"></textarea>
-          <span class="field-help">服务端严格执行主域隔离（<code>shareurl.AllowsCredentials</code>），短链域绝不发送此 Cookie。</span>
-        </div>
+        <section class="modal-section">
+          <h3 class="modal-section-title"><svg class="icon icon-xs"><use href="#i-cookie"></use></svg>平台请求凭证 <span class="optional-tag">可选</span></h3>
+          <div class="form-field">
+            <label for="inputPlatformCookie">单次 / 会话覆盖平台 Cookie <code>X-Platform-Cookie</code></label>
+            <textarea id="inputPlatformCookie" class="code-textarea" rows="2" placeholder="可选：如 B站高码率 SESSDATA、网易云无损 MUSIC_U、豆包或抖音临时 Cookie"></textarea>
+            <span class="field-help">服务端严格执行主域隔离（<code>shareurl.AllowsCredentials</code>），短链域绝不发送此 Cookie。</span>
+          </div>
 
-        <div class="form-field">
-          <label for="inputRednoteCookie">RedNote 国际版独立 Cookie (<code>X-Rednote-Cookie</code>，可选)</label>
-          <input type="password" id="inputRednoteCookie" class="text-input" autocomplete="off" placeholder="可选：仅在解析 rednote.com 笔记时生效" />
-        </div>
+          <div class="form-field">
+            <label for="inputRednoteCookie">RedNote 国际版独立 Cookie <code>X-Rednote-Cookie</code></label>
+            <input type="password" id="inputRednoteCookie" class="text-input" autocomplete="off" placeholder="可选：仅在解析 rednote.com 笔记时生效" />
+          </div>
 
-        <div class="form-field">
-          <label for="inputTokenSupplement">豆包视频补充令牌 (<code>X-Tt-Token-Supplement</code>，可选)</label>
-          <input type="password" id="inputTokenSupplement" class="text-input" autocomplete="off" placeholder="可选：解析豆包直接视频分享时可二选一提供" />
-        </div>
+          <div class="form-field">
+            <label for="inputTokenSupplement">豆包视频补充令牌 <code>X-Tt-Token-Supplement</code></label>
+            <input type="password" id="inputTokenSupplement" class="text-input" autocomplete="off" placeholder="可选：解析豆包直接视频分享时可二选一提供" />
+          </div>
+        </section>
       </div>
       <div class="modal-footer">
         <button type="button" id="btnClearCredentials" class="btn btn-danger-ghost">清除全部暂存凭证</button>
@@ -620,11 +859,21 @@
   <!-- ==================== LIGHTBOX: HIGH-RES GALLERY VIEWER ==================== -->
   <div id="lightboxModal" class="lightbox-backdrop" hidden role="dialog" aria-modal="true" aria-label="高清大图预览">
     <div class="lightbox-topbar">
-      <span id="lightboxCounter" class="lightbox-counter">1 / 1</span>
+      <div class="lightbox-topbar-left">
+        <span id="lightboxCounter" class="lightbox-counter">1 / 1</span>
+        <button type="button" id="lightboxLiveToggle" class="lightbox-live-toggle is-on" aria-pressed="true" title="切换动态实况 / 静态图" hidden>
+          <svg class="icon"><use href="#i-live"></use></svg>
+          <span id="lightboxLiveLabel">LIVE 播放中</span>
+        </button>
+      </div>
       <div class="lightbox-actions">
+        <a id="lightboxVideoDownloadBtn" href="#" class="btn btn-primary btn-sm" download hidden title="下载实况视频" aria-label="下载实况视频">
+          <svg class="icon"><use href="#i-video"></use></svg>
+          <span>下载实况视频</span>
+        </a>
         <a id="lightboxDownloadBtn" href="#" class="btn btn-primary btn-sm" download>
-          <svg class="icon"><use href="#i-download"></use></svg>
-          <span>下载无水印原图</span>
+          <svg class="icon"><use href="#i-image"></use></svg>
+          <span id="lightboxDownloadLabel">下载无水印原图</span>
         </a>
         <button type="button" id="lightboxCloseBtn" class="btn btn-icon btn-ghost-light" aria-label="关闭大图">
           <svg class="icon"><use href="#i-x"></use></svg>
@@ -636,6 +885,7 @@
     </button>
     <div class="lightbox-stage">
       <img id="lightboxImg" alt="原图高清预览" />
+      <video id="lightboxVideo" class="lightbox-video" loop playsinline controls preload="auto" hidden></video>
     </div>
     <button type="button" id="lightboxNextBtn" class="lightbox-nav lightbox-next" aria-label="下一张">
       <svg class="icon"><use href="#i-chevron-right"></use></svg>
@@ -644,10 +894,6 @@
 
   <!-- Toast Notification Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-
-  <footer class="app-footer">
-    <p>ShortVideos Go Studio · 统一 JSON 格式 3.0 · 零第三方依赖单二进制架构 · 仅供技术学习交流，解析内容权益归原作者与平台所有</p>
-  </footer>
 
   <script type="module" src="/ui/js/app.js"></script>
 </body>

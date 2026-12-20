@@ -13,8 +13,21 @@ import {
 import { createJsonViewerElement } from "./json-viewer.js";
 
 // --- Global Lightbox Controller ---
-let lightboxState = { items: [], index: 0, platform: "auto" };
+// Items are `{ image, video }`; a non-empty `video` marks a Live Photo that auto-plays inside the lightbox.
+let lightboxState = { items: [], index: 0, platform: "auto", liveOn: true };
 let lightboxBound = false;
+
+function normalizeLightboxItem(it) {
+  if (typeof it === "string") {
+    return isSafeHttpUrl(it) ? { image: it, video: "" } : null;
+  }
+  if (it && typeof it === "object") {
+    const image = isSafeHttpUrl(it.image) ? it.image : "";
+    const video = isSafeHttpUrl(it.video) ? it.video : "";
+    return image || video ? { image, video } : null;
+  }
+  return null;
+}
 
 function ensureLightboxBindings() {
   if (lightboxBound) return;
@@ -24,12 +37,17 @@ function ensureLightboxBindings() {
   const closeBtn = document.getElementById("lightboxCloseBtn");
   const prevBtn = document.getElementById("lightboxPrevBtn");
   const nextBtn = document.getElementById("lightboxNextBtn");
+  const liveToggle = document.getElementById("lightboxLiveToggle");
 
   if (!modal) return;
 
   closeBtn?.addEventListener("click", closeLightbox);
   prevBtn?.addEventListener("click", () => stepLightbox(-1));
   nextBtn?.addEventListener("click", () => stepLightbox(1));
+  liveToggle?.addEventListener("click", () => {
+    lightboxState.liveOn = !lightboxState.liveOn;
+    updateLightboxView();
+  });
 
   modal.addEventListener("click", (e) => {
     if (e.target === modal || e.target.classList.contains("lightbox-stage")) {
@@ -45,21 +63,38 @@ function ensureLightboxBindings() {
   });
 }
 
-export function openLightbox(urls, startIndex = 0, platform = "auto") {
+/**
+ * Opens the fullscreen viewer.
+ * @param {Array<string|{image?: string, video?: string}>} items - image URLs, or Live Photo pairs
+ */
+export function openLightbox(items, startIndex = 0, platform = "auto") {
   ensureLightboxBindings();
-  const valid = (urls || []).filter(isSafeHttpUrl);
+  const valid = (items || []).map(normalizeLightboxItem).filter(Boolean);
   if (!valid.length) return;
   lightboxState = {
     items: valid,
     index: Math.max(0, Math.min(startIndex, valid.length - 1)),
     platform,
+    liveOn: true,
   };
-  updateLightboxView();
   const modal = document.getElementById("lightboxModal");
   if (modal) modal.hidden = false;
+  updateLightboxView();
+}
+
+function stopLightboxVideo() {
+  const video = document.getElementById("lightboxVideo");
+  if (!video) return;
+  video.pause();
+  if (video.dataset.src) {
+    video.removeAttribute("src");
+    video.dataset.src = "";
+    video.load();
+  }
 }
 
 function closeLightbox() {
+  stopLightboxVideo();
   const modal = document.getElementById("lightboxModal");
   if (modal) modal.hidden = true;
 }
@@ -73,24 +108,89 @@ function stepLightbox(delta) {
 
 function updateLightboxView() {
   const img = document.getElementById("lightboxImg");
+  const video = document.getElementById("lightboxVideo");
   const counter = document.getElementById("lightboxCounter");
   const dlBtn = document.getElementById("lightboxDownloadBtn");
+  const dlLabel = document.getElementById("lightboxDownloadLabel");
+  const videoDlBtn = document.getElementById("lightboxVideoDownloadBtn");
+  const liveToggle = document.getElementById("lightboxLiveToggle");
+  const liveLabel = document.getElementById("lightboxLiveLabel");
   const prevBtn = document.getElementById("lightboxPrevBtn");
   const nextBtn = document.getElementById("lightboxNextBtn");
 
-  const currentUrl = lightboxState.items[lightboxState.index];
+  const { platform } = lightboxState;
+  const item = lightboxState.items[lightboxState.index];
+  if (!item) return;
+  const isLive = Boolean(item.video);
+  // Video-only pairs always play; pairs with a still image follow the LIVE toggle
+  const playLive = isLive && (lightboxState.liveOn || !item.image);
+
   if (img) {
-    img.src = buildProxyUrl(currentUrl, { platform: lightboxState.platform, mediaType: "image" });
+    if (item.image) {
+      img.src = buildProxyUrl(item.image, { platform, mediaType: "image" });
+    } else {
+      img.removeAttribute("src");
+    }
+    img.hidden = playLive || !item.image;
   }
+
+  if (video) {
+    if (playLive) {
+      if (video.dataset.src !== item.video) {
+        video.dataset.src = item.video;
+        video.src = buildProxyUrl(item.video, { platform, mediaType: "video" });
+      }
+      if (item.image) {
+        video.poster = buildProxyUrl(item.image, { platform, mediaType: "image" });
+      } else {
+        video.removeAttribute("poster");
+      }
+      video.hidden = false;
+      video.muted = false;
+      // Opened by a user click, so audible autoplay is usually allowed; fall back to muted if blocked
+      video.play().catch(() => {
+        video.muted = true;
+        video.play().catch(() => {});
+      });
+    } else {
+      video.hidden = true;
+      stopLightboxVideo();
+    }
+  }
+
   if (counter) {
     counter.textContent = `${lightboxState.index + 1} / ${lightboxState.items.length}`;
   }
   if (dlBtn) {
-    dlBtn.href = buildProxyUrl(currentUrl, {
-      platform: lightboxState.platform,
-      mediaType: "image",
-      download: true,
-    });
+    dlBtn.hidden = !item.image;
+    if (item.image) {
+      dlBtn.href = buildProxyUrl(item.image, { platform, mediaType: "image", download: true });
+    }
+    // For Live Photos the video download is the primary action
+    dlBtn.classList.toggle("btn-primary", !isLive);
+    dlBtn.classList.toggle("btn-ghost-light", isLive);
+  }
+  if (dlLabel) {
+    dlLabel.textContent = isLive ? "下载静态图" : "下载无水印原图";
+  }
+  if (dlBtn) {
+    // Keeps an accessible name when the text label is hidden on narrow screens
+    dlBtn.title = isLive ? "下载静态图" : "下载无水印原图";
+    dlBtn.setAttribute("aria-label", dlBtn.title);
+  }
+  if (videoDlBtn) {
+    videoDlBtn.hidden = !isLive;
+    if (isLive) {
+      videoDlBtn.href = buildProxyUrl(item.video, { platform, mediaType: "video", download: true });
+    }
+  }
+  if (liveToggle) {
+    liveToggle.hidden = !(isLive && item.image);
+    liveToggle.classList.toggle("is-on", playLive);
+    liveToggle.setAttribute("aria-pressed", String(playLive));
+  }
+  if (liveLabel) {
+    liveLabel.textContent = playLive ? "LIVE 播放中" : "静态图 · 点击播放 LIVE";
   }
   const multi = lightboxState.items.length > 1;
   if (prevBtn) prevBtn.hidden = !multi;
@@ -136,7 +236,8 @@ function parseBilingualLyrics(lrcText, tlyricText) {
   return merged;
 }
 
-function triggerStaggeredDownloads(urls) {
+/** Triggers browser downloads for same-origin proxy hrefs one by one to avoid being collapsed by the browser. */
+export function triggerStaggeredDownloads(urls, intervalMs = 280) {
   urls.forEach((href, idx) => {
     setTimeout(() => {
       const a = document.createElement("a");
@@ -146,7 +247,7 @@ function triggerStaggeredDownloads(urls) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-    }, idx * 280);
+    }, idx * intervalMs);
   });
 }
 
@@ -853,7 +954,7 @@ function buildLivePhotoSection(liveList, platform) {
   toolbar.className = "gallery-toolbar";
 
   const title = document.createElement("strong");
-  title.textContent = `实况 Live Photo（共 ${validItems.length} 组 · 悬停或点击 LIVE 徽章播放动态实况）`;
+  title.textContent = `实况 Live Photo（共 ${validItems.length} 组 · 悬停预览动态实况，点击放大播放）`;
 
   const actions = document.createElement("div");
   actions.className = "download-actions-row";
@@ -882,7 +983,8 @@ function buildLivePhotoSection(liveList, platform) {
   const grid = document.createElement("div");
   grid.className = "gallery-grid";
 
-  const allCoverImages = validItems.map((it) => it.image).filter(isSafeHttpUrl);
+  // Lightbox receives full image+video pairs so the enlarged view plays the Live Photo
+  const lightboxItems = validItems.map((it) => ({ image: it.image, video: it.video }));
 
   validItems.forEach((pair, idx) => {
     const cardEl = document.createElement("div");
@@ -890,6 +992,7 @@ function buildLivePhotoSection(liveList, platform) {
 
     const thumbWrap = document.createElement("div");
     thumbWrap.className = "gallery-thumb-wrap";
+    thumbWrap.title = "点击放大播放实况";
 
     const liveBadge = document.createElement("button");
     liveBadge.type = "button";
@@ -905,10 +1008,10 @@ function buildLivePhotoSection(liveList, platform) {
       img.loading = "lazy";
       img.alt = `实况封面 #${idx + 1}`;
       img.src = buildProxyUrl(pair.image, { platform, mediaType: "image" });
-      img.addEventListener("click", () => openLightbox(allCoverImages, idx, platform));
       thumbWrap.appendChild(img);
     }
 
+    let stopLive = () => {};
     let vidEl = null;
     if (isSafeHttpUrl(pair.video)) {
       vidEl = document.createElement("video");
@@ -930,7 +1033,7 @@ function buildLivePhotoSection(liveList, platform) {
         });
       };
 
-      const stopLive = () => {
+      stopLive = () => {
         cardEl.classList.remove("is-playing-live");
         vidEl.pause();
       };
@@ -948,6 +1051,11 @@ function buildLivePhotoSection(liveList, platform) {
     }
 
     thumbWrap.append(liveBadge, idxBadge);
+    thumbWrap.addEventListener("click", () => {
+      // Stop the hover preview so its audio does not overlap the lightbox playback
+      stopLive();
+      openLightbox(lightboxItems, idx, platform);
+    });
 
     const foot = document.createElement("div");
     foot.className = "gallery-item-actions";
@@ -1149,7 +1257,9 @@ function buildCommentsSection(extra, platform, options) {
           img.alt = "评论配图";
           img.src = buildProxyUrl(imgUrl, { platform, mediaType: "image" });
           img.style.cursor = "zoom-in";
-          img.addEventListener("click", () => openLightbox([imgUrl], 0, platform));
+          img.addEventListener("click", () =>
+            openLightbox([{ image: imgUrl, video: isSafeHttpUrl(vidUrl) ? vidUrl : "" }], 0, platform)
+          );
           box.appendChild(img);
         }
 

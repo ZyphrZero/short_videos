@@ -8,9 +8,11 @@ import {
   getPlatformLabel,
   showToast,
 } from "./platforms.js";
-import { renderMediaResultCard } from "./media-renderer.js";
+import { renderMediaResultCard, triggerStaggeredDownloads } from "./media-renderer.js";
 
 const BATCH_CHUNK_SIZE = 10;
+const DOWNLOAD_STAGGER_MS = 280;
+const DOWNLOAD_CONFIRM_THRESHOLD = 40;
 
 function collectDirectUrlsFromMedia(media) {
   if (!media || typeof media !== "object") return [];
@@ -385,6 +387,13 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
   const dyHomeGrid = document.getElementById("dyHomeGrid");
   const dyHomePaginationBar = document.getElementById("dyHomePaginationBar");
   const btnDyHomeLoadMore = document.getElementById("btnDyHomeLoadMore");
+  const dyHomeSelectBar = document.getElementById("dyHomeSelectBar");
+  const dyHomeSelectAll = document.getElementById("dyHomeSelectAll");
+  const dyHomeSelectCount = document.getElementById("dyHomeSelectCount");
+  const btnDyHomeClearSelection = document.getElementById("btnDyHomeClearSelection");
+  const btnDyHomeCopySelected = document.getElementById("btnDyHomeCopySelected");
+  const btnDyHomeDownloadSelected = document.getElementById("btnDyHomeDownloadSelected");
+  const dyHomeDownloadLabel = document.getElementById("dyHomeDownloadLabel");
 
   let homeState = {
     queryInput: "",
@@ -392,6 +401,8 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
     nextCursor: 0,
     hasMore: false,
     loadedItems: [],
+    selected: new Set(), // indices into loadedItems
+    lastToggledIndex: -1,
   };
 
   async function fetchDouyinHomePage(isLoadMore = false) {
@@ -411,10 +422,13 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
         nextCursor: 0,
         hasMore: false,
         loadedItems: [],
+        selected: new Set(),
+        lastToggledIndex: -1,
       };
       dyHomeGrid.replaceChildren();
       dyHomeSummaryBar.hidden = true;
       dyHomePaginationBar.hidden = true;
+      if (dyHomeSelectBar) dyHomeSelectBar.hidden = true;
     }
 
     const reqBody = {
@@ -471,12 +485,14 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       }
 
       for (const work of items) {
-        homeState.loadedItems.push(work);
-        dyHomeGrid.appendChild(renderHomeWorkCard(work));
+        const index = homeState.loadedItems.push(work) - 1;
+        dyHomeGrid.appendChild(renderHomeWorkCard(work, index));
       }
 
       updateHomeSummaryBar();
       dyHomePaginationBar.hidden = !homeState.hasMore;
+      if (dyHomeSelectBar) dyHomeSelectBar.hidden = homeState.loadedItems.length === 0;
+      syncHomeSelectionUI();
     } catch (err) {
       showToast(err.message || "抖音主页请求失败", "error");
     } finally {
@@ -560,9 +576,10 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
     dyHomeSummaryBar.append(left, right);
   }
 
-  function renderHomeWorkCard(work) {
+  function renderHomeWorkCard(work, index) {
     const card = document.createElement("article");
     card.className = "work-card";
+    card.dataset.index = String(index);
 
     const coverWrap = document.createElement("div");
     coverWrap.className = "work-card-cover";
@@ -586,6 +603,22 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       typeTag.textContent = `视频${work.quality ? ` · ${work.quality}` : ""}`;
     }
     coverWrap.appendChild(typeTag);
+
+    // Multi-select checkbox (does not open the detail modal)
+    const selectLabel = document.createElement("label");
+    selectLabel.className = "work-select";
+    selectLabel.title = "选择此作品（按住 Shift 可连选）";
+    const selectCb = document.createElement("input");
+    selectCb.type = "checkbox";
+    selectCb.checked = homeState.selected.has(index);
+    selectCb.setAttribute("aria-label", `选择作品：${work.title || work.desc || index + 1}`);
+    selectLabel.appendChild(selectCb);
+    selectLabel.addEventListener("click", (e) => e.stopPropagation());
+    selectCb.addEventListener("click", (e) => {
+      toggleHomeSelection(index, selectCb.checked, e.shiftKey);
+    });
+    coverWrap.appendChild(selectLabel);
+    card.classList.toggle("is-selected", selectCb.checked);
 
     const body = document.createElement("div");
     body.className = "work-card-body";
@@ -619,6 +652,139 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
 
     return card;
   }
+
+  // ---------- Douyin home multi-select & bulk download ----------
+  function toggleHomeSelection(index, checked, rangeMode = false) {
+    const last = homeState.lastToggledIndex;
+    if (rangeMode && last >= 0 && last !== index) {
+      const [from, to] = last < index ? [last, index] : [index, last];
+      for (let i = from; i <= to; i++) {
+        if (checked) homeState.selected.add(i);
+        else homeState.selected.delete(i);
+      }
+    } else if (checked) {
+      homeState.selected.add(index);
+    } else {
+      homeState.selected.delete(index);
+    }
+    homeState.lastToggledIndex = index;
+    syncHomeSelectionUI();
+  }
+
+  function getSelectedHomeWorks() {
+    return [...homeState.selected]
+      .sort((a, b) => a - b)
+      .map((i) => homeState.loadedItems[i])
+      .filter(Boolean);
+  }
+
+  // Same-origin proxy download hrefs for every media file of a work: video, gallery images, live photo pairs.
+  function collectWorkDownloadHrefs(work) {
+    const hrefs = [];
+    const add = (url, mediaType) => {
+      if (isSafeHttpUrl(url)) {
+        hrefs.push(buildProxyUrl(url, { platform: "douyin", mediaType, download: true }));
+      }
+    };
+    add(work?.url, "video");
+    if (Array.isArray(work?.images)) {
+      for (const img of work.images) add(img, "image");
+    }
+    if (Array.isArray(work?.live_photo)) {
+      for (const lp of work.live_photo) {
+        add(lp?.image, "image");
+        add(lp?.video, "video");
+      }
+    }
+    return hrefs;
+  }
+
+  function collectSelectedDownloadHrefs() {
+    const works = getSelectedHomeWorks();
+    return { works, hrefs: [...new Set(works.flatMap(collectWorkDownloadHrefs))] };
+  }
+
+  function syncHomeSelectionUI() {
+    const total = homeState.loadedItems.length;
+    const count = homeState.selected.size;
+
+    dyHomeGrid.querySelectorAll(".work-card[data-index]").forEach((card) => {
+      const on = homeState.selected.has(Number(card.dataset.index));
+      card.classList.toggle("is-selected", on);
+      const cb = card.querySelector(".work-select input");
+      if (cb) cb.checked = on;
+    });
+    dyHomeGrid.classList.toggle("has-selection", count > 0);
+
+    if (dyHomeSelectAll) {
+      dyHomeSelectAll.checked = total > 0 && count === total;
+      dyHomeSelectAll.indeterminate = count > 0 && count < total;
+    }
+    if (dyHomeSelectCount) {
+      dyHomeSelectCount.textContent = `已选 ${count} / ${total} 个作品`;
+    }
+    const { hrefs } = collectSelectedDownloadHrefs();
+    if (dyHomeDownloadLabel) {
+      dyHomeDownloadLabel.textContent = count > 0 ? `下载所选（${hrefs.length} 个文件）` : "下载所选";
+    }
+    if (btnDyHomeDownloadSelected) btnDyHomeDownloadSelected.disabled = count === 0;
+    if (btnDyHomeCopySelected) btnDyHomeCopySelected.disabled = count === 0;
+    if (btnDyHomeClearSelection) btnDyHomeClearSelection.hidden = count === 0;
+    dyHomeSelectBar?.classList.toggle("is-active", count > 0);
+  }
+
+  dyHomeSelectAll?.addEventListener("change", () => {
+    homeState.selected = dyHomeSelectAll.checked
+      ? new Set(homeState.loadedItems.map((_, i) => i))
+      : new Set();
+    homeState.lastToggledIndex = -1;
+    syncHomeSelectionUI();
+  });
+
+  btnDyHomeClearSelection?.addEventListener("click", () => {
+    homeState.selected = new Set();
+    homeState.lastToggledIndex = -1;
+    syncHomeSelectionUI();
+  });
+
+  btnDyHomeCopySelected?.addEventListener("click", async () => {
+    const urls = [...new Set(getSelectedHomeWorks().flatMap(collectDirectUrlsFromMedia))];
+    if (!urls.length) {
+      showToast("所选作品没有可复制的媒体直链", "info");
+      return;
+    }
+    const ok = await copyTextToClipboard(urls.join("\n"));
+    showToast(ok ? `已复制所选作品 ${urls.length} 条媒体直链` : "复制失败", ok ? "success" : "error");
+  });
+
+  btnDyHomeDownloadSelected?.addEventListener("click", () => {
+    const { works, hrefs } = collectSelectedDownloadHrefs();
+    if (!works.length) {
+      showToast("请先勾选需要下载的作品", "info");
+      return;
+    }
+    if (!hrefs.length) {
+      showToast("所选作品没有可下载的媒体文件", "info");
+      return;
+    }
+    const etaSec = Math.ceil((hrefs.length * DOWNLOAD_STAGGER_MS) / 1000);
+    if (
+      hrefs.length > DOWNLOAD_CONFIRM_THRESHOLD &&
+      !window.confirm(`即将依次下载 ${works.length} 个作品共 ${hrefs.length} 个文件（约 ${etaSec} 秒内触发完毕），确定继续？`)
+    ) {
+      return;
+    }
+    triggerStaggeredDownloads(hrefs, DOWNLOAD_STAGGER_MS);
+    showToast(
+      `已开始下载 ${works.length} 个作品共 ${hrefs.length} 个文件；如浏览器询问“下载多个文件”，请选择允许`,
+      "success"
+    );
+    // Prevent re-triggering the same queue while it is still being dispatched
+    btnDyHomeDownloadSelected.disabled = true;
+    setTimeout(() => {
+      btnDyHomeDownloadSelected.disabled = homeState.selected.size === 0;
+    }, hrefs.length * DOWNLOAD_STAGGER_MS + 400);
+  });
 
   btnDyHomeSelf?.addEventListener("click", () => {
     if (dyHomeInput) dyHomeInput.value = "self";

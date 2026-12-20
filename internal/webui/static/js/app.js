@@ -55,16 +55,34 @@ document.addEventListener("DOMContentLoaded", () => {
 
   let authCtrl = null;
 
-  function switchTab(tabName) {
+  let currentTab = "single";
+
+  function switchTab(tabName, { updateUrl = true } = {}) {
     if (!panels[tabName]) return;
+    const changed = tabName !== currentTab;
+    currentTab = tabName;
     for (const btn of tabButtons) {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
+      // Keep the active item visible in the horizontally scrolling mobile nav
+      if (active && changed) btn.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     for (const [key, panel] of Object.entries(panels)) {
       if (panel) panel.hidden = key !== tabName;
       if (panel) panel.classList.toggle("is-active", key === tabName);
+    }
+    if (changed) window.scrollTo({ top: 0 });
+    // Reflect the active module in `?tab=` so reloads / shared links reopen the same view
+    if (updateUrl) {
+      try {
+        const url = new URL(window.location.href);
+        if (tabName === "single") url.searchParams.delete("tab");
+        else url.searchParams.set("tab", tabName);
+        window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+      } catch {
+        // ignore
+      }
     }
     if (tabName === "auth" && authCtrl) {
       authCtrl.refreshAllSessions();
@@ -96,6 +114,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      // The lightbox sits above the detail modal and handles its own Escape; close only the top layer
+      const lightbox = document.getElementById("lightboxModal");
+      if (lightbox && !lightbox.hidden) return;
       if (detailModal && !detailModal.hidden) detailModal.hidden = true;
       if (credentialsModal && !credentialsModal.hidden) credentialsModal.hidden = true;
     }
@@ -106,11 +127,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const inputPlatformCookie = document.getElementById("inputPlatformCookie");
   const inputRednoteCookie = document.getElementById("inputRednoteCookie");
   const inputTokenSupplement = document.getElementById("inputTokenSupplement");
-  const credBtnLabel = document.getElementById("credBtnLabel");
+  const credStatusBadge = document.getElementById("credStatusBadge");
 
   function syncCredButtonBadge() {
-    if (!credBtnLabel) return;
-    credBtnLabel.textContent = hasConfiguredCredentials() ? "密钥与凭证 (已配置)" : "密钥与凭证";
+    if (credStatusBadge) credStatusBadge.hidden = !hasConfiguredCredentials();
   }
 
   function openCredentialsModal() {
@@ -570,7 +590,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Deep link: `/ui?tab=batch|douyinhome|auth` opens the matching module directly
+  const initialTab = new URLSearchParams(window.location.search).get("tab");
+  if (initialTab && initialTab !== "single" && panels[initialTab]) {
+    switchTab(initialTab, { updateUrl: false });
+  }
+
   // Initial probe
   bootstrapServerMetadata();
-  authCtrl.refreshAllSessions();
+  if (initialTab !== "auth") authCtrl.refreshAllSessions();
 });
