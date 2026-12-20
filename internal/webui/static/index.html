@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ShortVideos Studio · 多平台无水印媒体解析工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />
+  <link rel="stylesheet" href="/ui/css/styles.css" />
+</head>
+<body>
+  <!-- SVG Sprite Definitions -->
+  <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true">
+    <symbol id="i-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>
+      <path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>
+    </symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/>
+      <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/>
+      <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>
+    </symbol>
+    <symbol id="i-user-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="7" height="7" x="3" y="3" rx="1.5"/>
+      <rect width="7" height="7" x="14" y="3" rx="1.5"/>
+      <rect width="7" height="7" x="14" y="14" rx="1.5"/>
+      <rect width="7" height="7" x="3" y="14" rx="1.5"/>
+    </symbol>
+    <symbol id="i-qrcode" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="5" height="5" x="3" y="3" rx="1"/>
+      <rect width="5" height="5" x="16" y="3" rx="1"/>
+      <rect width="5" height="5" x="3" y="16" rx="1"/>
+      <path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/>
+    </symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7.5" cy="15.5" r="5.5"/>
+      <path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+    </symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/>
+      <line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/>
+      <line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/>
+      <line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>
+    </symbol>
+    <symbol id="i-code" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>
+    </symbol>
+    <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+      <polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>
+    </symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>
+      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
+    </symbol>
+    <symbol id="i-clipboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="8" height="4" x="8" y="2" rx="1" ry="1"/>
+      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M8 5.14v14l11-7-11-7z"/>
+    </symbol>
+    <symbol id="i-music" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+    </symbol>
+    <symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>
+    </symbol>
+    <symbol id="i-live" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7" stroke-dasharray="3 3"/><circle cx="12" cy="12" r="10"/>
+    </symbol>
+    <symbol id="i-message" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="20 6 9 17 4 12"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>
+    </symbol>
+    <symbol id="i-external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+    </symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m15 18-6-6 6-6"/>
+    </symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m9 18 6-6-6-6"/>
+    </symbol>
+    <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>
+    </symbol>
+  </svg>
+
+  <!-- Ambient Background Accents -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- Top Navigation Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/ui/favicon.svg" alt="" class="brand-logo" width="34" height="34" />
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <span class="brand-name">ShortVideos</span>
+            <span class="brand-tag">v3.0 Go</span>
+          </div>
+          <span class="brand-sub">13 平台无水印视频 · 原图 · 实况 · AI · 音乐解析</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="功能模块导航">
+        <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" data-tab="single">
+          <svg class="icon"><use href="#i-sparkles"></use></svg>
+          <span>单作品解析</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="batch">
+          <svg class="icon"><use href="#i-layers"></use></svg>
+          <span>批量混排</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="douyinhome">
+          <svg class="icon"><use href="#i-user-grid"></use></svg>
+          <span>抖音主页</span>
+        </button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="auth">
+          <svg class="icon"><use href="#i-qrcode"></use></svg>
+          <span>扫码会话</span>
+          <span id="navAuthDot" class="status-dot" hidden title="已有生效登录会话"></span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div id="healthPill" class="health-pill" title="后端健康状态与已注册平台数量">
+          <span class="health-dot"></span>
+          <span id="healthText">连接中...</span>
+        </div>
+
+        <button type="button" id="btnOpenCredentials" class="btn btn-ghost btn-sm" title="配置 API Key 访问密钥与可选平台请求凭证">
+          <svg class="icon"><use href="#i-key"></use></svg>
+          <span id="credBtnLabel">密钥与凭证</span>
+        </button>
+
+        <a href="/openapi.yaml" target="_blank" rel="noopener" class="btn btn-ghost btn-sm hide-sm" title="查看 OpenAPI 3.0.3 接口规范">
+          <svg class="icon"><use href="#i-code"></use></svg>
+          <span>OpenAPI</span>
+        </a>
+
+        <button type="button" id="btnToggleTheme" class="btn btn-icon btn-ghost" aria-label="切换深浅色主题" title="切换深色 / 浅色主题">
+          <svg class="icon" id="themeIcon"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- Global Auth Required Banner (shown automatically if API_KEY is enabled on server and not yet entered) -->
+    <div id="authAlertBanner" class="alert-banner alert-warn" hidden>
+      <div class="alert-banner-content">
+        <svg class="icon"><use href="#i-key"></use></svg>
+        <div>
+          <strong>当前服务端已启用 API Key 访问鉴权</strong>
+          <p>点击右侧按钮输入访问密钥（仅保存在当前浏览器标签页会话中，关闭即自动销毁）。</p>
+        </div>
+      </div>
+      <button type="button" id="btnBannerEnterKey" class="btn btn-primary btn-sm">输入 API Key</button>
+    </div>
+
+    <!-- ==================== TAB 1: SINGLE PARSE ==================== -->
+    <section id="panel-single" class="tab-panel is-active" role="tabpanel">
+      <div class="card composer-card">
+        <div class="composer-header">
+          <div>
+            <h1 class="section-title">智能去水印解析</h1>
+            <p class="section-desc">粘贴任意受支持平台的分享口令文案、短链、网页链接或作品 ID（快捷键 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>）</p>
+          </div>
+          <div class="platform-selector-wrap">
+            <label for="singlePlatformSelect" class="sr-only">目标平台路由</label>
+            <select id="singlePlatformSelect" class="select-input">
+              <option value="auto">✨ 自动识别平台 (/api/v1/parse)</option>
+              <option value="douyin">抖音 (douyin)</option>
+              <option value="xiaohongshu">小红书 / RedNote (xiaohongshu)</option>
+              <option value="bilibili">哔哩哔哩 (bilibili)</option>
+              <option value="kuaishou">快手 (kuaishou)</option>
+              <option value="weibo">微博 (weibo)</option>
+              <option value="doubao">豆包 AI (doubao)</option>
+              <option value="jimeng">即梦 AI (jimeng)</option>
+              <option value="netease">网易云音乐 (netease)</option>
+              <option value="toutiao">今日头条 (toutiao)</option>
+              <option value="pipixia">皮皮虾 (pipixia)</option>
+              <option value="pipigx">皮皮搞笑 (pipigx)</option>
+              <option value="zuiyou">最右 (zuiyou)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="input-stage">
+          <textarea
+            id="singleInput"
+            class="share-textarea"
+            rows="3"
+            spellcheck="false"
+            placeholder="在此粘贴分享文案或链接，例如：&#10;• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链&#10;• B站链接或 BV 号（支持分P） · 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID"
+          ></textarea>
+          <div class="input-toolbar">
+            <div class="input-toolbar-left">
+              <button type="button" id="btnPasteSingle" class="btn btn-subtle btn-xs">
+                <svg class="icon"><use href="#i-clipboard"></use></svg>
+                <span>粘贴剪贴板</span>
+              </button>
+              <button type="button" id="btnClearSingle" class="btn btn-subtle btn-xs">
+                <svg class="icon"><use href="#i-trash"></use></svg>
+                <span>清空</span>
+              </button>
+              <button type="button" id="btnToggleAdvanced" class="btn btn-subtle btn-xs" aria-expanded="false">
+                <svg class="icon"><use href="#i-sliders"></use></svg>
+                <span>高级参数 &amp; 评论提取</span>
+                <span id="advActiveBadge" class="mini-badge" hidden>已启用</span>
+              </button>
+            </div>
+            <div class="input-toolbar-right">
+              <span id="detectedPlatformHint" class="detected-pill" hidden></span>
+              <button type="button" id="btnSubmitSingle" class="btn btn-primary btn-lg">
+                <svg class="icon"><use href="#i-sparkles"></use></svg>
+                <span>立即解析</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible Advanced Options Drawer -->
+        <div id="advancedOptionsPanel" class="advanced-panel" hidden>
+          <div class="adv-grid">
+            <div class="form-field">
+              <label for="optIncludeComments">评论与评论区图片/实况提取</label>
+              <div class="switch-row">
+                <input type="checkbox" id="optIncludeComments" />
+                <span>开启 <code>include_comments=1</code>（支持抖音 &amp; 小红书）</span>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label for="optCommentPages">评论最大翻页数 (<code>comment_max_pages</code>)</label>
+              <input type="number" id="optCommentPages" class="text-input" min="1" max="60" placeholder="默认自动（可填 1~60）" />
+            </div>
+
+            <div class="form-field">
+              <label for="optNeteaseLevel">网易云音质档位 (<code>level</code>)</label>
+              <select id="optNeteaseLevel" class="select-input">
+                <option value="">默认 (exhigh 极高音质)</option>
+                <option value="standard">standard · 标准音质</option>
+                <option value="exhigh">exhigh · 极高音质</option>
+                <option value="lossless">lossless · 无损音质</option>
+                <option value="hires">hires · Hi-Res 音质</option>
+                <option value="sky">sky · 沉浸环绕声</option>
+                <option value="jyeffect">jyeffect · 高清环绕声</option>
+                <option value="jymaster">jymaster · 超清母带</option>
+              </select>
+            </div>
+
+            <div class="form-field">
+              <label for="optBiliPage">B站分 P / 期望画质</label>
+              <div class="inline-inputs">
+                <input type="number" id="optBiliPage" class="text-input" min="1" placeholder="分P (p=1)" />
+                <select id="optQuality" class="select-input">
+                  <option value="">默认最高无水印画质</option>
+                  <option value="original">original · 原画</option>
+                  <option value="4k">4k / qn=120</option>
+                  <option value="1080p">1080p / qn=80</option>
+                  <option value="720p">720p / qn=64</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label for="optCodec">偏好编码 / 图片格式 / 探测大小</label>
+              <div class="inline-inputs">
+                <select id="optCodec" class="select-input" title="小红书等平台视频编码偏好">
+                  <option value="">编码: 自动</option>
+                  <option value="h264">H.264 (兼容性佳)</option>
+                  <option value="h265">H.265 / HEVC</option>
+                </select>
+                <select id="optImageFormat" class="select-input" title="小红书图片格式偏好">
+                  <option value="">图格式: 自动</option>
+                  <option value="png">PNG</option>
+                  <option value="webp">WebP</option>
+                  <option value="jpg">JPG</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label for="optDoubaoMode">豆包模式 / 额外开关</label>
+              <div class="inline-inputs">
+                <select id="optDoubaoMode" class="select-input">
+                  <option value="">豆包 mode: 自动</option>
+                  <option value="video">video (单视频)</option>
+                  <option value="duihua">duihua (对话图文视频)</option>
+                </select>
+                <label class="checkbox-pill" title="探测主视频真实字节大小 (probe_size=1)">
+                  <input type="checkbox" id="optProbeSize" />
+                  <span>探测大小</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <details class="offline-json-details">
+            <summary>离线预提取数据注入（高级：小红书 <code>initial_state</code> / 评论 <code>comments_data</code> JSON）</summary>
+            <div class="offline-json-grid">
+              <div class="form-field">
+                <label for="optInitialState">客户端 <code>window.__INITIAL_STATE__</code> JSON（小红书零笔记页请求离线直解）</label>
+                <textarea id="optInitialState" class="code-textarea" rows="3" placeholder="可选：粘贴 JSON 对象文本"></textarea>
+              </div>
+              <div class="form-field">
+                <label for="optCommentsData">离线评论载荷 <code>comments_data</code> JSON（抖音 / 小红书评论离线合并提取）</label>
+                <textarea id="optCommentsData" class="code-textarea" rows="3" placeholder="可选：粘贴评论 API 原始 JSON"></textarea>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Supported Platforms Ribbon -->
+        <div id="platformChipsBar" class="platform-chips" aria-label="支持平台列表"></div>
+      </div>
+
+      <!-- Recent Session History Bar -->
+      <div id="historyBar" class="history-bar" hidden>
+        <div class="history-bar-title">
+          <svg class="icon"><use href="#i-history"></use></svg>
+          <span>本次会话记录</span>
+        </div>
+        <div id="historyList" class="history-chips"></div>
+        <button type="button" id="btnClearHistory" class="btn btn-ghost btn-xs">清空记录</button>
+      </div>
+
+      <!-- Single Parse Result Container -->
+      <div id="singleResultArea" class="result-stage"></div>
+    </section>
+
+    <!-- ==================== TAB 2: BATCH PARSE ==================== -->
+    <section id="panel-batch" class="tab-panel" role="tabpanel" hidden>
+      <div class="card composer-card">
+        <div class="composer-header">
+          <div>
+            <h1 class="section-title">批量混排链接提取与并发解析</h1>
+            <p class="section-desc">粘贴包含多条分享口令或 URL 的大段聊天记录、收藏清单，支持先预提取去重（最多 50 条）再自动分批并发解析（服务端每批上限 10 条）</p>
+          </div>
+          <div class="batch-stats-badge" id="batchHeaderSummary" hidden></div>
+        </div>
+
+        <textarea
+          id="batchInput"
+          class="share-textarea"
+          rows="5"
+          spellcheck="false"
+          placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、快手、微博、网易云音乐等不同平台链接）..."
+        ></textarea>
+
+        <div class="input-toolbar">
+          <div class="input-toolbar-left">
+            <button type="button" id="btnPasteBatch" class="btn btn-subtle btn-xs">
+              <svg class="icon"><use href="#i-clipboard"></use></svg>
+              <span>粘贴剪贴板</span>
+            </button>
+            <button type="button" id="btnClearBatch" class="btn btn-subtle btn-xs">
+              <svg class="icon"><use href="#i-trash"></use></svg>
+              <span>清空</span>
+            </button>
+            <button type="button" id="btnExtractOnly" class="btn btn-secondary btn-sm">
+              <span>仅提取识别链接</span>
+            </button>
+          </div>
+          <div class="input-toolbar-right">
+            <button type="button" id="btnExportBatchJSON" class="btn btn-ghost btn-sm" hidden>
+              <svg class="icon"><use href="#i-download"></use></svg>
+              <span>导出结果 JSON</span>
+            </button>
+            <button type="button" id="btnCopyBatchLinks" class="btn btn-ghost btn-sm" hidden>
+              <svg class="icon"><use href="#i-copy"></use></svg>
+              <span>复制全部媒体直链</span>
+            </button>
+            <button type="button" id="btnSubmitBatch" class="btn btn-primary btn-lg">
+              <svg class="icon"><use href="#i-layers"></use></svg>
+              <span>开始批量解析</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Progress bar when running multi-chunk batch -->
+        <div id="batchProgressWrap" class="progress-wrap" hidden>
+          <div class="progress-meta">
+            <span id="batchProgressLabel">正在解析...</span>
+            <span id="batchProgressPercent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="batchProgressFill" class="progress-fill"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="batchExtractArea" class="result-stage" hidden></div>
+      <div id="batchResultArea" class="result-stage"></div>
+    </section>
+
+    <!-- ==================== TAB 3: DOUYIN HOME ==================== -->
+    <section id="panel-douyinhome" class="tab-panel" role="tabpanel" hidden>
+      <div class="card composer-card">
+        <div class="composer-header">
+          <div>
+            <h1 class="section-title">抖音作者主页作品分页拉取</h1>
+            <p class="section-desc">支持直接输入<strong>抖音号</strong>（如 <code>123456789</code>）、抖音 App「分享主页」口令/链接或 <code>sec_uid</code>，自动游标分页加载全量无水印视频、图集与实况</p>
+          </div>
+          <div id="dyHomeAuthHint" class="auth-status-chip"></div>
+        </div>
+
+        <div class="home-form-row">
+          <input
+            type="text"
+            id="dyHomeInput"
+            class="text-input home-main-input"
+            spellcheck="false"
+            placeholder="输入抖音号（如 123456789）、粘贴抖音主页分享口令/链接 或 sec_uid"
+          />
+          <div class="home-count-wrap">
+            <label for="dyHomeCount">单页条数</label>
+            <select id="dyHomeCount" class="select-input">
+              <option value="12">12 条 / 页</option>
+              <option value="18" selected>18 条 / 页</option>
+              <option value="30">30 条 / 页</option>
+            </select>
+          </div>
+          <button type="button" id="btnDyHomeSelf" class="btn btn-secondary btn-lg" title="直接拉取当前扫码登录抖音账号自己的主页作品">
+            <span>拉取当前账号主页</span>
+          </button>
+          <button type="button" id="btnSubmitDyHome" class="btn btn-primary btn-lg">
+            <svg class="icon"><use href="#i-user-grid"></use></svg>
+            <span>拉取主页作品</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="dyHomeSummaryBar" class="home-summary-bar" hidden></div>
+      <div id="dyHomeGrid" class="works-grid"></div>
+      <div id="dyHomePaginationBar" class="pagination-bar" hidden>
+        <button type="button" id="btnDyHomeLoadMore" class="btn btn-secondary btn-lg">
+          <span>加载下一页作品</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: WEB QR AUTH ==================== -->
+    <section id="panel-auth" class="tab-panel" role="tabpanel" hidden>
+      <div class="section-intro">
+        <div>
+          <h1 class="section-title">平台 Web 扫码登录与持久化会话管理</h1>
+          <p class="section-desc">基于服务端本地无头浏览器 CDP 协议完成扫码认证。登录态自动以 <code>0600</code> 权限持久化在用户配置目录（绝不暴露原始 Cookie 明文），供<strong>抖音主页批量提取</strong>、<strong>抖音评论与评论实况</strong>及<strong>小红书/RedNote 评论提取</strong>自动复用。</p>
+        </div>
+        <button type="button" id="btnRefreshAllSessions" class="btn btn-secondary btn-sm">
+          <svg class="icon"><use href="#i-refresh"></use></svg>
+          <span>刷新会话状态</span>
+        </button>
+      </div>
+
+      <div class="auth-cards-grid">
+        <!-- Douyin Auth Card -->
+        <article class="card auth-card" data-auth-platform="douyin">
+          <div class="auth-card-head">
+            <div class="auth-platform-brand">
+              <span class="platform-avatar plat-douyin">抖</span>
+              <div>
+                <h2>抖音 Web 会话</h2>
+                <p>适用：抖音主页批量解析 (<code>douyinhome</code>) · 单作品评论与评论图片/实况</p>
+              </div>
+            </div>
+            <span id="dySessionBadge" class="badge badge-neutral">检测中</span>
+          </div>
+
+          <div id="dySessionBody" class="auth-session-info"></div>
+
+          <div id="dyQRStage" class="qr-stage" hidden>
+            <div class="qr-box">
+              <img id="dyQRImg" alt="抖音扫码登录二维码" />
+              <div id="dyQROverlay" class="qr-overlay" hidden></div>
+            </div>
+            <p id="dyQRStatusText" class="qr-status-text">请打开抖音 App 扫描二维码</p>
+          </div>
+
+          <div class="auth-card-actions">
+            <button type="button" id="btnDyCreateQR" class="btn btn-primary">
+              <svg class="icon"><use href="#i-qrcode"></use></svg>
+              <span>获取抖音登录二维码</span>
+            </button>
+            <button type="button" id="btnDyLogout" class="btn btn-danger-ghost" hidden>
+              <span>退出并清除会话</span>
+            </button>
+          </div>
+        </article>
+
+        <!-- Xiaohongshu Auth Card -->
+        <article class="card auth-card" data-auth-platform="xiaohongshu">
+          <div class="auth-card-head">
+            <div class="auth-platform-brand">
+              <span class="platform-avatar plat-xhs">红</span>
+              <div>
+                <h2>小红书 / RedNote Web 会话</h2>
+                <p>适用：小红书与国际版 RedNote 笔记增强解析 · 评论及评论图片/实况提取</p>
+              </div>
+            </div>
+            <span id="xhsSessionBadge" class="badge badge-neutral">检测中</span>
+          </div>
+
+          <div class="xhs-site-row">
+            <label for="xhsAuthSite">扫码目标站点 (<code>site</code>)：</label>
+            <select id="xhsAuthSite" class="select-input select-sm">
+              <option value="auto">auto · 自动选择（优先 xiaohongshu.com，受限时回退 rednote.com）</option>
+              <option value="xiaohongshu">xiaohongshu · 中国大陆主站</option>
+              <option value="rednote">rednote · 国际版域名</option>
+            </select>
+          </div>
+
+          <div id="xhsSessionBody" class="auth-session-info"></div>
+
+          <div id="xhsQRStage" class="qr-stage" hidden>
+            <div class="qr-box">
+              <img id="xhsQRImg" alt="小红书扫码登录二维码" />
+              <div id="xhsQROverlay" class="qr-overlay" hidden></div>
+            </div>
+            <p id="xhsQRStatusText" class="qr-status-text">请打开小红书 App 扫描二维码</p>
+          </div>
+
+          <div class="auth-card-actions">
+            <button type="button" id="btnXhsCreateQR" class="btn btn-primary">
+              <svg class="icon"><use href="#i-qrcode"></use></svg>
+              <span>获取小红书登录二维码</span>
+            </button>
+            <button type="button" id="btnXhsLogout" class="btn btn-danger-ghost" hidden>
+              <span>退出并清除会话</span>
+            </button>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MODAL: CREDENTIALS & API KEY ==================== -->
+  <div id="credentialsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="credModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="credModalTitle">访问密钥与可选请求级凭证</h2>
+          <p class="modal-sub">安全保护：以下内容仅暂存于当前标签页内存 / <code>sessionStorage</code>，绝不写入持久磁盘或外发第三方。</p>
+        </div>
+        <button type="button" class="btn btn-icon btn-ghost" data-close-modal="credentialsModal" aria-label="关闭弹窗">
+          <svg class="icon"><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="inputApiKey">服务端访问密钥 (<code>X-API-Key</code>)</label>
+          <input type="password" id="inputApiKey" class="text-input" autocomplete="off" placeholder="若服务端配置了 API_KEY 环境变量，请在此填入" />
+          <span class="field-help">所有 API 请求自动通过 <code>X-API-Key</code> 请求头携带；同源流式代理播放将自动附加鉴权参数。</span>
+        </div>
+
+        <div class="form-field">
+          <label for="inputPlatformCookie">单次/会话覆盖平台 Cookie (<code>X-Platform-Cookie</code>，可选)</label>
+          <textarea id="inputPlatformCookie" class="code-textarea" rows="2" placeholder="可选：如 B站高码率 SESSDATA、网易云无损 MUSIC_U、豆包或抖音临时 Cookie"></textarea>
+          <span class="field-help">服务端严格执行主域隔离（<code>shareurl.AllowsCredentials</code>），短链域绝不发送此 Cookie。</span>
+        </div>
+
+        <div class="form-field">
+          <label for="inputRednoteCookie">RedNote 国际版独立 Cookie (<code>X-Rednote-Cookie</code>，可选)</label>
+          <input type="password" id="inputRednoteCookie" class="text-input" autocomplete="off" placeholder="可选：仅在解析 rednote.com 笔记时生效" />
+        </div>
+
+        <div class="form-field">
+          <label for="inputTokenSupplement">豆包视频补充令牌 (<code>X-Tt-Token-Supplement</code>，可选)</label>
+          <input type="password" id="inputTokenSupplement" class="text-input" autocomplete="off" placeholder="可选：解析豆包直接视频分享时可二选一提供" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btnClearCredentials" class="btn btn-danger-ghost">清除全部暂存凭证</button>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-ghost" data-close-modal="credentialsModal">取消</button>
+          <button type="button" id="btnSaveCredentials" class="btn btn-primary">保存并生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: WORK DETAIL / JSON VIEWER ==================== -->
+  <div id="detailModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="detailModalTitle">
+    <div class="modal-card modal-xl">
+      <div class="modal-header">
+        <h2 id="detailModalTitle">作品详情预览</h2>
+        <button type="button" class="btn btn-icon btn-ghost" data-close-modal="detailModal" aria-label="关闭详情">
+          <svg class="icon"><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div id="detailModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ==================== LIGHTBOX: HIGH-RES GALLERY VIEWER ==================== -->
+  <div id="lightboxModal" class="lightbox-backdrop" hidden role="dialog" aria-modal="true" aria-label="高清大图预览">
+    <div class="lightbox-topbar">
+      <span id="lightboxCounter" class="lightbox-counter">1 / 1</span>
+      <div class="lightbox-actions">
+        <a id="lightboxDownloadBtn" href="#" class="btn btn-primary btn-sm" download>
+          <svg class="icon"><use href="#i-download"></use></svg>
+          <span>下载无水印原图</span>
+        </a>
+        <button type="button" id="lightboxCloseBtn" class="btn btn-icon btn-ghost-light" aria-label="关闭大图">
+          <svg class="icon"><use href="#i-x"></use></svg>
+        </button>
+      </div>
+    </div>
+    <button type="button" id="lightboxPrevBtn" class="lightbox-nav lightbox-prev" aria-label="上一张">
+      <svg class="icon"><use href="#i-chevron-left"></use></svg>
+    </button>
+    <div class="lightbox-stage">
+      <img id="lightboxImg" alt="原图高清预览" />
+    </div>
+    <button type="button" id="lightboxNextBtn" class="lightbox-nav lightbox-next" aria-label="下一张">
+      <svg class="icon"><use href="#i-chevron-right"></use></svg>
+    </button>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <footer class="app-footer">
+    <p>ShortVideos Go Studio · 统一 JSON 格式 3.0 · 零第三方依赖单二进制架构 · 仅供技术学习交流，解析内容权益归原作者与平台所有</p>
+  </footer>
+
+  <script type="module" src="/ui/js/app.js"></script>
+</body>
+</html>

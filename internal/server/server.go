@@ -25,6 +25,7 @@ import (
 	"github.com/jiuhunwl/short_videos/internal/registry"
 	"github.com/jiuhunwl/short_videos/internal/shareurl"
 	"github.com/jiuhunwl/short_videos/internal/ssrf"
+	"github.com/jiuhunwl/short_videos/internal/webui"
 )
 
 const (
@@ -155,6 +156,10 @@ func (s *Server) buildMux() *http.ServeMux {
 	// Streaming anti-hotlink proxy endpoint
 	mux.Handle("/api/v1/proxy", s.proxy)
 
+	// Embedded Web Studio frontend mounted strictly at canonical `/ui` (+ `/ui/*` static assets)
+	mux.HandleFunc("/ui", s.handleWebUIIndex)
+	mux.HandleFunc("/ui/", s.handleWebUIAsset)
+
 	// Default catch-all returning 3.0-formatted 404 JSON instead of plain text
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -210,6 +215,35 @@ func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(docs.OpenAPIYAML)
+	}
+}
+
+func (s *Server) handleWebUIIndex(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+		return
+	}
+	webui.ServeIndex(w, r)
+}
+
+func (s *Server) handleWebUIAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/ui/")
+	if rel == "" || strings.EqualFold(rel, "index.html") {
+		target := "/ui"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusPermanentRedirect)
+		return
+	}
+	if !webui.ServeStaticAsset(w, r, rel) {
+		writeJSON(w, http.StatusNotFound, contract.Fail(contract.CodeNotFound, "前端静态资源不存在: "+r.URL.Path))
 	}
 }
 
@@ -390,8 +424,8 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			return
 		}
 
-		// 4. Optional X-API-Key authentication (constant-time comparison; OpenAPI spec remains publicly readable)
-		if s.cfg.APIKey != "" && !isPublicOpenAPIPath(r.URL.Path) && !verifyAPIKey(r, s.cfg.APIKey) {
+		// 4. Optional X-API-Key authentication (constant-time comparison; OpenAPI spec and `/ui` static shell remain publicly readable)
+		if s.cfg.APIKey != "" && !isPublicOpenAPIPath(r.URL.Path) && !isPublicWebUIPath(r.URL.Path) && !verifyAPIKey(r, s.cfg.APIKey) {
 			writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeUnauthorized, "访问密钥缺失或无效"))
 			return
 		}
@@ -1160,6 +1194,11 @@ func isAuthPath(p string) bool {
 func isPublicOpenAPIPath(p string) bool {
 	cleaned := path.Clean(p)
 	return cleaned == "/openapi.yaml" || cleaned == "/api/v1/openapi.yaml"
+}
+
+func isPublicWebUIPath(p string) bool {
+	cleaned := path.Clean(p)
+	return cleaned == "/ui" || strings.HasPrefix(cleaned, "/ui/")
 }
 
 func findQueryParamBounds(rawQuery, key string) (keyStart, valStart int) {
