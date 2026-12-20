@@ -37,7 +37,8 @@
 
 - **零外部依赖单二进制**：`go.mod` 零第三方库，支持 `CGO_ENABLED=0` 静态编译，单个可执行文件即可跨 Linux / Windows / macOS 或 `scratch` 容器开箱运行，彻底淘汰 PHP-FPM + Python/Flask（`cryptography` C 扩展）异构运行时。
 - **13 大平台进程内统一聚合与单一域名规则源**：`internal/shareurl` 维护全部 13 个平台的精确主机白名单（无裸关键词子串匹配、排除 `weibocdn.com`/`toutiaocdn.com` 等媒体 CDN），`internal/registry` 在进程内完成分享口令清洗、聚合精确分发与单平台入口前置校验（未知或跨平台域名零出站请求直接返回 `400`），彻底消除原 `api/sv.php` 自回环 HTTP 转发损耗与 `Host` 头 SSRF 面；原生内置 **网易云音乐 `eapi`（MD5 + AES-128-ECB）** 与 **豆包 AI `fplay` + `qAAB`（SHA-512 + AES-128-CBC）** 标准库加解密链路。
-- **抖音原画 + 双 `aid` 真实播放量统计**：免 Cookie 支持抖音视频/图集/实况解析，详情接口按内容类型自适应选择 `aid`（视频优先 `aid=392139` 获取真实 `play_count`，图集/实况自动回退 `aid=6383` 并择优合并统计），通过 `vid` 真实 302 探测无水印 `original` 原画并无损补齐 `mime_type=video_mp4`，输出完整 `extra.statistics`。
+- **抖音原画、双 `aid` 播放量、Web 扫码登录与评论媒体提取**：单作品默认 100% 免 Cookie / 免浏览器解析视频/图集/实况，按内容类型自适应 `aid`（视频优先 `aid=392139` 获取真实 `play_count`，图集/实况自动回退 `aid=6383` 并择优合并统计），通过 `vid` 302 探测无水印 `original` 原画并补齐 `mime_type=video_mp4`；支持 `/api/v1/auth/douyin/*` 纯标准库本地 CDP Web 扫码登录（持久化会话同时供单作品评论与 `douyinhome` 主页解析复用），以及 `include_comments=1` / 离线 `comments_data` 提取评论、二级回复（含 `reply_to_id`）、无水印评论原图（`comment_image`）与评论实况（`comment_live_photo`），统一收敛至 `extra.media_items`、`extra.comments` 与 `extra.comment_status`（含异常态 `error_reason`）。
+- **小红书 / RedNote 增强解析**：原生支持 `xiaohongshu.com`、`rednote.com`（别名 `rednote`）、`xhslink.com`/`xhslink.cn` 及裸域分享文案，`XIAOHONGSHU_COOKIE` 与 `REDNOTE_COOKIE` 按域严格隔离；支持客户端预提取 `initial_state` 离线直解、`/api/v1/auth/xiaohongshu/*` Web 扫码登录，以及 `include_comments=1` / `comments_data` 评论与评论区图片/实况提取。
 - **豆包 AI 原图与无水印原画统一链路**：支持对话分享链接、`share_id` 及直接视频分享链接，自动按前缀路由 `alice` / `snapshot` / `im` / `collection` / `bookmark` 接口，原图按模板评分择优去重，视频严格仅走 `fplay（force_fids=original）+ qAAB 解密 + 二次水印标记硬拦截`，带水印地址绝不下发。
 - **纵深网络、短链与凭据隔离安全**：
   - 全链路强制 **TLS 1.2+ 严格证书校验**（`InsecureSkipVerify: false`）、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限防御大包 OOM 与 Gzip 解压炸弹；启用 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`（禁用隐式 `HTTP_PROXY` 环境变量，防止绕过 SSRF Guard）；
@@ -65,16 +66,16 @@
 
 ## 🌐 支持平台总览
 
-> 除 **抖音主页批量解析（`douyinhome`）** 因上游 feed 接口强校验登录态需提供 Cookie 外，其余 **12 个平台默认均免登录开箱即用**；所有可选凭证一律通过环境变量或请求头按需注入，源码零硬编码。
+> 除 **抖音主页批量解析（`douyinhome`）** 需登录态（支持复用抖音 Web 扫码持久化会话或 `DOUYIN_COOKIE`）及 **豆包直接视频分享**（无内嵌 `fallback_api` 时需二选一提供 `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT`，对话分享免凭证）外，其余平台默认均免登录开箱即用；所有可选凭证一律通过环境变量、请求头或 Web 扫码持久化会话按需注入，源码零硬编码。
 
 | 平台 | 现代 REST 路由 | 100% 兼容旧路径 | 媒体类型与核心能力 | 凭证要求 |
 | --- | --- | --- | --- | :---: |
-| **抖音** | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` | `video` / `image` / `live`：`original` 原画 302 直链、图集原图、实况配对、结构化多码率 `video_backup`、双 `aid` 播放量 `extra.statistics`、SSR 容灾 | 免登录 |
-| **抖音主页** | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` | 主页作品批量分页拉取（去水印最高画质 + 实况识别 + 3.0 标准项 + `pagination`） | 需 `DOUYIN_COOKIE` |
+| **抖音** | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` | `video` / `image` / `live`：`original` 原画 302 直链、图集原图、实况配对、结构化多码率 `video_backup`、双 `aid` 播放量 `extra.statistics`、SSR 容灾；支持 `/api/v1/auth/douyin/*` Web 扫码登录及 `include_comments`/`comments_data` 评论、二级回复与 `extra.media_items` 评论图/评论实况 | 单作品免登录（评论可选扫码会话或 `DOUYIN_COOKIE`） |
+| **抖音主页** | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` | 主页作品批量分页拉取（去水印最高画质 + 实况识别 + 3.0 标准项 + `pagination`） | 需 `DOUYIN_COOKIE` 或抖音 Web 扫码登录会话 |
 | **豆包 AI** | `/api/v1/parse/doubao` | `/api/doubao/api.php`<br>`/api/doubao/video/api.php`<br>`/api/doubao/duihua/duihua.php` | `video` / `image`：对话原图模板评分择优、`fplay` + `qAAB` 解密无水印 `original` 原画、二次水印硬拦截、有界流 `vid` 恢复 | 对话免凭证 / 直接视频分享二选一填 `DOUBAO_COOKIE` 或 `DOUBAO_TOKEN_SUPPLEMENT` |
 | **即梦 AI** | `/api/v1/parse/jimeng` | `/api/jimengai/index.php` | `video` / `image`：AI 生成无水印视频直链、多档备选流与 AI 图集原图 | 免登录（可选 `JIMENG_COOKIE`） |
 | **快手** | `/api/v1/parse/kuaishou` | `/api/kuaishou/ksjx.php` | `video` / `image`：重定向链会话自动衔接、词法级状态提取、无水印视频与原图图集 | 免登录（可选 `KUAISHOU_COOKIE`） |
-| **小红书** | `/api/v1/parse/xiaohongshu` | `/api/xiaohongshu/xhsjx.php` | `video` / `image` / `live`：`xsec_token` 保持、无水印 CDN 原图、Live Photo 实况、多编码 `video_backup` | 免登录（可选 `XIAOHONGSHU_COOKIE`） |
+| **小红书 / RedNote** | `/api/v1/parse/xiaohongshu`（别名 `xhs` / `rednote`） | `/api/xiaohongshu/xhsjx.php` | `video` / `image` / `live`：兼容 `xiaohongshu.com` 与 `rednote.com`、`xsec_token` 保持、无水印 CDN 原图、Live Photo 实况、多编码 `video_backup`、客户端 `initial_state` 离线直解；支持 `/api/v1/auth/xiaohongshu/*` Web 扫码登录与 `include_comments`/`comments_data` 评论及评论图/实况（`extra.media_items`） | 免登录（可选扫码会话、`XIAOHONGSHU_COOKIE` 或 `REDNOTE_COOKIE`） |
 | **哔哩哔哩** | `/api/v1/parse/bilibili` | `/api/bilibili/bilibili.php`<br>`/api/bilibili/index.php` | `video`：`b23.tv`/`BV`/`av` 全兼容、免登录 `buvid3` + `finger/spi` 自愈、按需单分 P 取流（支持 `?p=N`）、分集与合集元数据 | 免登录（可选 `BILIBILI_COOKIE` 解锁高码率） |
 | **微博** | `/api/v1/parse/weibo` | `/api/weibo.php`<br>`/api/weibo_v.php` | `video` / `image` / `live`：组件接口 4K～360P 多画质 `video_backup` + 自动新浪 Visitor 访客握手降级 + 移动端图文/实况 | 免登录（可选 `WEIBO_COOKIE`） |
 | **今日头条** | `/api/v1/parse/toutiao` | `/api/toutiao.php` | `video` / `image`：`RENDER_DATA` Base64 多画质无水印直链与微头条多图 | 免登录（可选 `TOUTIAO_COOKIE`） |
@@ -158,44 +159,79 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o d
 | `LISTEN_ADDR`（或 `ADDR`） | `:8080` | 完整 TCP 监听地址（例如 `127.0.0.1:8080` 或 `0.0.0.0:9000`），优先级高于 `PORT` |
 | `PORT` | `8080` | 监听端口号（当 `LISTEN_ADDR` / `ADDR` 未设置时生效） |
 | `API_KEY` | 空（不鉴权） | 设置后开启常量时间访问鉴权；客户端通过 `X-API-Key` 请求头、`Authorization: Bearer <KEY>` 或 `?key=` 传入，失败返回 `code: 401` 与 `data: []` |
-| `PARSE_TIMEOUT_SEC` | `25` | 单次解析请求超时秒数 |
+| `PARSE_TIMEOUT_SEC` | `25` | 单次解析请求超时秒数（在线开启 `include_comments=1` 且配置值位于 `[15, 60)` 时自动扩容至 `60s`） |
+| `AUTH_TIMEOUT_SEC` | `30` | 单次 Web 扫码创建二维码或状态轮询超时秒数 |
 | `PROXY_TIMEOUT_SEC` | `300` | 单次流式媒体代理最大传输秒数 |
-| `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流） |
+| `MAX_PARSE_BODY_BYTES` | `4194304`（4 MiB） | 解析端点 `POST` 请求体字节上限（容纳客户端 `initial_state` 与多页离线 `comments_data` JSON） |
+| `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流；开启时 `/api/v1/auth/*/qrcode/create` 额外施加更严格的 `0.2 RPS / Burst 3` 防滥用限流） |
 | `RATE_LIMIT_BURST` | `60` | 单客户端 IP 突发令牌桶上限（超限返回 `code: 429` 与 `data: []`） |
 | `TRUST_PROXY_HEADERS` | `false` | 部署在受信任反向代理后时设为 `true`，才读取 `X-Forwarded-For` / `X-Real-IP` |
 | `PROXY_WHITELIST_FILE` | 空（允许所有公网 80/443 域名） | 可选代理目标白名单文件路径（例如 `./download_whitelist.txt`） |
-| `PROXY_ALLOWED_SUFFIXES` | 空 | 可选逗号分隔的代理允许域名后缀（例如 `douyinvod.com,weibocdn.com,bilivideo.com,xhscdn.com`） |
+| `PROXY_ALLOWED_SUFFIXES` | 空 | 可选逗号分隔的代理允许域名后缀（例如 `douyinvod.com,douyinpic.com,byteimg.com,ibytedtos.com,zjcdn.com,weibocdn.com,sinaimg.cn,bilivideo.com,xhscdn.com,rednotecdn.com`） |
 | `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | `json` | 结构化日志格式：`json` 或 `text` |
 
 ### 3. 平台凭证环境变量（按需选配）
 
-单次请求也可通过请求头 `X-Platform-Cookie`（或豆包专属 `X-Tt-Token-Supplement`）及参数 `cookie` 临时覆盖；所有业务 Cookie 均受 `internal/shareurl.AllowsCredentials` 严格约束，**短链展开阶段绝不发送业务 Cookie**，仅向经校验的 HTTPS 平台主域附带：
+单次请求也可通过请求头 `X-Platform-Cookie`（或小红书国际版 `X-Rednote-Cookie`、豆包专属 `X-Tt-Token-Supplement`）及参数 `cookie` 临时覆盖；所有业务 Cookie 均受 `internal/shareurl.AllowsCredentials` 严格约束，**短链展开阶段绝不发送业务 Cookie**，仅向经校验的 HTTPS 平台主域附带：
 
 | 环境变量 | 对应平台 | 说明 |
 | --- | --- | --- |
-| `DOUYIN_COOKIE` | `douyinhome` | 抖音主页批量作品解析所需的登录 Cookie（抖音单作品解析免填） |
+| `DOUYIN_COOKIE` | `douyinhome` / `douyin` | 抖音主页批量解析与单作品 `include_comments=1` 评论抓取的备用登录 Cookie（单作品不含评论 100% 免填；优先级：`请求 Cookie > 抖音 Web 扫码持久化会话 > DOUYIN_COOKIE`） |
 | `DOUBAO_COOKIE` | `doubao` | 豆包直接视频分享（无内嵌 `fallback_api` 需调 `get_video_model` 时）登录 Cookie |
 | `DOUBAO_TOKEN_SUPPLEMENT` | `doubao` | 豆包 `x-tt-token-supplement` 凭证（与 `DOUBAO_COOKIE` 二选一；对话分享自带 `fallback_api` 时均无需配置） |
 | `BILIBILI_COOKIE` | `bilibili` | 可选，含 `SESSDATA` 时解锁 B 站 1080P+ 高码率流 |
 | `NETEASE_COOKIE` | `netease` | 可选，含 `MUSIC_U` 时解锁网易云 `lossless` / `hires` / `jymaster` 高音质 |
 | `WEIBO_COOKIE` | `weibo` | 可选，自定义微博 Cookie（不填自动走新浪 Visitor 访客握手获取临时凭证） |
 | `KUAISHOU_COOKIE` | `kuaishou` | 可选，快手备用 Cookie |
-| `XIAOHONGSHU_COOKIE` | `xiaohongshu` | 可选，小红书备用 Cookie |
+| `XIAOHONGSHU_COOKIE` | `xiaohongshu` | 可选，小红书主域（`xiaohongshu.com`）备用 Cookie |
+| `REDNOTE_COOKIE` | `xiaohongshu`（`rednote`） | 可选，RedNote 国际域（`rednote.com`）独立 Cookie（与 `XIAOHONGSHU_COOKIE` 严格隔离，亦可通过 `X-Rednote-Cookie` 请求头传入） |
 | `TOUTIAO_COOKIE` | `toutiao` | 可选，今日头条备用 Cookie |
 | `JIMENG_COOKIE` | `jimeng` | 可选，即梦 AI 备用 Cookie |
+
+### 4. Web 扫码登录与无头浏览器环境变量（抖音 / 小红书）
+
+通过纯 Go 标准库本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge，无需 Node.js 或 Playwright；单作品默认解析不启动浏览器：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DOUYIN_SESSION_DIR` | `<UserConfigDir>/short_videos/douyin` | 抖音 Web 扫码登录会话持久化目录（`0700` 目录 + `0600` 原子写入，供抖音评论与 `douyinhome` 共享复用） |
+| `DOUYIN_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 显式指定抖音扫码登录与评论抓取使用的浏览器可执行文件路径 |
+| `DOUYIN_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server`） | 抖音无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
+| `XHS_SESSION_DIR` | `<UserConfigDir>/short_videos/xiaohongshu` | 小红书 Web 扫码登录会话持久化目录 |
+| `XHS_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 显式指定小红书扫码登录与登录态评论抓取使用的浏览器可执行文件路径 |
+| `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server`） | 小红书无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
 
 ---
 
 ## 📡 快速调用与 3.0 响应示例
 
-### 1. 现代聚合解析（支持整段分享口令，GET / POST JSON / Form / 纯文本）
+### 1. 现代聚合、批量与认证路由（支持整段分享口令，GET / POST JSON / Form / 纯文本）
+
+- 单条聚合与指定平台解析：`GET|POST /api/v1/parse`、`GET|POST /api/v1/parse/{platform}`（兼容 `/api/sv.php` 及所有原 PHP/Python 路径）
+- 批量并发解析与链接提取：`POST /api/v1/parse/batch`（单次解析最多 10 条、`extract_only: true` 最多提取 50 条）
+- 平台 Web 扫码登录与会话管理（支持 `douyin`/`dy`、`xiaohongshu`/`xhs`/`rednote`；未设 `API_KEY` 时自动禁用通配 `CORS: *` 并拦截跨站 `Sec-Fetch-Site: cross-site` 请求）：
+  - `GET|POST /api/v1/auth/{platform}/qrcode/create`（创建扫码会话与二维码，额外受独立防滥用 IP 限流保护）
+  - `GET|HEAD /api/v1/auth/{platform}/qrcode/image`（获取 PNG 二维码图片流）
+  - `GET|POST /api/v1/auth/{platform}/qrcode/status`（轮询扫码状态并完成会话持久化）
+  - `GET|HEAD /api/v1/auth/{platform}/session`（查询脱敏登录态摘要，绝不返回 Cookie 明文）
+  - `POST|DELETE /api/v1/auth/{platform}/logout`（退出登录并清理内存与磁盘会话）
 
 ```bash
-# POST JSON（推荐，天然避免嵌套链接转义）
+# POST JSON（推荐，天然避免嵌套链接转义；开启 include_comments=true 可一并提取评论与评论图/实况）
 curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
   -H "Content-Type: application/json" \
   -d '{"url": "7.79 复制打开抖音，看看【作品】https://v.douyin.com/xxxx/ 快来看！"}'
+
+# 批量解析（或设置 "extract_only": true 仅提取识别链接）
+curl -X POST "http://127.0.0.1:8080/api/v1/parse/batch" \
+  -H "Content-Type: application/json" \
+  -d '{"urls": ["https://v.douyin.com/xxxx/", "https://b23.tv/BV1xx411c7mD"]}'
+
+# 抖音 Web 扫码登录（登录后单作品评论与 douyinhome 主页解析自动复用持久化会话）
+curl -X POST "http://127.0.0.1:8080/api/v1/auth/douyin/qrcode/create"
+curl "http://127.0.0.1:8080/api/v1/auth/douyin/qrcode/status?session_id=dy_qr_xxxx"
+curl "http://127.0.0.1:8080/api/v1/auth/douyin/session"
 
 # 100% 兼容原 PHP 聚合路径
 curl "http://127.0.0.1:8080/api/sv.php?url=https%3A%2F%2Fv.douyin.com%2Fxxxx%2F"
@@ -220,10 +256,10 @@ curl "http://127.0.0.1:8080/api/doubao/api.php?url=https%3A%2F%2Fwww.doubao.com%
   -H "X-Tt-Token-Supplement: <YOUR_TOKEN_SUPPLEMENT>"
 ```
 
-### 3. 403 防盗链流式代理（支持 `Range/206` 与自动 `Referer`）
+### 3. 403 防盗链流式代理（支持 `Range/206`、自动 `Referer` 与 `mediatype` 提示）
 
 ```bash
-# 明文 url + 自动匹配平台 Referer + Range 分段流式拉取（兼容 /api/svproxyurl.php?proxyurl=<base64>）
+# 明文 url + 自动匹配平台 Referer + Range 分段流式拉取（支持 type=auto/rednote/douyin/... 及 mediatype=image/video/audio，兼容 /api/svproxyurl.php?proxyurl=<base64>）
 curl -H "Range: bytes=0-1048575" -o chunk.mp4 \
   "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Fv26-web.douyinvod.com%2Fxxx%2Fvideo.mp4&type=auto"
 
