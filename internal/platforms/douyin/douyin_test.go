@@ -838,3 +838,402 @@ func TestShareURLHardeningZeroOutboundAndExternalRedirectBlock(t *testing.T) {
 		t.Fatalf("expected homepage hint CodeBadRequest, got %v", err)
 	}
 }
+
+func TestParseVideo_ExplicitRequestedQualitySkipsOriginal302AndPreservesBackups(t *testing.T) {
+	const awemeID = "7350000000000000088"
+	const vid = "v0200fg10000cabcde88888"
+
+	parser, _ := newMockParser(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7350000000000000088",
+					"desc": "显式指定720p画质选档测试",
+					"video": {
+						"duration": 12000,
+						"width": 1080,
+						"height": 1920,
+						"play_addr": {
+							"uri": "v0200fg10000cabcde88888",
+							"url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0200fg10000cabcde88888"]
+						},
+						"bit_rate": [
+							{
+								"gear_name": "normal_1080_0",
+								"bit_rate": 2600000,
+								"is_bytevc1": 1,
+								"format": "mp4",
+								"play_addr": {
+									"width": 1080,
+									"height": 1920,
+									"data_size": 8388608,
+									"url_list": ["https://v3-web.douyinvod.com/1080p/video.mp4?sign=1080"]
+								}
+							},
+							{
+								"gear_name": "normal_720_0",
+								"bit_rate": 1350000,
+								"is_h265": 0,
+								"format": "mp4",
+								"play_addr": {
+									"width": 720,
+									"height": 1280,
+									"data_size": 5242880,
+									"url_list": ["https://v3-web.douyinvod.com/720p/video.mp4?sign=720"]
+								}
+							}
+						]
+					}
+				}
+			}`))
+
+		case origHost == "aweme.snssdk.com" && r.URL.Path == "/aweme/v1/play/":
+			t.Fatalf("must skip original 302 probe when explicit Quality=720p is requested (vid=%s)", vid)
+
+		default:
+			t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+		}
+	})
+
+	res, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:     "https://www.douyin.com/video/" + awemeID,
+		Quality: "720p",
+	})
+	if err != nil {
+		t.Fatalf("Parse with Quality=720p failed: %v", err)
+	}
+	if res.Media.Quality != "720p" {
+		t.Errorf("expected selected quality=720p, got %q", res.Media.Quality)
+	}
+	want720URL := "https://v3-web.douyinvod.com/720p/video.mp4?sign=720&mime_type=video_mp4"
+	if res.Media.URL != want720URL {
+		t.Errorf("selected URL = %q, want %q", res.Media.URL, want720URL)
+	}
+	if res.Media.Size != 5242880 || res.Media.SizeLabel != "5.00MB" {
+		t.Errorf("expected 720p size 5242880 / 5.00MB, got %d / %q", res.Media.Size, res.Media.SizeLabel)
+	}
+	if len(res.Media.VideoBackup) != 1 {
+		t.Fatalf("expected 1 remaining stream in video_backup, got %d: %+v", len(res.Media.VideoBackup), res.Media.VideoBackup)
+	}
+	if res.Media.VideoBackup[0].Quality != "1080p" || res.Media.VideoBackup[0].QualityType != contract.QualityType1080P {
+		t.Errorf("expected 1080p stream preserved in video_backup, got %+v", res.Media.VideoBackup[0])
+	}
+	if !strings.Contains(res.Media.VideoBackup[0].URL, "/1080p/video.mp4") {
+		t.Errorf("unexpected backup[0].URL: %q", res.Media.VideoBackup[0].URL)
+	}
+}
+
+func TestDeriveQualityLabel_BitRateFallback(t *testing.T) {
+	cases := []struct {
+		name     string
+		gearName string
+		width    int
+		height   int
+		bitRate  int64
+		want     string
+	}{
+		{"empty_gear_3mbps_to_1080p", "", 0, 0, 3_000_000, "1080p"},
+		{"non_digit_gear_high_bitrate_to_1080p", "normal", 0, 0, 4_200_000, "1080p"},
+		{"single_index_gear_1_5mbps_to_720p", "adapt_lowest_1", 0, 0, 1_500_000, "720p"},
+		{"empty_gear_800kbps_to_540p", "", 0, 0, 800_000, "540p"},
+		{"non_digit_gear_low_bitrate_to_360p", "lowest", 0, 0, 420_000, "360p"},
+		{"zero_bitrate_preserves_gear_name", "normal", 0, 0, 0, "normal"},
+		{"dimensions_take_precedence_over_bitrate", "", 720, 1280, 4_500_000, "720p"},
+		{"gear_digits_540_take_precedence_over_bitrate", "normal_540_0", 0, 0, 4_500_000, "540p"},
+		{"gear_digits_240_skip_bitrate_override", "custom_240p", 0, 0, 4_500_000, "custom_240p"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deriveQualityLabel(tc.gearName, tc.width, tc.height, tc.bitRate); got != tc.want {
+				t.Errorf("deriveQualityLabel(%q, %d, %d, %d) = %q, want %q",
+					tc.gearName, tc.width, tc.height, tc.bitRate, got, tc.want)
+			}
+		})
+	}
+
+	streams := extractVideoStreams(map[string]any{
+		"bit_rate": []any{
+			map[string]any{
+				"gear_name": "normal",
+				"bit_rate":  int64(1_800_000),
+				"play_addr": map[string]any{
+					"url_list": []any{"https://v3-web.douyinvod.com/fallback/stream.mp4"},
+				},
+			},
+		},
+	})
+	if len(streams) != 1 {
+		t.Fatalf("expected 1 extracted stream, got %d", len(streams))
+	}
+	if streams[0].Quality != "720p" || streams[0].QualityType != contract.QualityType720P {
+		t.Errorf("expected bitrate fallback to produce 720p / QualityType720P, got quality=%q type=%d",
+			streams[0].Quality, streams[0].QualityType)
+	}
+}
+
+func TestParserIntegration_QRAuthCookiePriorityAndCommentsWiring(t *testing.T) {
+	// 1. Disabled EnableBrowserAuth returns expected 500 error and non-logged-in session info.
+	disabledParser := New(nil)
+	if _, err := disabledParser.CreateAuthQRCode(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "未启用抖音扫码登录能力") {
+		t.Fatalf("expected disabled CreateAuthQRCode error, got %v", err)
+	}
+	if _, err := disabledParser.GetAuthQRCodeStatus(context.Background(), "dy_qr_1"); err == nil || !strings.Contains(err.Error(), "未启用抖音扫码登录能力") {
+		t.Fatalf("expected disabled GetAuthQRCodeStatus error, got %v", err)
+	}
+	if _, err := disabledParser.GetAuthQRCodeImage("dy_qr_1"); err == nil || !strings.Contains(err.Error(), "未启用抖音扫码登录能力") {
+		t.Fatalf("expected disabled GetAuthQRCodeImage error, got %v", err)
+	}
+	sessAny := disabledParser.GetAuthSession()
+	sessInfo, ok := sessAny.(AuthSessionInfo)
+	if !ok || sessInfo.LoggedIn {
+		t.Fatalf("expected AuthSessionInfo{LoggedIn:false}, got %T %+v", sessAny, sessAny)
+	}
+	if err := disabledParser.LogoutAuthSession(); err != nil {
+		t.Fatalf("disabled LogoutAuthSession failed: %v", err)
+	}
+	if err := disabledParser.Close(); err != nil {
+		t.Fatalf("disabled Close failed: %v", err)
+	}
+
+	// 2. Full Parser Parse + SessionStore + BrowserLauncher + Cookie priority + BrowserNotFound fallback.
+	const awemeID = "7720936093516518507"
+	var detailCalls atomic.Int32
+	var iesFallbackCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get("X-Original-Host")
+		switch {
+		case origHost == "api.amemv.com" && r.URL.Path == "/aweme/v1/aweme/detail/":
+			detailCalls.Add(1)
+			if r.Header.Get("Cookie") != "" {
+				t.Errorf("detail request must remain 100%% cookie-free, got Cookie=%q", r.Header.Get("Cookie"))
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"aweme_detail": {
+					"aweme_id": "7720936093516518507",
+					"desc": "测试实况与评论联合解析",
+					"images": [
+						{
+							"uri": "tos-cn-i-0813/main_0",
+							"width": 1440,
+							"height": 1920,
+							"url_list": ["https://p3-sign.douyinpic.com/main_0.webp"],
+							"video": {
+								"play_addr": {
+									"uri": "v0d00fg10000main0",
+									"url_list": ["https://v3-web.douyinvod.com/main_0.mp4"]
+								}
+							}
+						}
+					]
+				}
+			}`))
+		case origHost == "aweme.snssdk.com" && r.URL.Path == "/aweme/v1/play/":
+			w.Header().Set("Location", "https://v3-default.douyinvod.com/orig/main_0.mp4")
+			w.WriteHeader(http.StatusFound)
+		case origHost == "www.iesdouyin.com" && r.URL.Path == "/web/api/v2/comment/list/":
+			iesFallbackCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"status_code":0,"has_more":false,"comments":[{"cid":"fb_1","text":"无浏览器降级评论","createTime":1797750000,"user":{"uid":"u_fb","nickname":"降级用户"}}]}`))
+		default:
+			t.Fatalf("unexpected request: %s %s (origHost=%s)", r.Method, r.URL.String(), origHost)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("DOUYIN_COOKIE", "sessionid=from_env_cookie")
+	sessDir := t.TempDir()
+
+	var browserLaunches atomic.Int32
+	var lastInjectedCookies []CDPCookie
+	fakeLauncher := func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+		browserLaunches.Add(1)
+		mp := &mockDouyinBrowserPage{currentURL: initialURL}
+		mp.evalHandler = func(_, expr string, awaitPromise bool) (string, error) {
+			if !awaitPromise {
+				return `{"ready":true,"captcha":false}`, nil
+			}
+			mp.mu.Lock()
+			lastInjectedCookies = append([]CDPCookie(nil), mp.setCookies...)
+			mp.mu.Unlock()
+			return `{
+				"loaded": true,
+				"has_more": false,
+				"pages": [{
+					"status_code": 0,
+					"has_more": 0,
+					"comments": [
+						{
+							"cid": "c_img_1",
+							"text": "普通图评论",
+							"create_time": 1797750001,
+							"user": {"uid": "u1", "nickname": "图用户"},
+							"image_list": [{
+								"origin_url": {
+									"uri": "tos-cn-i-p14lwwcsbr/cmt_img_1",
+									"width": 1080,
+									"height": 1440,
+									"url_list": ["https://p11-sign.douyinpic.com/tos-cn-i-p14lwwcsbr/cmt_img_1.jpeg"]
+								}
+							}]
+						},
+						{
+							"cid": "c_live_2",
+							"text": "实况评论",
+							"create_time": 1797750002,
+							"user": {"uid": "u2", "nickname": "实况用户"},
+							"image_list": [{
+								"origin_url": {
+									"uri": "tos-cn-i-p14lwwcsbr/cmt_live_2",
+									"width": 1440,
+									"height": 1920,
+									"url_list": ["https://p11-sign.douyinpic.com/tos-cn-i-p14lwwcsbr/cmt_live_2.jpeg"]
+								},
+								"live_video": {
+									"url_list": ["https://v11-cold1.douyinvod.com/tos-cn-v-66411e/cmt_live_2.mp4"],
+									"duration": 2.5,
+									"definition": "720p",
+									"size": 262144
+								}
+							}]
+						}
+					]
+				}]
+			}`, nil
+		}
+		return mp, nil
+	}
+
+	parser := NewWithOptions(Options{
+		Client:            httpxtest.NewHostRewriteClient(srv),
+		EnableBrowserAuth: true,
+		SessionDir:        sessDir,
+		BrowserLauncher:   fakeLauncher,
+	})
+	defer func() { _ = parser.Close() }()
+
+	// Persist a SessionStore cookie (with HttpOnly & Secure) and verify:
+	// - SessionStore() accessor exposes the shared store
+	// - priority: req.Cookie > SessionStore > DOUYIN_COOKIE
+	// - non-credential short-link / untrusted hosts receive empty Cookie.
+	if parser.SessionStore() == nil || parser.SessionStore() != parser.sessionStore {
+		t.Fatalf("expected parser.SessionStore() to return non-nil shared SessionStore")
+	}
+	if err := parser.sessionStore.Save([]CDPCookie{
+		{Name: "sessionid", Value: "from_store_cookie", Domain: ".douyin.com", Path: "/", HTTPOnly: true, Secure: true},
+	}, &AuthUserSummary{UserID: "u_dy", Nickname: "扫码测试号"}); err != nil {
+		t.Fatalf("sessionStore.Save failed: %v", err)
+	}
+	if got := parser.resolveCookieForURL("https://v.douyin.com/DEzYDgAQbh8/", &registry.ParseRequest{Cookie: "sessionid=from_req"}); got != "" {
+		t.Fatalf("must never allow credentials on short-link host v.douyin.com, got %q", got)
+	}
+	if got := parser.resolveCookieForURL("https://www.douyin.com/video/"+awemeID, &registry.ParseRequest{}); got != "sessionid=from_store_cookie" {
+		t.Fatalf("expected SessionStore cookie over DOUYIN_COOKIE env, got %q", got)
+	}
+	if got := parser.resolveCookieForURL("https://www.douyin.com/video/"+awemeID, &registry.ParseRequest{Cookie: "sessionid=from_req_cookie"}); got != "sessionid=from_req_cookie" {
+		t.Fatalf("expected req.Cookie over SessionStore, got %q", got)
+	}
+
+	// 2a. Invalid comments_data fails fast with 400 before detail network request.
+	beforeDetails := detailCalls.Load()
+	_, badErr := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/note/" + awemeID,
+		Params: map[string]string{"comments_data": "{invalid_json"},
+	})
+	var appErr *contract.AppError
+	if !errors.As(badErr, &appErr) || appErr.Code != contract.CodeBadRequest {
+		t.Fatalf("expected 400 for malformed comments_data, got %v", badErr)
+	}
+	if detailCalls.Load() != beforeDetails {
+		t.Fatalf("expected 0 detail HTTP calls on malformed comments_data")
+	}
+
+	// 2b. Default single-work Parse (no include_comments) does NOT launch browser even when EnableBrowserAuth=true & logged in.
+	fastRes, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL: "https://www.douyin.com/note/" + awemeID,
+	})
+	if err != nil {
+		t.Fatalf("default fast Parse failed: %v", err)
+	}
+	if browserLaunches.Load() != 0 {
+		t.Fatalf("default Parse must remain 100%% browser-free, got %d browser launches", browserLaunches.Load())
+	}
+	if fastRes.Media.Type != contract.MediaTypeLive || len(fastRes.Media.Images) != 1 || len(fastRes.Media.LivePhoto) != 1 {
+		t.Fatalf("unexpected primary live work: %+v", fastRes.Media)
+	}
+
+	// 2c. Online include_comments=1 uses SessionStore cookie via CDP EvalInDouyinPage and preserves top-level MediaData purity.
+	cmtRes, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/note/" + awemeID,
+		Params: map[string]string{"include_comments": "true", "comment_max_pages": "2"},
+	})
+	if err != nil {
+		t.Fatalf("Parse with include_comments=true failed: %v", err)
+	}
+	if browserLaunches.Load() != 1 {
+		t.Fatalf("expected 1 browser launch for include_comments=true, got %d", browserLaunches.Load())
+	}
+	if len(lastInjectedCookies) != 1 || lastInjectedCookies[0].Name != "sessionid" || lastInjectedCookies[0].Value != "from_store_cookie" ||
+		!lastInjectedCookies[0].HTTPOnly || !lastInjectedCookies[0].Secure {
+		t.Fatalf("expected structured SessionStore cookie (preserving HttpOnly & Secure) injected into CDP page, got %+v", lastInjectedCookies)
+	}
+	if cmtRes.Media.Type != contract.MediaTypeLive || len(cmtRes.Media.Images) != 1 || len(cmtRes.Media.LivePhoto) != 1 {
+		t.Fatalf("top-level MediaData polluted by comment media: type=%q images=%d live=%d",
+			cmtRes.Media.Type, len(cmtRes.Media.Images), len(cmtRes.Media.LivePhoto))
+	}
+	st, ok := cmtRes.Media.Extra["comment_status"].(CommentStatus)
+	if !ok || !st.Loaded || st.PictureCount != 2 || st.LivePhotoCount != 1 || st.Source != "web_comment_api" {
+		t.Fatalf("unexpected comment_status: %+v", cmtRes.Media.Extra["comment_status"])
+	}
+
+	// 2d. Missing browser executable triggers ErrBrowserNotFound -> iesdouyin_v2_fallback cleanly.
+	noBrowserParser := NewWithOptions(Options{
+		Client:            httpxtest.NewHostRewriteClient(srv),
+		EnableBrowserAuth: true,
+		SessionDir:        t.TempDir(),
+		BrowserBin:        "/nonexistent/douyin/browser/bin",
+	})
+	fbRes, err := noBrowserParser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/note/" + awemeID,
+		Params: map[string]string{"include_comments": "1"},
+	})
+	if err != nil {
+		t.Fatalf("Parse with missing browser fallback failed: %v", err)
+	}
+	if iesFallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 iesdouyin fallback request, got %d", iesFallbackCalls.Load())
+	}
+	fbStatus, ok := fbRes.Media.Extra["comment_status"].(CommentStatus)
+	if !ok || !fbStatus.Loaded || fbStatus.Source != "iesdouyin_v2_fallback" {
+		t.Fatalf("expected iesdouyin_v2_fallback status, got %+v", fbRes.Media.Extra["comment_status"])
+	}
+
+	// 2e. BrowserLauncher alone (without EnableBrowserAuth or SessionDir) MUST NOT touch host DefaultSessionDir().
+	launcherOnlyParser := NewWithOptions(Options{
+		Client:          httpxtest.NewHostRewriteClient(srv),
+		BrowserLauncher: fakeLauncher,
+	})
+	if launcherOnlyParser.SessionStore() != nil {
+		t.Fatalf("expected SessionStore()==nil when only BrowserLauncher is set without EnableBrowserAuth/SessionDir")
+	}
+
+	// 2f. Explicit req.Cookie overrides SessionStore when running include_comments=1.
+	lastInjectedCookies = nil
+	if _, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.douyin.com/note/" + awemeID,
+		Cookie: "sessionid=explicit_req_override",
+		Params: map[string]string{"include_comments": "1"},
+	}); err != nil {
+		t.Fatalf("Parse with explicit req.Cookie failed: %v", err)
+	}
+	if len(lastInjectedCookies) != 1 || lastInjectedCookies[0].Value != "explicit_req_override" {
+		t.Fatalf("expected explicit req.Cookie override injected into CDP, got %+v", lastInjectedCookies)
+	}
+}

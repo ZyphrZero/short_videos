@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -38,13 +39,15 @@ const (
 )
 
 var (
-	awemeIDPattern    = regexp.MustCompile(`^[1-9][0-9]{14,21}$`)
-	pathWorkIDPattern = regexp.MustCompile(`/(?:video|note|slides)/([1-9][0-9]{14,21})`)
-	renderDataPattern = regexp.MustCompile(`<script[^>]*id=["']RENDER_DATA["'][^>]*>([\s\S]*?)</script>`)
-	routerDataMarker  = "window._ROUTER_DATA"
+	awemeIDPattern          = regexp.MustCompile(`^[1-9][0-9]{14,21}$`)
+	pathWorkIDPattern       = regexp.MustCompile(`/(?:video|note|slides)/([1-9][0-9]{14,21})`)
+	renderDataPattern       = regexp.MustCompile(`<script[^>]*id=["']RENDER_DATA["'][^>]*>([\s\S]*?)</script>`)
+	resolutionDigitsPattern = regexp.MustCompile(`\d{3,4}`)
+	routerDataMarker        = "window._ROUTER_DATA"
 )
 
-// Options configures endpoints and concurrency for the Douyin parser.
+// Options configures endpoints, concurrency, optional Web QR login, local session persistence,
+// and headless browser comment enrichment for the Douyin parser.
 type Options struct {
 	Client               *httpx.Client
 	DetailEndpoint       string
@@ -52,9 +55,15 @@ type Options struct {
 	OriginalPlayEndpoint string
 	SharePageEndpoint    string
 	SkipSizeProbe        bool
+	EnableBrowserAuth    bool
+	SessionDir           string
+	BrowserBin           string
+	BrowserProxy         string // "" / "direct" (default: --no-proxy-server), "system", or explicit proxy URL
+	BrowserLauncher      browserLauncherFunc
 }
 
-// Parser implements registry.Parser for Douyin single-work parsing (video, image, live).
+// Parser implements registry.Parser, io.Closer, and server.QRAuthProvider for Douyin single-work parsing
+// (video, image, live), optional Web QR login, and comment + comment-image / comment-Live-Photo enrichment.
 type Parser struct {
 	client               *httpx.Client
 	detailEndpoint       string
@@ -62,6 +71,12 @@ type Parser struct {
 	originalPlayEndpoint string
 	sharePageEndpoint    string
 	skipSizeProbe        bool
+	enableBrowserAuth    bool
+	browserBin           string
+	browserProxy         string
+	browserLauncher      browserLauncherFunc
+	sessionStore         *SessionStore
+	qrAuth               *qrAuthCoordinator
 }
 
 // New constructs a Douyin Parser using the provided httpx.Client (or httpx.NewDefaultClient when nil).
@@ -69,7 +84,7 @@ func New(client *httpx.Client) *Parser {
 	return NewWithOptions(Options{Client: client})
 }
 
-// NewWithOptions constructs a Douyin Parser with custom endpoints/options (useful for testing).
+// NewWithOptions constructs a Douyin Parser with custom endpoints/options (useful for testing and server wiring).
 func NewWithOptions(opts Options) *Parser {
 	c := opts.Client
 	if c == nil {
@@ -91,6 +106,16 @@ func NewWithOptions(opts Options) *Parser {
 	if shareEP == "" {
 		shareEP = defaultSharePageEndpoint
 	}
+
+	var sessionStore *SessionStore
+	if opts.EnableBrowserAuth || strings.TrimSpace(opts.SessionDir) != "" {
+		sessionStore = newSessionStore(opts.SessionDir)
+	}
+	var qrAuth *qrAuthCoordinator
+	if opts.EnableBrowserAuth {
+		qrAuth = newQRAuthCoordinatorWithLauncher(sessionStore, opts.BrowserBin, opts.BrowserProxy, opts.BrowserLauncher)
+	}
+
 	return &Parser{
 		client:               c,
 		detailEndpoint:       detailEP,
@@ -98,6 +123,124 @@ func NewWithOptions(opts Options) *Parser {
 		originalPlayEndpoint: origEP,
 		sharePageEndpoint:    shareEP,
 		skipSizeProbe:        opts.SkipSizeProbe,
+		enableBrowserAuth:    opts.EnableBrowserAuth,
+		browserBin:           strings.TrimSpace(opts.BrowserBin),
+		browserProxy:         strings.TrimSpace(opts.BrowserProxy),
+		browserLauncher:      opts.BrowserLauncher,
+		sessionStore:         sessionStore,
+		qrAuth:               qrAuth,
+	}
+}
+
+// Close releases any active QR-login headless browser subprocesses.
+func (p *Parser) Close() error {
+	if p != nil && p.qrAuth != nil {
+		return p.qrAuth.Close()
+	}
+	return nil
+}
+
+// SessionStore exposes the shared Douyin Web SessionStore (nil when browser auth / session dir are not enabled)
+// so sibling parsers such as douyinhome can reuse QR-authenticated sessions.
+func (p *Parser) SessionStore() *SessionStore {
+	if p == nil {
+		return nil
+	}
+	return p.sessionStore
+}
+
+// CreateAuthQRCode starts a Douyin Web QR-code login session via local headless Chrome/Edge CDP.
+func (p *Parser) CreateAuthQRCode(ctx context.Context, site string) (any, error) {
+	if p == nil || !p.enableBrowserAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用抖音扫码登录能力")
+	}
+	res, err := p.qrAuth.CreateQRCode(ctx, site)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// GetAuthQRCodeStatus polls the active Douyin QR-code login session and persists credentials upon confirmation.
+func (p *Parser) GetAuthQRCodeStatus(ctx context.Context, sessionID string) (any, error) {
+	if p == nil || !p.enableBrowserAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用抖音扫码登录能力")
+	}
+	res, err := p.qrAuth.GetQRCodeStatus(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// GetAuthQRCodeImage returns raw quiet-zone padded PNG bytes for an active Douyin QR-code login session.
+func (p *Parser) GetAuthQRCodeImage(sessionID string) ([]byte, error) {
+	if p == nil || !p.enableBrowserAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用抖音扫码登录能力")
+	}
+	return p.qrAuth.GetQRCodeImage(sessionID)
+}
+
+// GetAuthSession returns non-sensitive metadata for the current authenticated Douyin Web session.
+func (p *Parser) GetAuthSession() any {
+	if p == nil || p.sessionStore == nil {
+		bin := ""
+		if p != nil {
+			bin = p.browserBin
+		}
+		_, binErr := findBrowserBinary(bin)
+		return AuthSessionInfo{
+			Scopes:           []string{},
+			CookieNames:      []string{},
+			BrowserAvailable: binErr == nil,
+		}
+	}
+	return p.sessionStore.Info(p.browserBin)
+}
+
+// LogoutAuthSession clears active QR browser flows, in-memory Web credentials, and persisted disk session files.
+func (p *Parser) LogoutAuthSession() error {
+	if p == nil {
+		return nil
+	}
+	if p.qrAuth != nil {
+		return p.qrAuth.Logout()
+	}
+	if p.sessionStore != nil {
+		return p.sessionStore.Clear()
+	}
+	return nil
+}
+
+func (p *Parser) resolveCookieForURL(targetURL string, req *registry.ParseRequest) string {
+	var reqCookie string
+	if req != nil {
+		reqCookie = req.Cookie
+	}
+	var store *SessionStore
+	if p != nil {
+		store = p.sessionStore
+	}
+	return ResolveDouyinCookieHeader(targetURL, reqCookie, store, os.Getenv("DOUYIN_COOKIE"))
+}
+
+func (p *Parser) buildCommentBrowserEval(cdpCookies []CDPCookie) CommentBrowserEvalFunc {
+	if p == nil {
+		return nil
+	}
+	if !p.enableBrowserAuth && p.browserLauncher == nil && strings.TrimSpace(p.browserBin) == "" {
+		return nil
+	}
+	return func(evalCtx context.Context, targetURL, cookieHeader, asyncJSExpr string) (string, error) {
+		return EvalInDouyinPage(evalCtx, CDPEvalConfig{
+			BrowserBin:   p.browserBin,
+			BrowserProxy: p.browserProxy,
+			TargetURL:    targetURL,
+			CookieHeader: cookieHeader,
+			Cookies:      cdpCookies,
+			EvalJS:       asyncJSExpr,
+			Launcher:     p.browserLauncher,
+		})
 	}
 }
 
@@ -118,14 +261,27 @@ func (p *Parser) Info() registry.PlatformInfo {
 }
 
 // Parse resolves a Douyin share text, short link, web URL, or aweme_id into a 3.0 MediaData result.
+// Default single-work parsing remains 100% cookie-free and browser-free; optional comment & comment-media
+// extraction activates only when `include_comments` is truthy or `comments_data` is supplied.
 func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
 	if req == nil {
 		return nil, contract.ErrBadRequest("请输入抖音链接")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	awemeID, err := p.resolveAwemeID(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+
+	rawCommentsData := strings.TrimSpace(req.Param("comments_data", ""))
+	if rawCommentsData != "" {
+		cleaned := strings.TrimSpace(strings.TrimPrefix(rawCommentsData, "\ufeff"))
+		if !json.Valid([]byte(cleaned)) {
+			return nil, contract.ErrBadRequest("comments_data 格式不正确，请输入有效的评论 JSON 数据")
+		}
 	}
 
 	detail, err := p.fetchDetailWithFallback(ctx, awemeID)
@@ -138,6 +294,36 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, contract.ErrNotFound("解析失败，未找到有效内容")
 	}
 
+	var cookieHeader string
+	var cdpCookies []CDPCookie
+	var browserEval CommentBrowserEvalFunc
+	if rawCommentsData == "" && cmtParseBoolFlag(req.Param("include_comments", "")) {
+		commentTargetURL := douyinCommentPageURL(awemeID, media)
+		cookieHeader = p.resolveCookieForURL(commentTargetURL, req)
+		if shareurl.AllowsCredentials("douyin", commentTargetURL) &&
+			parseDouyinSafeCookies(req.Cookie).format() == "" &&
+			p.sessionStore != nil {
+			cdpCookies = p.sessionStore.CDPCookiesForURL(commentTargetURL)
+		}
+		browserEval = p.buildCommentBrowserEval(cdpCookies)
+	}
+
+	if err := enrichDouyinComments(ctx, CommentEnrichInput{
+		Client:       p.client,
+		Params:       req.Params,
+		AwemeID:      awemeID,
+		Detail:       detail,
+		Media:        media,
+		CookieHeader: cookieHeader,
+		BrowserEval:  browserEval,
+		IsBrowserNotFound: func(err error) bool {
+			return errors.Is(err, ErrBrowserNotFound)
+		},
+	}); err != nil {
+		return nil, err
+	}
+
+	media.Normalize()
 	return registry.NewMediaResult(media), nil
 }
 
@@ -1071,7 +1257,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 
 		format := firstNonEmpty(asString(rateMap["format"]), defaultFormat)
 		codec := detectVideoCodec(rateMap)
-		qualityLabel := deriveQualityLabel(gearName, width, height)
+		qualityLabel := deriveQualityLabel(gearName, width, height, bitRate)
 		qualityType := contract.InferQualityType(qualityLabel, width, height)
 		if qualityLabel == "" && gearName != "" {
 			qualityLabel = gearName
@@ -1158,7 +1344,7 @@ func extractVideoStreams(video map[string]any) []contract.VideoBackupItem {
 			if height == 0 {
 				height = defaultHeight
 			}
-			qLabel := deriveQualityLabel("", width, height)
+			qLabel := deriveQualityLabel("", width, height, 0)
 			qType := contract.InferQualityType(qLabel, width, height)
 
 			best, rest := selectBestCDNURL(fallbackCandidates)
@@ -1277,7 +1463,7 @@ func extractTiersFromVideoModel(rawModel, fallbackVid string, defaultWidth, defa
 		format := firstNonEmpty(asString(meta["vtype"]), asString(meta["format"]), defaultFormat)
 		codec := detectVideoCodec(meta)
 		defHint := firstNonEmpty(asString(meta["definition"]), asString(meta["quality"]))
-		qualityLabel := deriveQualityLabel(defHint, width, height)
+		qualityLabel := deriveQualityLabel(defHint, width, height, bitRate)
 		qualityType := contract.InferQualityType(qualityLabel, width, height)
 
 		mainNormURL := EnsureVideoMimeType(ToHTTPS(replacePlayWM(bestURL)))
@@ -1345,7 +1531,7 @@ func detectVideoCodec(rateMap map[string]any) string {
 	return "h264"
 }
 
-func deriveQualityLabel(gearName string, width, height int) string {
+func deriveQualityLabel(gearName string, width, height int, bitRate int64) string {
 	g := strings.ToLower(strings.TrimSpace(gearName))
 	switch {
 	case strings.Contains(g, "2160") || strings.Contains(g, "4k"):
@@ -1383,9 +1569,32 @@ func deriveQualityLabel(gearName string, width, height int) string {
 		return "480p"
 	case shortSide > 0:
 		return "360p"
-	default:
-		return gearName
 	}
+
+	if width == 0 && height == 0 && bitRate > 0 && !containsResolutionDigits(g) {
+		switch {
+		case bitRate >= 3_000_000:
+			return "1080p"
+		case bitRate >= 1_500_000:
+			return "720p"
+		case bitRate >= 800_000:
+			return "540p"
+		default:
+			return "360p"
+		}
+	}
+
+	return gearName
+}
+
+func containsResolutionDigits(lowerGearName string) bool {
+	if lowerGearName == "" {
+		return false
+	}
+	return resolutionDigitsPattern.MatchString(lowerGearName) ||
+		strings.Contains(lowerGearName, "2k") ||
+		strings.Contains(lowerGearName, "4k") ||
+		strings.Contains(lowerGearName, "8k")
 }
 
 func collectPlayURLCandidates(rateMap map[string]any) []string {
