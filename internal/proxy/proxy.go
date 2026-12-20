@@ -994,24 +994,29 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 			out[strings.ToLower(k)] = vals[0]
 		}
 	}
-	// Preserve raw unencoded query tail if caller passed `?url=https://example.com/a.mp4?x=1&y=2` without percent-encoding `&`
+	// Preserve raw unencoded query tail if caller passed `?url=https://example.com/a.mp4?x=1&y=2`
+	// without percent-encoding `&`, and preserve literal `+` in signed CDN URLs so guard.ValidateURL
+	// never rejects `+` decoded as space (0x20).
 	if rawQ := r.URL.RawQuery; rawQ != "" {
-		if u := extractUnencodedURLQuery(rawQ, "url="); u != "" && strings.Contains(rawQ, "&") {
-			// Only override if standard query split truncated parameters belonging to the inner URL
+		if u := extractUnencodedURLQuery(rawQ, "url="); u != "" {
 			if parsedInner, err := url.Parse(out["url"]); err == nil && parsedInner.Scheme != "" {
 				// Standard query worked; check if unknown query keys look like inner CDN params rather than proxy params
+				// or if standard query decoding turned a literal '+' in the URL into a space.
 				knownProxyKeys := map[string]bool{
 					"url": true, "proxyurl": true, "type": true, "mediatype": true,
 					"dl": true, "download": true, "key": true,
 				}
 				hasForeignKey := false
-				for k := range out {
-					if !knownProxyKeys[k] {
-						hasForeignKey = true
-						break
+				if strings.Contains(rawQ, "&") {
+					for k := range out {
+						if !knownProxyKeys[k] {
+							hasForeignKey = true
+							break
+						}
 					}
 				}
-				if hasForeignKey {
+				plusDecodedToSpace := strings.Contains(out["url"], " ") && !strings.Contains(u, " ") && strings.Contains(u, "+")
+				if hasForeignKey || plusDecodedToSpace {
 					out["url"] = u
 				}
 			}
@@ -1050,22 +1055,106 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 	return out, nil
 }
 
+var knownTrailingProxyKeys = map[string]bool{
+	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "proxyurl": true,
+}
+
+func findProxyQueryParamValueStart(rawQuery, keyPrefix string) int {
+	lower := strings.ToLower(rawQuery)
+	needle := strings.ToLower(strings.TrimSuffix(keyPrefix, "=")) + "="
+	if needle == "=" {
+		return -1
+	}
+	offset := 0
+	for offset <= len(lower) {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return -1
+		}
+		abs := offset + idx
+		if abs == 0 || lower[abs-1] == '&' {
+			return abs + len(needle)
+		}
+		offset = abs + 1
+	}
+	return -1
+}
+
 func extractUnencodedURLQuery(rawQuery, keyPrefix string) string {
-	idx := strings.Index(rawQuery, keyPrefix)
-	if idx < 0 {
+	valStart := findProxyQueryParamValueStart(rawQuery, keyPrefix)
+	if valStart < 0 {
 		return ""
 	}
-	tail := rawQuery[idx+len(keyPrefix):]
-	// Stop before trailing explicit proxy parameters if appended at the end
-	for _, marker := range []string{"&type=", "&mediatype=", "&dl=", "&download=", "&key="} {
-		if mIdx := strings.Index(tail, marker); mIdx >= 0 {
-			tail = tail[:mIdx]
+	tail := rawQuery[valStart:]
+
+	// Stop case-insensitively before trailing explicit proxy parameters (`&<key>=`).
+	search := 0
+	for search < len(tail) {
+		amp := strings.IndexByte(tail[search:], '&')
+		if amp < 0 {
+			break
+		}
+		ampIdx := search + amp
+		segStart := ampIdx + 1
+		nextAmp := strings.IndexByte(tail[segStart:], '&')
+		var seg string
+		if nextAmp < 0 {
+			seg = tail[segStart:]
+		} else {
+			seg = tail[segStart : segStart+nextAmp]
+		}
+		if eq := strings.IndexByte(seg, '='); eq > 0 {
+			key := strings.ToLower(strings.TrimSpace(seg[:eq]))
+			if knownTrailingProxyKeys[key] {
+				tail = tail[:ampIdx]
+				break
+			}
+		}
+		search = segStart
+	}
+
+	// If the URL value itself is percent-encoded (`https%3A%2F%2F`), do not swallow unrelated `&foo=bar` params.
+	if amp := strings.IndexByte(tail, '&'); amp >= 0 {
+		lowerTail := strings.ToLower(tail)
+		if !strings.HasPrefix(lowerTail, "http://") && !strings.HasPrefix(lowerTail, "https://") {
+			tail = tail[:amp]
 		}
 	}
-	if decoded, err := url.QueryUnescape(tail); err == nil {
-		return strings.TrimSpace(decoded)
+
+	return strings.TrimSpace(unescapePercentOnly(tail))
+}
+
+func unescapePercentOnly(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
 	}
-	return strings.TrimSpace(tail)
+	buf := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi := fromHexChar(s[i+1])
+			lo := fromHexChar(s[i+2])
+			if hi >= 0 && lo >= 0 {
+				buf = append(buf, byte((hi<<4)|lo))
+				i += 2
+				continue
+			}
+		}
+		buf = append(buf, s[i])
+	}
+	return string(buf)
+}
+
+func fromHexChar(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	default:
+		return -1
+	}
 }
 
 func shortSHA256(s string) string {

@@ -1081,3 +1081,132 @@ func TestDouyinCommentCDNWhitelistAndImageSuffixClassification(t *testing.T) {
 		t.Errorf("detectMediaKind(byteimg .mp4) = %q, want video", got)
 	}
 }
+
+func TestExtractUnencodedURLQueryBoundaryAndSignedPlusPreservation(t *testing.T) {
+	unitCases := []struct {
+		name     string
+		rawQuery string
+		want     string
+	}{
+		{
+			name:     "never_matches_proxyurl_prefix",
+			rawQuery: "proxyurl=aHR0cHM6Ly9leGFtcGxlLmNvbS9hLm1wNA==&extra=1",
+			want:     "",
+		},
+		{
+			name:     "skips_proxyurl_and_matches_url_boundary_with_literal_plus",
+			rawQuery: "proxyurl=aHR0cHM6Ly9ldmlsLmNvbS94&url=https://sns-webpic-qc.xhscdn.com/pic.webp?sign=AB12+CD34&t=1700000000&type=auto",
+			want:     "https://sns-webpic-qc.xhscdn.com/pic.webp?sign=AB12+CD34&t=1700000000",
+		},
+		{
+			name:     "case_insensitive_URL_key_and_trailing_markers",
+			rawQuery: "foo_url=1&URL=https://sns-img-bd.xhscdn.com/photo.jpg?sig=ab+cd%3D%3D&exp=999&TYPE=xiaohongshu&DL=1",
+			want:     "https://sns-img-bd.xhscdn.com/photo.jpg?sig=ab+cd==&exp=999",
+		},
+		{
+			name:     "single_param_signed_url_preserves_literal_plus",
+			rawQuery: "url=https://sns-webpic-qc.xhscdn.com/pic.webp?sign=AB12+CD34&type=auto",
+			want:     "https://sns-webpic-qc.xhscdn.com/pic.webp?sign=AB12+CD34",
+		},
+		{
+			name:     "percent_encoded_url_does_not_swallow_unrelated_param",
+			rawQuery: "url=https%3A%2F%2Fsns-img-bd.xhscdn.com%2Fa.jpg%3Fsign%3Dab%2Bcd&extra=1",
+			want:     "https://sns-img-bd.xhscdn.com/a.jpg?sign=ab+cd",
+		},
+	}
+
+	for _, tc := range unitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractUnencodedURLQuery(tc.rawQuery, "url="); got != tc.want {
+				t.Fatalf("extractUnencodedURLQuery(%q) = %q, want %q", tc.rawQuery, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end proxy verification: literal '+' in signed CDN URLs must pass guard.ValidateURL
+	// and arrive intact at upstream, while proxyurl= must never collide with url=.
+	webpBytes := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 "), []byte(strings.Repeat("WEBP_DATA_", 4))...)
+	var lastRawQuery atomic.Value
+	var lastReferer atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastRawQuery.Store(r.URL.RawQuery)
+		lastReferer.Store(r.Header.Get("Referer"))
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(webpBytes)
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+
+	// 1. Unencoded signed URL with literal '+' and multiple query params + trailing &type=auto
+	reqMulti := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqMulti.URL.RawQuery = "url=http://sns-webpic-qc.xhscdn.com/signed.webp?sign=AB12+CD34&t=1700000000&type=auto"
+	recMulti := httptest.NewRecorder()
+	h.ServeHTTP(recMulti, reqMulti)
+	if recMulti.Code != http.StatusOK {
+		t.Fatalf("signed CDN URL (multi-param with '+') failed: code=%d body=%s", recMulti.Code, recMulti.Body.String())
+	}
+	if gotQ, _ := lastRawQuery.Load().(string); gotQ != "sign=AB12+CD34&t=1700000000" {
+		t.Fatalf("upstream received RawQuery = %q, want %q", gotQ, "sign=AB12+CD34&t=1700000000")
+	}
+	if gotRef, _ := lastReferer.Load().(string); gotRef != "https://www.xiaohongshu.com/" {
+		t.Fatalf("upstream received Referer = %q, want xiaohongshu referer", gotRef)
+	}
+
+	// 2. Unencoded signed URL with a single query param containing literal '+' (both with &type=auto and standalone)
+	for _, rawQ := range []string{
+		"url=http://sns-webpic-qc.xhscdn.com/signed.webp?sign=AB12+CD34&type=auto",
+		"url=http://sns-webpic-qc.xhscdn.com/signed.webp?sign=AB12+CD34",
+	} {
+		lastRawQuery.Store("")
+		reqSingle := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+		reqSingle.URL.RawQuery = rawQ
+		recSingle := httptest.NewRecorder()
+		h.ServeHTTP(recSingle, reqSingle)
+		if recSingle.Code != http.StatusOK {
+			t.Fatalf("signed CDN URL (%s) failed: code=%d body=%s", rawQ, recSingle.Code, recSingle.Body.String())
+		}
+		if gotQ, _ := lastRawQuery.Load().(string); gotQ != "sign=AB12+CD34" {
+			t.Fatalf("upstream received RawQuery = %q for %q, want %q", gotQ, rawQ, "sign=AB12+CD34")
+		}
+	}
+
+	// 3. proxyurl= before url= must NOT hijack url= via substring match
+	blockedB64 := base64.StdEncoding.EncodeToString([]byte("http://127.0.0.1/ssrf.webp"))
+	lastRawQuery.Store("")
+	reqBoth := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqBoth.URL.RawQuery = "proxyurl=" + blockedB64 + "&url=http://sns-webpic-qc.xhscdn.com/signed.webp?sign=XY+99&t=1&type=auto"
+	recBoth := httptest.NewRecorder()
+	h.ServeHTTP(recBoth, reqBoth)
+	if recBoth.Code != http.StatusOK {
+		t.Fatalf("proxyurl= + url= collision check failed: code=%d body=%s", recBoth.Code, recBoth.Body.String())
+	}
+	if gotQ, _ := lastRawQuery.Load().(string); gotQ != "sign=XY+99&t=1" {
+		t.Fatalf("upstream received RawQuery = %q, want %q", gotQ, "sign=XY+99&t=1")
+	}
+
+	// 4. proxyurl= alone with extra param must still decode proxyurl cleanly
+	okB64 := base64.StdEncoding.EncodeToString([]byte("http://sns-webpic-qc.xhscdn.com/b64.webp?sig=p+q"))
+	lastRawQuery.Store("")
+	reqProxyOnly := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqProxyOnly.URL.RawQuery = "proxyurl=" + url.QueryEscape(okB64) + "&extra=1&type=auto"
+	recProxyOnly := httptest.NewRecorder()
+	h.ServeHTTP(recProxyOnly, reqProxyOnly)
+	if recProxyOnly.Code != http.StatusOK {
+		t.Fatalf("proxyurl-only request failed: code=%d body=%s", recProxyOnly.Code, recProxyOnly.Body.String())
+	}
+	if gotQ, _ := lastRawQuery.Load().(string); gotQ != "sig=p+q" {
+		t.Fatalf("proxyurl-only upstream RawQuery = %q, want %q", gotQ, "sig=p+q")
+	}
+
+	// 5. Actual encoded space (%20) in URL MUST still be rejected by guard.ValidateURL with HTTP 400.
+	reqSpace := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqSpace.URL.RawQuery = "url=http://sns-webpic-qc.xhscdn.com/signed.webp?sign=AB%20CD&t=1&type=auto"
+	recSpace := httptest.NewRecorder()
+	h.ServeHTTP(recSpace, reqSpace)
+	if recSpace.Code != http.StatusBadRequest {
+		t.Fatalf("expected percent-encoded space %%20 to be rejected with 400, got %d (%s)", recSpace.Code, recSpace.Body.String())
+	}
+}
