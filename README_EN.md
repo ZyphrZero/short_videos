@@ -43,10 +43,11 @@ Rebuilt and security-hardened in **pure Go 1.27 standard library** based on [jiu
   - Default `httpx` (with `ssrf.Guard`) and `proxy` transports explicitly set `Proxy: nil`, preventing implicit `HTTP_PROXY`/`HTTPS_PROXY` environment variables from bypassing `ssrf.Guard.DialContext`.
   - `internal/ssrf` enforces URL length (`<= 8192`), rejects spaces/control bytes/backslashes, locks default scheme-port bindings (`http:80`/`https:443`), blocks private/loopback/link-local/CGNAT/IMDS/obfuscated IPs across IPv4, IPv6, and IPv4-mapped IPv6, and pins verified public IPs at `DialContext` time to eliminate DNS rebinding and redirect SSRF.
 - **Zero-Buffering `Range/206` Anti-Hotlink Media Proxy**: `internal/proxy` supports plain `url` and Base64 `proxyurl`, `type=auto` per-platform `Referer` matching preserved across manual redirects, `Range`/`206 Partial Content` seeking, `HEAD` probing, and `dl=1` attachment downloads.
-- **Strict JSON 3.0 Contract & Dual-Track Routes**: `internal/contract` guarantees [Unified Video Parsing JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) (16 fixed fields, structured `video_backup` objects, `data: []` on errors, `Asia/Shanghai` timestamps) while serving both modern `/api/v1/*` endpoints and 100%-compatible legacy `/api/*.php`, `/api/wyy.py`, and `/Song_V1` aliases.
+- **Strict JSON 3.0 Contract & Modern REST API**: `internal/contract` guarantees [Unified Video Parsing JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) (16 fixed fields, structured `video_backup` objects, `data: []` on errors, `Asia/Shanghai` timestamps) over clean `/api/v1/*` REST endpoints, `/healthz`, and embedded OpenAPI 3.0.3 specs (`/openapi.yaml`, `/api/v1/openapi.yaml`).
 
 > 📘 **Additional Documentation**:
 > - API Data Contract: [docs/Unified-Video-Parsing-JSON-Format-3.0.md](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) ([中文](./docs/视频解析统一JSON格式3.0.md))
+> - OpenAPI 3.0.3 Specification: [docs/openapi.yaml](./docs/openapi.yaml) (also served live at `GET /openapi.yaml` and `GET /api/v1/openapi.yaml`)
 > - Deployment & Operations Guide (Chinese): [docs/GO_USAGE.md](./docs/GO_USAGE.md)
 > - Audit & Go Refactoring Report (Chinese): [docs/GO_REFACTOR_ANALYSIS.md](./docs/GO_REFACTOR_ANALYSIS.md)
 
@@ -64,21 +65,21 @@ All copyrights and neighboring rights to parsed videos, images, Live Photos, mus
 
 > Except for **Douyin Home Feed (`douyinhome`)**, all **12 other platforms work cookie-free out of the box**. Optional credentials are injected strictly via environment variables or request headers—zero hardcoded secrets in source code.
 
-| Platform | Modern REST Route | Legacy Compatible Paths | Media Types & Highlights | Credential |
-| --- | --- | --- | --- | :---: |
-| **Douyin** | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` | `video` / `image` / `live`: original-quality 302 probe, dual-`aid` play-count `extra.statistics`, SSR fallback | Cookie-free |
-| **Douyin Home** | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` | Paginated creator feed batch parsing with 3.0 items + `pagination` | `DOUYIN_COOKIE` required |
-| **Doubao AI** | `/api/v1/parse/doubao` | `/api/doubao/api.php`<br>`/api/doubao/video/api.php`<br>`/api/doubao/duihua/duihua.php` | `video` / `image`: chat original images, `fplay` + `qAAB` watermark-free `original` video decryption | Cookie-free for chat / optional `DOUBAO_COOKIE` or `DOUBAO_TOKEN_SUPPLEMENT` for direct video shares |
-| **Jimeng AI** | `/api/v1/parse/jimeng` | `/api/jimengai/index.php` | `video` / `image`: watermark-free AI videos & original image galleries | Cookie-free (optional `JIMENG_COOKIE`) |
-| **Kuaishou** | `/api/v1/parse/kuaishou` | `/api/kuaishou/ksjx.php` | `video` / `image`: primary-domain credential isolation, anonymous short-link session handoff | Cookie-free (optional `KUAISHOU_COOKIE`) |
-| **Xiaohongshu** | `/api/v1/parse/xiaohongshu` | `/api/xiaohongshu/xhsjx.php` | `video` / `image` / `live`: `xsec_token` preservation, watermark-free CDN images, Live Photo, credential isolation | Cookie-free (optional `XIAOHONGSHU_COOKIE`) |
-| **Bilibili** | `/api/v1/parse/bilibili` | `/api/bilibili/bilibili.php`<br>`/api/bilibili/index.php` | `video`: `b23.tv`/`bili2233.cn`/`bili.im`/`BV`/`av`, auto `buvid3` + `finger/spi` recovery, single-part `?p=N` fetch | Cookie-free (optional `BILIBILI_COOKIE`) |
-| **Weibo** | `/api/v1/parse/weibo` | `/api/weibo.php`<br>`/api/weibo_v.php` | `video` / `image` / `live`: multi-quality Component API + dynamic Sina Visitor fallback + mobile galleries/Live Photos | Cookie-free (optional `WEIBO_COOKIE`) |
-| **Toutiao** | `/api/v1/parse/toutiao` | `/api/toutiao.php` | `video` / `image`: Base64 `RENDER_DATA` multi-gear videos & image posts | Cookie-free (optional `TOUTIAO_COOKIE`) |
-| **Pipixia** | `/api/v1/parse/pipixia` | `/api/ppxia.php` | `video` / `image`: prefers `origin_video_download` watermark-free source | Cookie-free |
-| **Pipigx** | `/api/v1/parse/pipigx` | `/api/pipigx.php` | `video` / `image`: watermark-free videos & image posts | Cookie-free |
-| **Zuiyou** | `/api/v1/parse/zuiyou` | `/api/zuiyou.php` | `video` / `image`: supports `izuiyou.com` & `xiaochuankeji.cn` | Cookie-free |
-| **NetEase Cloud Music** | `/api/v1/parse/netease` | `/api/wyy.py`<br>`/api/wyy`<br>`/api/Song_V1`, `/Song_V1` | Audio parsing (3.0 envelope): stdlib `eapi` crypto, `#/song?id=` fragment preservation, 7 quality levels, 3-way concurrent fetch | Cookie-free (optional `NETEASE_COOKIE`) |
+| Platform | REST Route (Aliases) | Media Types & Highlights | Credential |
+| --- | --- | --- | :---: |
+| **Douyin** | `/api/v1/parse/douyin` (`dy`, `iesdouyin`) | `video` / `image` / `live`: original-quality 302 probe, dual-`aid` play-count `extra.statistics`, SSR fallback | Cookie-free |
+| **Douyin Home** | `/api/v1/parse/douyinhome` (`douyin-home`, `dyzy`) | Paginated creator feed batch parsing with 3.0 items + `pagination` | `DOUYIN_COOKIE` or QR session required |
+| **Doubao AI** | `/api/v1/parse/doubao` (`doubao-video`, `doubao-duihua`) | `video` / `image`: chat original images, `fplay` + `qAAB` watermark-free `original` video decryption | Cookie-free for chat / optional `DOUBAO_COOKIE` or `DOUBAO_TOKEN_SUPPLEMENT` for direct video shares |
+| **Jimeng AI** | `/api/v1/parse/jimeng` (`jimengai`, `dreamina`) | `video` / `image`: watermark-free AI videos & original image galleries | Cookie-free (optional `JIMENG_COOKIE`) |
+| **Kuaishou** | `/api/v1/parse/kuaishou` (`ks`, `ksjx`) | `video` / `image`: primary-domain credential isolation, anonymous short-link session handoff | Cookie-free (optional `KUAISHOU_COOKIE`) |
+| **Xiaohongshu** | `/api/v1/parse/xiaohongshu` (`xhs`, `xhsjx`, `rednote`) | `video` / `image` / `live`: `xsec_token` preservation, watermark-free CDN images, Live Photo, credential isolation | Cookie-free (optional `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE`) |
+| **Bilibili** | `/api/v1/parse/bilibili` (`bili`, `b23`, `bili2233`) | `video`: `b23.tv`/`bili2233.cn`/`bili.im`/`BV`/`av`, auto `buvid3` + `finger/spi` recovery, single-part `?p=N` fetch | Cookie-free (optional `BILIBILI_COOKIE`) |
+| **Weibo** | `/api/v1/parse/weibo` (`wb`, `weibo_v`) | `video` / `image` / `live`: multi-quality Component API + dynamic Sina Visitor fallback + mobile galleries/Live Photos | Cookie-free (optional `WEIBO_COOKIE`) |
+| **Toutiao** | `/api/v1/parse/toutiao` | `video` / `image`: Base64 `RENDER_DATA` multi-gear videos & image posts | Cookie-free (optional `TOUTIAO_COOKIE`) |
+| **Pipixia** | `/api/v1/parse/pipixia` (`ppxia`, `ppx`) | `video` / `image`: prefers `origin_video_download` watermark-free source | Cookie-free |
+| **Pipigx** | `/api/v1/parse/pipigx` (`ippzone`) | `video` / `image`: watermark-free videos & image posts | Cookie-free |
+| **Zuiyou** | `/api/v1/parse/zuiyou` (`izuiyou`) | `video` / `image`: supports `izuiyou.com` & `xiaochuankeji.cn` | Cookie-free |
+| **NetEase Cloud Music** | `/api/v1/parse/netease` (`wyy`, `music163`) | Audio parsing (3.0 envelope): stdlib `eapi` crypto, `#/song?id=` fragment preservation, 7 quality levels, 3-way concurrent fetch | Cookie-free (optional `NETEASE_COOKIE`) |
 
 ---
 
@@ -95,9 +96,9 @@ short_videos/
 │   ├── shareurl/                  # Single source of truth: 13-platform exact host allowlists, AllowsCredentials, controlled Resolve
 │   ├── registry/                  # Parser/Matcher interfaces, exact dispatch without bare keywords, single-platform pre-gate
 │   ├── proxy/                     # Zero-buffering 403 anti-hotlink proxy (Range/206, HEAD, auto Referer, Proxy=nil)
-│   ├── server/                    # Middleware chain (recovery/slog/CORS/IP rate limit/API key) & dual-track HTTP routes
+│   ├── server/                    # Middleware chain (recovery/slog/CORS/IP rate limit/API key) & modern /api/v1/* REST routes
 │   └── platforms/                 # 13 isolated platform parser packages + offline httptest regression tests
-├── docs/                          # JSON 3.0 specs (ZH/EN), GO_USAGE.md, GO_REFACTOR_ANALYSIS.md
+├── docs/                          # OpenAPI 3.0.3 (openapi.yaml), JSON 3.0 specs (ZH/EN), GO_USAGE.md, GO_REFACTOR_ANALYSIS.md
 ├── download_whitelist.txt         # Optional CDN domain allowlist for media proxy
 ├── go.mod                         # Go 1.27 module (zero third-party dependencies)
 └── LICENSE                        # MIT License
@@ -143,7 +144,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dis
 ## 📡 Quick Usage & v3.0 Response Example
 
 ```bash
-# Aggregate auto-dispatch (GET / POST JSON / Form / plain text; legacy /api/sv.php also supported)
+# Aggregate auto-dispatch (GET / POST JSON / Form / plain text)
 curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
   -H "Content-Type: application/json" \
   -d '{"url": "https://v.douyin.com/xxxx/"}'
@@ -151,7 +152,7 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 # Single-platform endpoint (e.g. Bilibili episode 2)
 curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
 
-# Streaming anti-hotlink proxy with Range/206 support (legacy /api/svproxyurl.php also supported)
+# Streaming anti-hotlink proxy with Range/206 support (supports plain url or Base64 proxyurl)
 curl -H "Range: bytes=0-1048575" -o chunk.mp4 \
   "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Fv26-web.douyinvod.com%2Fxxx%2Fvideo.mp4&type=auto"
 ```
@@ -188,7 +189,7 @@ Failures strictly return `"data": []` (e.g. `{"code":400,"msg":"不支持您输�
 
 ## 🔗 Ecosystem
 
-This service integrates directly as a high-performance parsing upstream for the open-source **bugpkapi** API billing gateway ([bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) / [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) / [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)) with full [JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) and legacy route compatibility.
+This service integrates directly as a high-performance parsing upstream for the open-source **bugpkapi** API billing gateway ([bugpkapi-new-go](https://github.com/jiuhunwl/bugpkapi-new-go) / [bugpkapi-new-vue](https://github.com/jiuhunwl/bugpkapi-new-vue) / [bugpkapi-new-docs](https://github.com/jiuhunwl/bugpkapi-new-docs)) with full [JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) and [OpenAPI 3.0.3](./docs/openapi.yaml) specification support.
 
 ---
 

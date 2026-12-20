@@ -2,21 +2,22 @@
 
 > **运行时要求**：Go `1.27+`（**零第三方外部依赖**，仅依赖 Go 标准库，单二进制跨平台开箱即用）  
 > **数据契约**：严格遵循 [视频解析统一 JSON 格式 3.0](./视频解析统一JSON格式3.0.md)  
+> **OpenAPI 规范**：[openapi.yaml](./openapi.yaml)（在线端点 `GET /openapi.yaml`、`GET /api/v1/openapi.yaml`，支持直接导入 Swagger UI / Apifox / Postman）  
 > **重构分析报告**：详见 [GO_REFACTOR_ANALYSIS.md](./GO_REFACTOR_ANALYSIS.md)
 
 ---
 
 ## 一、核心特性与架构概览
 
-1. **零依赖单二进制部署**：将原仓库分散的 PHP 脚本、Cloudflare Workers 脚本及异构 Python/Flask 服务（网易云音乐 `wyy.py`）统一收敛为单个 Go 原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
-2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 13 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除原 `api/sv.php` 的本地 HTTP 自回环请求开销与 `Host` 头 SSRF 风险。
-3. **100% 新旧双轨路由兼容**：同时提供现代 RESTful `/api/v1/*` 接口与全部原有 `/api/*.php`、`/api/wyy.py`、`/Song_V1` 路径别名，下游计费网关（如 `bugpkapi`）与存量客户端**零改代码平滑切换**。
+1. **零依赖单二进制部署**：采用纯 Go 1.27 标准库将 13 个平台解析与防盗链流式代理统一收敛为单个原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
+2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 13 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除跨进程自回环 HTTP 请求开销与 `Host` 头 SSRF 风险。
+3. **纯现代 RESTful API 与 OpenAPI 3.0.3 规范**：统一暴露 14 个现代 Go 接口（`/`、`/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 及 `/api/v1/*` 解析/批量/代理/Web 扫码认证路由），内置 `docs/openapi.yaml` 嵌入下发，可直接对接下游计费网关（如 `bugpkapi`）与 Swagger UI / Apifox / Postman。
 4. **纵深安全防护与凭据隔离**：
    - 上游请求全面启用 **TLS 1.2+ 严格证书校验**、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限（防 OOM 与 Gzip 解压炸弹）；带 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`，禁用隐式 `HTTP_PROXY` 环境变量以防绕过 SSRF Guard；
    - `internal/ssrf` 校验 URL 长度（`<= 8192`）、空白/控制字符/反斜杠、默认 `http:80`/`https:443` scheme-port 一致性及 `net/netip` IPv4/IPv6/IPv4-mapped IPv6 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及八进制/十六进制/十进制混淆地址），并在 `DialContext` 层**逐跳锁定已验证公网 IP** 彻底防御 DNS Rebinding 与 302 跳转 SSRF；
    - `internal/shareurl.Resolve` 统一受控展开已登记短链（3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送）；非短链无合法作品路径零网络请求拒绝；业务 Cookie 仅在命中 `shareurl.AllowsCredentials` 的 HTTPS 平台主域时发送（绝不发往 `v.kuaishou.com`、`v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com` 等非主域）；
    - 内置可选常量时间 `X-API-Key` 鉴权、按 IP 令牌桶限流（自动清理过期桶防内存泄漏）、CORS `OPTIONS -> 204` 预检、Panic 自动恢复与 `log/slog` 结构化日志。
-5. **融合增强版 403 流式代理**：融合 `api/svproxyurl.php` 与 `cf_sv_proxy/worker.js`，支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配 `Referer`、跨 302 跳保持 `Referer`、`Range` / `206 Partial Content` 拖动播放、`HEAD` 探测与 `dl=1` 下载触发。
+5. **零缓冲 403 流式防盗链代理**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配 `Referer`、跨 302 跳保持 `Referer`、`Range` / `206 Partial Content` 拖动播放、`HEAD` 探测与 `dl=1` 下载触发。
 
 ### 项目包结构
 
@@ -31,7 +32,7 @@ short_videos/
 │   ├── shareurl/              # 13 平台精确主机白名单、凭据主域边界（AllowsCredentials）与受控短链展开单一规则源
 │   ├── registry/              # 统一 Parser / Matcher 接口、无裸词聚合分发与单平台前置域名校验闸门
 │   ├── proxy/                 # 零缓冲流式 403 防盗链代理（支持 Range/206、HEAD、auto Referer）
-│   ├── server/                # HTTP 中间件链、现代 /api/v1/* 路由与传统 PHP/Python 兼容路由
+│   ├── server/                # HTTP 中间件链、现代 /api/v1/* REST 路由与 OpenAPI 规范端点
 │   └── platforms/             # 13 大平台独立解析包（均配备离线 httptest 单元测试）
 │       ├── douyin/            #   抖音（免 Cookie 视频/图集/实况 + 原画 302 + 多码率备份 + Web 扫码登录 + 评论普通图/实况提取）
 │       ├── douyinhome/        #   抖音主页批量作品解析
@@ -47,6 +48,8 @@ short_videos/
 │       ├── zuiyou/            #   最右（视频 + 图文 + 语音元数据）
 │       └── netease/           #   网易云音乐（纯标准库 AES-ECB/MD5 eapi + 3 路并发详情/歌词/音质）
 └── docs/
+    ├── openapi.yaml
+    ├── embed.go
     ├── GO_REFACTOR_ANALYSIS.md
     ├── GO_USAGE.md
     └── 视频解析统一JSON格式3.0.md
@@ -142,41 +145,43 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 
 ---
 
-## 四、新旧路由完整对照表
+## 四、现代 REST API 路由完整清单
 
-### 1. 系统、聚合与代理路由
+### 1. 系统、解析、认证与代理路由（共 14 个端点）
 
-| 功能说明 | 现代 REST 路由（推荐） | 100% 兼容传统路由 | 支持方法 |
-| --- | --- | --- | --- |
-| 健康探针（免鉴权/免限流） | `/healthz` | — | `GET`, `HEAD` |
-| 已注册平台能力发现 | `/api/v1/platforms` | — | `GET`, `HEAD` |
-| **聚合自动识别平台解析** | `/api/v1/parse` | `/api/sv.php` | `GET`, `POST`, `OPTIONS` |
-| **批量多链接并发解析 / 提取** | `/api/v1/parse/batch` | — | `POST`, `OPTIONS` |
-| **指定平台解析** | `/api/v1/parse/{platform}` | 见下方单平台表 | `GET`, `POST`, `OPTIONS` |
-| **生成 Web 登录二维码** | `/api/v1/auth/{platform}/qrcode/create` | — | `GET`, `POST`, `OPTIONS` |
-| **获取二维码 PNG 图片流** | `/api/v1/auth/{platform}/qrcode/image` | — | `GET`, `HEAD`, `OPTIONS` |
-| **轮询扫码状态并持久化会话** | `/api/v1/auth/{platform}/qrcode/status` | — | `GET`, `POST`, `OPTIONS` |
-| **查看当前脱敏登录会话摘要** | `/api/v1/auth/{platform}/session` | — | `GET`, `HEAD`, `OPTIONS` |
-| **退出并清除本地持久化会话** | `/api/v1/auth/{platform}/logout` | — | `POST`, `DELETE`, `OPTIONS` |
-| **403 防盗链流式媒体代理** | `/api/v1/proxy` | `/api/svproxyurl.php`、`/proxy` | `GET`, `HEAD`, `POST`, `OPTIONS` |
+| 功能说明 | REST 路由 | 支持方法 |
+| --- | --- | --- |
+| 服务元信息与端点清单 | `/` | `GET` |
+| 健康探针（免鉴权/免限流） | `/healthz` | `GET`, `HEAD` |
+| OpenAPI 3.0.3 规范文档（免鉴权，支持 Swagger / Apifox / Postman 直接导入） | `/openapi.yaml`、`/api/v1/openapi.yaml` | `GET`, `HEAD` |
+| 已注册平台能力发现 | `/api/v1/platforms` | `GET`, `HEAD` |
+| **聚合自动识别平台解析** | `/api/v1/parse` | `GET`, `POST`, `OPTIONS` |
+| **批量多链接并发解析 / 提取** | `/api/v1/parse/batch` | `POST`, `OPTIONS` |
+| **指定平台解析** | `/api/v1/parse/{platform}` | `GET`, `POST`, `OPTIONS` |
+| **生成 Web 登录二维码** | `/api/v1/auth/{platform}/qrcode/create` | `GET`, `POST`, `OPTIONS` |
+| **获取二维码 PNG 图片流** | `/api/v1/auth/{platform}/qrcode/image` | `GET`, `HEAD`, `OPTIONS` |
+| **轮询扫码状态并持久化会话** | `/api/v1/auth/{platform}/qrcode/status` | `GET`, `POST`, `OPTIONS` |
+| **查看当前脱敏登录会话摘要** | `/api/v1/auth/{platform}/session` | `GET`, `HEAD`, `OPTIONS` |
+| **退出并清除本地持久化会话** | `/api/v1/auth/{platform}/logout` | `POST`, `DELETE`, `OPTIONS` |
+| **403 防盗链流式媒体代理** | `/api/v1/proxy` | `GET`, `HEAD`, `POST`, `OPTIONS` |
 
-### 2. 13 大平台单平台路由对照表
+### 2. 13 大平台单平台路由与别名清单
 
-| 序号 | 平台名称 | Canonical `{platform}`（支持别名） | 现代 REST 路由 | 100% 兼容原 PHP / Python 路由 |
-| :---: | --- | --- | --- | --- |
-| 1 | 抖音（视频/图集/实况） | `douyin`（`dy`, `iesdouyin`） | `/api/v1/parse/douyin` | `/api/douyin/douyin.php` |
-| 2 | 抖音主页批量解析 | `douyinhome`（`douyin-home`, `dyzy`） | `/api/v1/parse/douyinhome` | `/api/douyin-home/home.php` |
-| 3 | 快手 | `kuaishou`（`ks`, `ksjx`） | `/api/v1/parse/kuaishou` | `/api/kuaishou/ksjx.php` |
-| 4 | 小红书 / RedNote | `xiaohongshu`（`xhs`, `xhsjx`, `rednote`） | `/api/v1/parse/xiaohongshu` | `/api/xiaohongshu/xhsjx.php` |
-| 5 | 哔哩哔哩 | `bilibili`（`bili`, `b23`, `bili2233`） | `/api/v1/parse/bilibili` | `/api/bilibili/bilibili.php`、`/api/bilibili/index.php` |
-| 6 | 微博 | `weibo`（`wb`, `weibo_v`） | `/api/v1/parse/weibo` | `/api/weibo.php`、`/api/weibo_v.php` |
-| 7 | 今日头条 | `toutiao` | `/api/v1/parse/toutiao` | `/api/toutiao.php` |
-| 8 | 皮皮虾 | `pipixia`（`ppxia`, `ppx`） | `/api/v1/parse/pipixia` | `/api/ppxia.php` |
-| 9 | 皮皮搞笑 | `pipigx`（`ippzone`） | `/api/v1/parse/pipigx` | `/api/pipigx.php` |
-| 10 | 最右 | `zuiyou`（`izuiyou`） | `/api/v1/parse/zuiyou` | `/api/zuiyou.php` |
-| 11 | 网易云音乐 | `netease`（`wyy`, `music163`） | `/api/v1/parse/netease` | `/api/wyy.py`、`/api/wyy`、`/api/Song_V1`、`/Song_V1` |
-| 12 | 豆包 AI（对话原图 + 无水印原画视频） | `doubao`（`doubao-video`, `doubao-duihua`） | `/api/v1/parse/doubao` | `/api/doubao/api.php`（兼容旧路径 `/api/doubao/video/api.php`、`/api/doubao/duihua/duihua.php`） |
-| 13 | 即梦 AI | `jimeng`（`jimengai`, `dreamina`） | `/api/v1/parse/jimeng` | `/api/jimengai/index.php` |
+| 序号 | 平台名称 | Canonical `{platform}`（支持别名） | REST 路由 |
+| :---: | --- | --- | --- |
+| 1 | 抖音（视频/图集/实况） | `douyin`（`dy`, `iesdouyin`） | `/api/v1/parse/douyin` |
+| 2 | 抖音主页批量解析 | `douyinhome`（`douyin-home`, `dyzy`） | `/api/v1/parse/douyinhome` |
+| 3 | 快手 | `kuaishou`（`ks`, `ksjx`） | `/api/v1/parse/kuaishou` |
+| 4 | 小红书 / RedNote | `xiaohongshu`（`xhs`, `xhsjx`, `rednote`） | `/api/v1/parse/xiaohongshu` |
+| 5 | 哔哩哔哩 | `bilibili`（`bili`, `b23`, `bili2233`） | `/api/v1/parse/bilibili` |
+| 6 | 微博 | `weibo`（`wb`, `weibo_v`） | `/api/v1/parse/weibo` |
+| 7 | 今日头条 | `toutiao` | `/api/v1/parse/toutiao` |
+| 8 | 皮皮虾 | `pipixia`（`ppxia`, `ppx`） | `/api/v1/parse/pipixia` |
+| 9 | 皮皮搞笑 | `pipigx`（`ippzone`） | `/api/v1/parse/pipigx` |
+| 10 | 最右 | `zuiyou`（`izuiyou`） | `/api/v1/parse/zuiyou` |
+| 11 | 网易云音乐 | `netease`（`wyy`, `music163`） | `/api/v1/parse/netease` |
+| 12 | 豆包 AI（对话原图 + 无水印原画视频） | `doubao`（`doubao-video`, `doubao-duihua`，支持 `mode=video`/`duihua`） | `/api/v1/parse/doubao` |
+| 13 | 即梦 AI | `jimeng`（`jimengai`, `dreamina`） | `/api/v1/parse/jimeng` |
 
 ---
 
@@ -231,11 +236,11 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
     -d '{"share_id": "a27174e7c9908"}'
 
   # 直接视频分享链接（需配置 DOUBAO_COOKIE / DOUBAO_TOKEN_SUPPLEMENT 或通过请求头传入）
-  curl "http://127.0.0.1:8080/api/doubao/api.php?url=https%3A%2F%2Fwww.doubao.com%2Fvideo-sharing%3Fshare_id%3D57216634472798210%26video_id%3Dv0269cg10004..." \
+  curl "http://127.0.0.1:8080/api/v1/parse/doubao?url=https%3A%2F%2Fwww.doubao.com%2Fvideo-sharing%3Fshare_id%3D57216634472798210%26video_id%3Dv0269cg10004..." \
     -H "X-Tt-Token-Supplement: <YOUR_TOKEN_SUPPLEMENT>"
   ```
 
-### 3. 403 防盗链流式代理（`/api/v1/proxy` & `/api/svproxyurl.php`）
+### 3. 403 防盗链流式代理（`/api/v1/proxy`）
 
 支持参数：
 - `url`：明文 `http(s)` 媒体直链（或 Base64）；
@@ -249,8 +254,8 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 curl -H "Range: bytes=0-1048575" -o part.mp4 \
   "http://127.0.0.1:8080/api/v1/proxy?url=https%3A%2F%2Fv26-web.douyinvod.com%2Fxxx%2Fvideo.mp4&type=auto"
 
-# 2. 兼容原 svproxyurl.php Base64 参数并触发文件下载
-curl -OJ "http://127.0.0.1:8080/api/svproxyurl.php?proxyurl=aHR0cHM6Ly9mLnZpZGVvLndlaWJvY2RuLmNvbS94eHgu...&type=weibo&dl=1"
+# 2. 使用 Base64 proxyurl 参数并触发文件下载
+curl -OJ "http://127.0.0.1:8080/api/v1/proxy?proxyurl=aHR0cHM6Ly9mLnZpZGVvLndlaWJvY2RuLmNvbS94eHgu...&type=weibo&dl=1"
 ```
 
 ### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin` & 小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote`）
@@ -291,7 +296,7 @@ curl -OJ "http://127.0.0.1:8080/api/svproxyurl.php?proxyurl=aHR0cHM6Ly9mLnZpZGVv
 
 ### 5. 抖音评论、评论区普通图与评论 Live Photo 提取
 
-抖音单作品解析默认（未开启 `include_comments` 且未传 `comments_data`）**完全不启动浏览器、不请求评论接口**，保持毫秒级免 Cookie 解析。当需要连同评论、二级回复、评论区无水印静态原图（`comment_image`）及评论区实况照片（`comment_live_photo`）一并提取时，支持在 `/api/v1/parse`、`/api/v1/parse/douyin`、`/api/v1/parse/batch` 或 `/api/douyin/douyin.php` 中传入以下参数：
+抖音单作品解析默认（未开启 `include_comments` 且未传 `comments_data`）**完全不启动浏览器、不请求评论接口**，保持毫秒级免 Cookie 解析。当需要连同评论、二级回复、评论区无水印静态原图（`comment_image`）及评论区实况照片（`comment_live_photo`）一并提取时，支持在 `/api/v1/parse`、`/api/v1/parse/douyin` 或 `/api/v1/parse/batch` 中传入以下参数：
 
 | 参数名 | 类型 / 取值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
