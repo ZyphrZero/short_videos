@@ -30,9 +30,6 @@ func TestInfoAndRegistryDetect(t *testing.T) {
 	if info.Name != "kuaishou" {
 		t.Fatalf("expected Name=kuaishou, got %q", info.Name)
 	}
-	if len(info.LegacyPaths) == 0 || info.LegacyPaths[0] != "/api/kuaishou/ksjx.php" {
-		t.Fatalf("unexpected LegacyPaths: %+v", info.LegacyPaths)
-	}
 
 	wantDomains := shareurl.PlatformHosts("kuaishou")
 	if !slices.Equal(info.Domains, wantDomains) {

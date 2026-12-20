@@ -53,7 +53,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "toutiao",
 		Label:          "今日头条",
 		Domains:        shareurl.PlatformHosts("toutiao"),
-		LegacyPaths:    []string{"/api/toutiao.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}

@@ -64,7 +64,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "jimeng",
 		Label:          "即梦 AI",
 		Domains:        shareurl.PlatformHosts("jimeng"),
-		LegacyPaths:    []string{"/api/jimengai/index.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
 			contract.MediaTypeVideo,

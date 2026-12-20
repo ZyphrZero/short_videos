@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jiuhunwl/short_videos/docs"
 	"github.com/jiuhunwl/short_videos/internal/contract"
 	"github.com/jiuhunwl/short_videos/internal/httpx"
 	"github.com/jiuhunwl/short_videos/internal/proxy"
@@ -35,37 +36,6 @@ const (
 	authQRCreateRateLimitRPS   = 0.2
 	authQRCreateRateLimitBurst = 3
 )
-
-// LegacyRoute maps a legacy PHP/Python endpoint path to a registered canonical platform name and optional sub-mode.
-type LegacyRoute struct {
-	Path     string
-	Platform string
-	Mode     string
-}
-
-// DefaultLegacyRoutes lists all legacy single-platform endpoints from the original PHP/Python repository.
-var DefaultLegacyRoutes = []LegacyRoute{
-	{Path: "/api/douyin/douyin.php", Platform: "douyin"},
-	{Path: "/api/douyin-home/home.php", Platform: "douyinhome"},
-	{Path: "/api/kuaishou/ksjx.php", Platform: "kuaishou"},
-	{Path: "/api/xiaohongshu/xhsjx.php", Platform: "xiaohongshu"},
-	{Path: "/api/bilibili/bilibili.php", Platform: "bilibili"},
-	{Path: "/api/bilibili/index.php", Platform: "bilibili"},
-	{Path: "/api/weibo.php", Platform: "weibo"},
-	{Path: "/api/weibo_v.php", Platform: "weibo"},
-	{Path: "/api/toutiao.php", Platform: "toutiao"},
-	{Path: "/api/ppxia.php", Platform: "pipixia"},
-	{Path: "/api/pipigx.php", Platform: "pipigx"},
-	{Path: "/api/zuiyou.php", Platform: "zuiyou"},
-	{Path: "/api/doubao/api.php", Platform: "doubao"},
-	{Path: "/api/doubao/video/api.php", Platform: "doubao", Mode: "video"},
-	{Path: "/api/doubao/duihua/duihua.php", Platform: "doubao", Mode: "duihua"},
-	{Path: "/api/jimengai/index.php", Platform: "jimeng"},
-	{Path: "/api/wyy.py", Platform: "netease"},
-	{Path: "/api/wyy", Platform: "netease"},
-	{Path: "/api/Song_V1", Platform: "netease"},
-	{Path: "/Song_V1", Platform: "netease"},
-}
 
 // Dependencies bundles components injected into Server.
 type Dependencies struct {
@@ -86,7 +56,7 @@ type Server struct {
 	handler         http.Handler
 }
 
-// New constructs an HTTP Server mounting both modern `/api/v1/*` routes and 100% compatible legacy aliases.
+// New constructs an HTTP Server mounting the modern Go REST endpoints.
 func New(deps Dependencies) (*Server, error) {
 	cfg := deps.Config
 	if cfg.ParseTimeout <= 0 {
@@ -164,8 +134,10 @@ func (s *Server) Close() error {
 func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Health check & platform discovery
+	// Health check, OpenAPI specification & platform discovery
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/openapi.yaml", s.handleOpenAPISpec)
+	mux.HandleFunc("/api/v1/openapi.yaml", s.handleOpenAPISpec)
 	mux.HandleFunc("/api/v1/platforms", s.handlePlatforms)
 
 	// Modern REST parsing endpoints
@@ -180,21 +152,8 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("/api/v1/auth/{platform}/session", s.handleAuthSession)
 	mux.HandleFunc("/api/v1/auth/{platform}/logout", s.handleAuthLogout)
 
-	// Modern & legacy streaming anti-hotlink proxy endpoints
+	// Streaming anti-hotlink proxy endpoint
 	mux.Handle("/api/v1/proxy", s.proxy)
-	mux.Handle("/api/svproxyurl.php", s.proxy)
-	mux.Handle("/proxy", s.proxy)
-
-	// Legacy aggregate auto-dispatch endpoint
-	mux.HandleFunc("/api/sv.php", s.handleAutoParse)
-
-	// All legacy single-platform PHP/Python routes
-	for _, lr := range DefaultLegacyRoutes {
-		route := lr
-		mux.HandleFunc(route.Path, func(w http.ResponseWriter, r *http.Request) {
-			s.servePlatform(w, r, route.Platform, route.Mode)
-		})
-	}
 
 	// Default catch-all returning 3.0-formatted 404 JSON instead of plain text
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +172,8 @@ func (s *Server) buildMux() *http.ServeMux {
 					"/api/v1/auth/{platform}/logout",
 					"/api/v1/proxy",
 					"/api/v1/platforms",
+					"/openapi.yaml",
+					"/api/v1/openapi.yaml",
 					"/healthz",
 				},
 			}, "short_videos Go 服务运行中"))
@@ -234,6 +195,22 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		"platforms": len(s.reg.List()),
 		"timestamp": time.Now().In(contract.ShanghaiZone).Format(contract.PublishTimeLayout),
 	}, "ok"))
+}
+
+func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(docs.OpenAPIYAML)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(docs.OpenAPIYAML)
+	}
 }
 
 func (s *Server) handlePlatforms(w http.ResponseWriter, r *http.Request) {
@@ -296,10 +273,10 @@ func (s *Server) handlePlatformParse(w http.ResponseWriter, r *http.Request) {
 		s.handleAutoParse(w, r)
 		return
 	}
-	s.servePlatform(w, r, platform, "")
+	s.servePlatform(w, r, platform)
 }
 
-func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform, defaultMode string) {
+func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 POST 请求"))
 		return
@@ -308,9 +285,6 @@ func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform,
 	if err != nil {
 		writeJSON(w, http.StatusOK, contract.FromError(err))
 		return
-	}
-	if parseReq.Mode == "" && defaultMode != "" {
-		parseReq.Mode = defaultMode
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeout(parseReq))
@@ -416,8 +390,8 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			return
 		}
 
-		// 4. Optional X-API-Key authentication (constant-time comparison)
-		if s.cfg.APIKey != "" && !verifyAPIKey(r, s.cfg.APIKey) {
+		// 4. Optional X-API-Key authentication (constant-time comparison; OpenAPI spec remains publicly readable)
+		if s.cfg.APIKey != "" && !isPublicOpenAPIPath(r.URL.Path) && !verifyAPIKey(r, s.cfg.APIKey) {
 			writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeUnauthorized, "访问密钥缺失或无效"))
 			return
 		}
@@ -1181,6 +1155,11 @@ var knownOuterParamKeys = map[string]bool{
 func isAuthPath(p string) bool {
 	cleaned := path.Clean(p)
 	return cleaned == "/api/v1/auth" || strings.HasPrefix(cleaned, "/api/v1/auth/")
+}
+
+func isPublicOpenAPIPath(p string) bool {
+	cleaned := path.Clean(p)
+	return cleaned == "/openapi.yaml" || cleaned == "/api/v1/openapi.yaml"
 }
 
 func findQueryParamBounds(rawQuery, key string) (keyStart, valStart int) {

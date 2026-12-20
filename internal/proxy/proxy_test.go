@@ -52,9 +52,9 @@ func TestProxySSRFBlocking(t *testing.T) {
 			t.Errorf("plain url %q: expected 3.0 failure data:[], got %s", vec, rec1.Body.String())
 		}
 
-		// 2. Base64 proxyurl parameter (legacy svproxyurl.php style)
+		// 2. Base64 proxyurl parameter
 		b64 := base64.StdEncoding.EncodeToString([]byte(vec))
-		req2 := httptest.NewRequest(http.MethodGet, "/api/svproxyurl.php?proxyurl="+url.QueryEscape(b64), nil)
+		req2 := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?proxyurl="+url.QueryEscape(b64), nil)
 		rec2 := httptest.NewRecorder()
 		h.ServeHTTP(rec2, req2)
 		if rec2.Code != http.StatusBadRequest {

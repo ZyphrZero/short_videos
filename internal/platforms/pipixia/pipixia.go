@@ -48,7 +48,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "pipixia",
 		Label:          "皮皮虾",
 		Domains:        shareurl.PlatformHosts("pipixia"),
-		LegacyPaths:    []string{"/api/ppxia.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}

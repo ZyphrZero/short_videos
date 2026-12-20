@@ -56,7 +56,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           kuaishouPlatformName,
 		Label:          "快手",
 		Domains:        shareurl.PlatformHosts(kuaishouPlatformName),
-		LegacyPaths:    []string{"/api/kuaishou/ksjx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}

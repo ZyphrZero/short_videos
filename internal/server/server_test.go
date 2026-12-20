@@ -131,14 +131,16 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		t.Fatalf("expected 19-digit ID preserved without float64 loss, got %s", postRec.Body.String())
 	}
 
-	// 4b. Verify new consolidated /api/doubao/api.php route accepts POST {"share_id":"..."} and X-Tt-Token-Supplement header
+	// 4b. Verify /api/v1/parse/doubao accepts POST {"share_id":"...","mode":"duihua"} and X-Tt-Token-Supplement header
 	var capturedTokenSupp string
+	var capturedDoubaoMode string
 	doubaoSrvReg := registry.New()
 	doubaoSrvReg.MustRegister(&mockPlatform{
 		name:    "doubao",
 		domains: []string{"doubao.com"},
 		fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
 			capturedTokenSupp = req.Param("token_supplement", "")
+			capturedDoubaoMode = req.Mode
 			md := contract.NewMediaData()
 			md.Title = "doubao_share:" + req.ID
 			md.URL = "https://cdn.example.com/doubao_orig.mp4"
@@ -150,19 +152,23 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		Registry: doubaoSrvReg,
 		Logger:   newSilentLogger(),
 	})
-	dbReq := httptest.NewRequest(http.MethodPost, "/api/doubao/api.php", bytes.NewBufferString(`{"share_id":"a27174e7c9908"}`))
+	dbReq := httptest.NewRequest(http.MethodPost, "/api/v1/parse/doubao", bytes.NewBufferString(`{"share_id":"a27174e7c9908","mode":"duihua"}`))
 	dbReq.Header.Set("Content-Type", "application/json")
 	dbReq.Header.Set("X-Tt-Token-Supplement", "supp_token_test_val")
 	dbRec := httptest.NewRecorder()
 	doubaoSrv.Handler().ServeHTTP(dbRec, dbReq)
 	if dbRec.Code != http.StatusOK || !strings.Contains(dbRec.Body.String(), "doubao_share:a27174e7c9908") {
-		t.Fatalf("expected /api/doubao/api.php share_id dispatch to succeed, got %d: %s", dbRec.Code, dbRec.Body.String())
+		t.Fatalf("expected /api/v1/parse/doubao share_id dispatch to succeed, got %d: %s", dbRec.Code, dbRec.Body.String())
 	}
 	if capturedTokenSupp != "supp_token_test_val" {
 		t.Errorf("expected X-Tt-Token-Supplement injected into req.Params, got %q", capturedTokenSupp)
 	}
+	if capturedDoubaoMode != "duihua" {
+		t.Errorf("expected mode=duihua forwarded on /api/v1/parse/doubao, got %q", capturedDoubaoMode)
+	}
 
-	// 5. All legacy PHP/Python routes are mounted and dispatch with valid platform URLs & expected Mode
+	// 5. All 13 modern /api/v1/parse/{platform} routes dispatch with valid platform URLs & mode query param,
+	//    while all removed legacy PHP/Python/root-proxy routes strictly return HTTP 404 + 3.0 JSON (code:404, data:[]).
 	platformSampleURLs := map[string]string{
 		"douyin":      "https://www.douyin.com/video/7350000000000000001",
 		"douyinhome":  "https://www.douyin.com/user/MS4wLjABAAAA12345",
@@ -178,32 +184,80 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		"doubao":      "https://www.doubao.com/thread/xfWrXeAkpf70HCdZq",
 		"jimeng":      "https://jimeng.jianying.com/ai-tool/work/7401234567890123456",
 	}
-	for _, lr := range DefaultLegacyRoutes {
-		sampleURL, ok := platformSampleURLs[lr.Platform]
+	srvNoLimit, _ := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	for _, item := range allNames {
+		sampleURL, ok := platformSampleURLs[item.name]
 		if !ok {
-			t.Fatalf("missing sample URL for legacy route platform %q", lr.Platform)
+			t.Fatalf("missing sample URL for platform %q", item.name)
 		}
-		req := httptest.NewRequest(http.MethodGet, lr.Path+"?url="+url.QueryEscape(sampleURL), nil)
+		target := "/api/v1/parse/" + item.name + "?url=" + url.QueryEscape(sampleURL)
+		wantMode := ""
+		if item.name == "doubao" {
+			target += "&mode=video"
+			wantMode = "video"
+		}
+		req := httptest.NewRequest(http.MethodGet, target, nil)
 		req.RemoteAddr = "198.51.100.99:2000"
-		srvNoLimit, _ := New(Dependencies{
-			Config:   Config{RateLimitRPS: 0},
-			Registry: reg,
-			Logger:   newSilentLogger(),
-		})
 		rec := httptest.NewRecorder()
 		srvNoLimit.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Errorf("legacy route %s returned HTTP %d", lr.Path, rec.Code)
+			t.Errorf("modern route %s returned HTTP %d", target, rec.Code)
 		}
 		var env map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env["code"] != float64(200) {
-			t.Errorf("legacy route %s unexpected payload: %s", lr.Path, rec.Body.String())
+			t.Errorf("modern route %s unexpected payload: %s", target, rec.Body.String())
 		}
-		if lr.Mode != "" {
+		if wantMode != "" {
 			dataMap, _ := env["data"].(map[string]any)
-			if title, _ := dataMap["title"].(string); !strings.Contains(title, lr.Platform+"|"+lr.Mode+"|") {
-				t.Errorf("legacy route %s did not forward Mode=%q: title=%q", lr.Path, lr.Mode, title)
+			if title, _ := dataMap["title"].(string); !strings.Contains(title, item.name+"|"+wantMode+"|") {
+				t.Errorf("modern route %s did not forward mode=%q: title=%q", target, wantMode, title)
 			}
+		}
+	}
+
+	removedLegacyPaths := []string{
+		"/api/sv.php",
+		"/api/svproxyurl.php",
+		"/proxy",
+		"/api/douyin/douyin.php",
+		"/api/douyin-home/home.php",
+		"/api/kuaishou/ksjx.php",
+		"/api/xiaohongshu/xhsjx.php",
+		"/api/bilibili/bilibili.php",
+		"/api/bilibili/index.php",
+		"/api/weibo.php",
+		"/api/weibo_v.php",
+		"/api/toutiao.php",
+		"/api/ppxia.php",
+		"/api/pipigx.php",
+		"/api/zuiyou.php",
+		"/api/doubao/api.php",
+		"/api/doubao/video/api.php",
+		"/api/doubao/duihua/duihua.php",
+		"/api/jimengai/index.php",
+		"/api/wyy.py",
+		"/api/wyy",
+		"/api/Song_V1",
+		"/Song_V1",
+	}
+	for _, legacyPath := range removedLegacyPaths {
+		req := httptest.NewRequest(http.MethodGet, legacyPath, nil)
+		rec := httptest.NewRecorder()
+		srvNoLimit.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("removed legacy route %s returned HTTP %d, want 404 (body=%s)", legacyPath, rec.Code, rec.Body.String())
+		}
+		var env map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Errorf("removed legacy route %s returned invalid JSON: %v (body=%s)", legacyPath, err, rec.Body.String())
+			continue
+		}
+		if env["code"] != float64(contract.CodeNotFound) || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Errorf("removed legacy route %s expected 3.0 404 JSON with data:[], got %s", legacyPath, rec.Body.String())
 		}
 	}
 
@@ -253,12 +307,15 @@ func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 1. /api/v1/platforms reports all 13 platforms
+	// 1. /api/v1/platforms reports all 13 platforms without legacy_paths/.php metadata
 	platReq := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
 	platRec := httptest.NewRecorder()
 	h.ServeHTTP(platRec, platReq)
 	if platRec.Code != http.StatusOK || !strings.Contains(platRec.Body.String(), `"count":13`) {
 		t.Fatalf("expected count:13 in /api/v1/platforms, got %s", platRec.Body.String())
+	}
+	if strings.Contains(platRec.Body.String(), "legacy_paths") || strings.Contains(platRec.Body.String(), ".php") {
+		t.Fatalf("/api/v1/platforms must not expose removed legacy paths: %s", platRec.Body.String())
 	}
 
 	// 2. Verify URL auto-detection matches all 13 platforms accurately
@@ -292,13 +349,10 @@ func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 		}
 	}
 
-	// 3. Verify missing parameter on modern & all legacy endpoints returns HTTP 200 + code:400/401 + data:[] (never 404)
-	endpoints := []string{"/api/v1/parse", "/api/sv.php"}
+	// 3. Verify missing parameter on all modern parse endpoints returns HTTP 200 + code:400/401 + data:[] (never 404)
+	endpoints := []string{"/api/v1/parse"}
 	for _, info := range list {
 		endpoints = append(endpoints, "/api/v1/parse/"+info.Name)
-	}
-	for _, lr := range DefaultLegacyRoutes {
-		endpoints = append(endpoints, lr.Path)
 	}
 	for _, ep := range endpoints {
 		req := httptest.NewRequest(http.MethodGet, ep, nil)
@@ -343,11 +397,11 @@ func TestServerSinglePlatformRoutesRejectInvalidDomainsBeforeParser(t *testing.T
 	blockedPaths := []string{
 		"/api/v1/parse/douyin?url=" + url.QueryEscape("https://example.com/item/1"),
 		"/api/v1/parse/douyin?url=" + url.QueryEscape("https://evil-bilibili.com/video/BV1xx411c7mD"),
-		"/api/bilibili/bilibili.php?url=" + url.QueryEscape("https://example.com/item/1"),
-		"/api/bilibili/bilibili.php?url=" + url.QueryEscape("https://evil-bilibili.com/video/BV1xx411c7mD"),
-		"/api/pipigx.php?url=" + url.QueryEscape("https://example.com/item/1") + "&pid=123456",
-		"/api/weibo.php?url=" + url.QueryEscape("https://f.video.weibocdn.com/0001.mp4"),
-		"/api/kuaishou/ksjx.php?url=" + url.QueryEscape("https://fake-kuaishou.net/short-video/3x123"),
+		"/api/v1/parse/bilibili?url=" + url.QueryEscape("https://example.com/item/1"),
+		"/api/v1/parse/bilibili?url=" + url.QueryEscape("https://evil-bilibili.com/video/BV1xx411c7mD"),
+		"/api/v1/parse/pipigx?url=" + url.QueryEscape("https://example.com/item/1") + "&pid=123456",
+		"/api/v1/parse/weibo?url=" + url.QueryEscape("https://f.video.weibocdn.com/0001.mp4"),
+		"/api/v1/parse/kuaishou?url=" + url.QueryEscape("https://fake-kuaishou.net/short-video/3x123"),
 	}
 
 	for _, target := range blockedPaths {
@@ -1211,7 +1265,7 @@ func TestServerEffectiveParseTimeoutExpansionForIncludeComments(t *testing.T) {
 		t.Fatalf("expected offline comments_data parse timeout ~25s, got %dms", got)
 	}
 
-	// 1c. Online include_comments=1 across auto-parse, platform-parse, legacy route, and batch-parse -> expands to ~60s
+	// 1c. Online include_comments=1 across auto-parse, platform-parse (GET/POST), and batch-parse -> expands to ~60s
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -1230,9 +1284,9 @@ func TestServerEffectiveParseTimeoutExpansionForIncludeComments(t *testing.T) {
 			body:   `{"url":"https://www.douyin.com/video/7350000000000000001","include_comments":true}`,
 		},
 		{
-			name:   "legacy_route_get",
+			name:   "platform_parse_get",
 			method: http.MethodGet,
-			path:   "/api/douyin/douyin.php?url=" + url.QueryEscape("https://www.douyin.com/video/7350000000000000001") + "&include_comments=true",
+			path:   "/api/v1/parse/douyin?url=" + url.QueryEscape("https://www.douyin.com/video/7350000000000000001") + "&include_comments=true",
 		},
 		{
 			name:   "batch_parse_post",
@@ -1484,12 +1538,12 @@ func TestRecoverUnencodedQueryURL_XiaohongshuTypeShareIDAndNoIDPollution(t *test
 		t.Fatalf("handler received include_comments = %q, want \"0\"", capturedXHSInc)
 	}
 
-	// Bare GET /api/doubao/api.php?share_id=... (without url=) must continue working cleanly.
-	dbReq := httptest.NewRequest(http.MethodGet, "/api/doubao/api.php?share_id=a27174e7c9908", nil)
+	// Bare GET /api/v1/parse/doubao?share_id=... (without url=) must continue working cleanly.
+	dbReq := httptest.NewRequest(http.MethodGet, "/api/v1/parse/doubao?share_id=a27174e7c9908", nil)
 	dbRec := httptest.NewRecorder()
 	h.ServeHTTP(dbRec, dbReq)
 	if dbRec.Code != http.StatusOK || !strings.Contains(dbRec.Body.String(), `"code":200`) {
-		t.Fatalf("GET /api/doubao/api.php?share_id=... failed: %d %s", dbRec.Code, dbRec.Body.String())
+		t.Fatalf("GET /api/v1/parse/doubao?share_id=... failed: %d %s", dbRec.Code, dbRec.Body.String())
 	}
 	if capturedDBID != "a27174e7c9908" || capturedDBSID != "a27174e7c9908" {
 		t.Fatalf("bare doubao share_id mismatch: req.ID=%q share_id=%q", capturedDBID, capturedDBSID)

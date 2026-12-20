@@ -53,7 +53,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "zuiyou",
 		Label:          "最右",
 		Domains:        shareurl.PlatformHosts("zuiyou"),
-		LegacyPaths:    []string{"/api/zuiyou.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}

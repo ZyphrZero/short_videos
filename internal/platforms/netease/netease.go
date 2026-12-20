@@ -65,7 +65,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "netease",
 		Label:          "网易云音乐",
 		Domains:        shareurl.PlatformHosts("netease"),
-		LegacyPaths:    []string{"/api/wyy.py", "/Song_V1"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo},
 	}

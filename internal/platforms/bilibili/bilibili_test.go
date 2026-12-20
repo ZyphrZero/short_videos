@@ -25,9 +25,6 @@ func TestInfoAndRegistryDetect(t *testing.T) {
 	if info.Name != "bilibili" {
 		t.Fatalf("expected Name=bilibili, got %q", info.Name)
 	}
-	if len(info.LegacyPaths) != 2 {
-		t.Fatalf("expected both bilibili.php and index.php legacy paths, got %+v", info.LegacyPaths)
-	}
 
 	wantDomains := shareurl.PlatformHosts("bilibili")
 	if !slices.Equal(info.Domains, wantDomains) {

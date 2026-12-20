@@ -176,7 +176,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "xiaohongshu",
 		Label:          "小红书",
 		Domains:        shareurl.PlatformHosts("xiaohongshu"),
-		LegacyPaths:    []string{"/api/xiaohongshu/xhsjx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage, contract.MediaTypeLive},
 	}

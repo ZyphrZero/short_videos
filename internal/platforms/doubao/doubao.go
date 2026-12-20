@@ -112,7 +112,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "doubao",
 		Label:          "豆包 AI",
 		Domains:        shareurl.PlatformHosts("doubao"),
-		LegacyPaths:    []string{"/api/doubao/api.php", "/api/doubao/video/api.php", "/api/doubao/duihua/duihua.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
 			contract.MediaTypeVideo,

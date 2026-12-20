@@ -77,7 +77,7 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		jimeng.New(client),
 	)
 
-	// Register friendly & legacy platform aliases for /api/v1/parse/{platform}
+	// Register friendly platform aliases for /api/v1/parse/{platform}
 	aliases := map[string]string{
 		"douyin-home":   "douyinhome",
 		"dyzy":          "douyinhome",

@@ -55,7 +55,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "pipigx",
 		Label:          "皮皮搞笑",
 		Domains:        shareurl.PlatformHosts("pipigx"),
-		LegacyPaths:    []string{"/api/pipigx.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage},
 	}

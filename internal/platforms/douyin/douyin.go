@@ -250,7 +250,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "douyin",
 		Label:          "抖音",
 		Domains:        shareurl.PlatformHosts("douyin"),
-		LegacyPaths:    []string{"/api/douyin/douyin.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{
 			contract.MediaTypeVideo,

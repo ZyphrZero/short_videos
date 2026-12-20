@@ -157,14 +157,16 @@ func TestSecurityE2E_AggregateRoutingAntiInterferenceAndExactHostDispatch(t *tes
 		t.Fatalf("POST /api/v1/parse failed: code=%d data=%s", envPost.Code, string(envPost.Data))
 	}
 
-	// Legacy /api/sv.php
-	envSV := doJSONRequest(t, h, http.MethodGet, "/api/sv.php?url="+url.QueryEscape(noisyText), nil)
-	if envSV.Code != contract.CodeOK || !strings.Contains(string(envSV.Data), `"bvid":"BV1mqyAzSEcp"`) {
-		t.Fatalf("GET /api/sv.php failed: code=%d data=%s", envSV.Code, string(envSV.Data))
+	// Removed legacy /api/sv.php must return HTTP 404 with 3.0 JSON (code:404, data:[]) and 0 upstream calls.
+	legacySVReq := httptest.NewRequest(http.MethodGet, "/api/sv.php?url="+url.QueryEscape(noisyText), nil)
+	legacySVRec := httptest.NewRecorder()
+	h.ServeHTTP(legacySVRec, legacySVReq)
+	if legacySVRec.Code != http.StatusNotFound || !strings.Contains(legacySVRec.Body.String(), `"code":404`) || !strings.Contains(legacySVRec.Body.String(), `"data":[]`) {
+		t.Fatalf("expected removed GET /api/sv.php to return HTTP 404 + code:404 + data:[], got %d: %s", legacySVRec.Code, legacySVRec.Body.String())
 	}
 
-	if biliViewHits.Load() != 3 {
-		t.Fatalf("expected 3 bilibili view calls, got %d", biliViewHits.Load())
+	if biliViewHits.Load() != 2 {
+		t.Fatalf("expected 2 bilibili view calls, got %d", biliViewHits.Load())
 	}
 	if douyinHits.Load() != 0 {
 		t.Fatalf("douyin must never be hit for bilibili URL with ?from=douyin, got %d", douyinHits.Load())
@@ -188,8 +190,6 @@ func TestSecurityE2E_AggregateRoutingAntiInterferenceAndExactHostDispatch(t *tes
 		body, _ := json.Marshal(map[string]string{"url": bad})
 		assertFail400(t, "POST /api/v1/parse "+bad,
 			doJSONRequest(t, h, http.MethodPost, "/api/v1/parse", body))
-		assertFail400(t, "GET /api/sv.php "+bad,
-			doJSONRequest(t, h, http.MethodGet, "/api/sv.php?url="+url.QueryEscape(bad), nil))
 	}
 
 	if got := totalHits.Load() - beforeHostile; got != 0 {
@@ -221,14 +221,33 @@ func TestSecurityE2E_All13SinglePlatformRoutesRejectUnknownDomainWithZeroUpstrea
 			doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/"+plat, body))
 	}
 
-	// 2. All legacy single-platform PHP/Python routes
-	for _, lr := range DefaultLegacyRoutes {
-		assertFail400(t, "GET "+lr.Path,
-			doJSONRequest(t, h, http.MethodGet, lr.Path+"?url="+escaped, nil))
+	// 2. Removed legacy routes must return HTTP 404 + 3.0 JSON (code:404, data:[]) with 0 upstream hits.
+	for _, legacyPath := range []string{
+		"/api/sv.php",
+		"/api/svproxyurl.php",
+		"/proxy",
+		"/api/douyin/douyin.php",
+		"/api/doubao/api.php",
+		"/api/wyy.py",
+		"/Song_V1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, legacyPath+"?url="+escaped, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s returned HTTP %d, want 404 (body=%s)", legacyPath, rec.Code, rec.Body.String())
+		}
+		var env wireEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("GET %s invalid JSON: %v (body=%s)", legacyPath, err, rec.Body.String())
+		}
+		if env.Code != contract.CodeNotFound || strings.TrimSpace(string(env.Data)) != "[]" {
+			t.Fatalf("GET %s expected code=404 data=[], got code=%d data=%s", legacyPath, env.Code, string(env.Data))
+		}
 	}
 
 	if got := upstreamHits.Load(); got != 0 {
-		t.Fatalf("expected 0 upstream hits across all 13 single-platform & legacy routes, got %d", got)
+		t.Fatalf("expected 0 upstream hits across all 13 single-platform & removed legacy routes, got %d", got)
 	}
 }
 
@@ -342,7 +361,7 @@ func TestSecurityE2E_CredentialIsolationKuaishouAndXiaohongshu(t *testing.T) {
 	})
 
 	// 1. Kuaishou short -> rotating chenzhongtech (no KUAISHOU_COOKIE leaked, normalized to v.m.chenzhongtech.com)
-	ksRes1 := doJSONRequest(t, h, http.MethodGet, "/api/kuaishou/ksjx.php?url="+url.QueryEscape("https://v.kuaishou.com/ks_short"), nil)
+	ksRes1 := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/kuaishou?url="+url.QueryEscape("https://v.kuaishou.com/ks_short"), nil)
 	if ksRes1.Code != contract.CodeOK || !strings.Contains(string(ksRes1.Data), "https://txmov2.a.kwimgs.com/upic/3xe2e001.mp4") {
 		t.Fatalf("kuaishou short link E2E failed: code=%d data=%s", ksRes1.Code, string(ksRes1.Data))
 	}
@@ -351,19 +370,19 @@ func TestSecurityE2E_CredentialIsolationKuaishouAndXiaohongshu(t *testing.T) {
 	}
 
 	// 2. Kuaishou main domain receives KUAISHOU_COOKIE properly
-	ksRes2 := doJSONRequest(t, h, http.MethodGet, "/api/kuaishou/ksjx.php?url="+url.QueryEscape("https://www.kuaishou.com/short-video/3xe2e002"), nil)
+	ksRes2 := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/kuaishou?url="+url.QueryEscape("https://www.kuaishou.com/short-video/3xe2e002"), nil)
 	if ksRes2.Code != contract.CodeOK || !ksMainSawCreds.Load() {
 		t.Fatalf("kuaishou main domain E2E failed: code=%d sawCreds=%v data=%s", ksRes2.Code, ksMainSawCreds.Load(), string(ksRes2.Data))
 	}
 
 	// 3. Xiaohongshu xhs.com -> normalized to xhslink.com (zero cookie) -> www.xiaohongshu.com (carries XIAOHONGSHU_COOKIE)
-	xhsRes1 := doJSONRequest(t, h, http.MethodGet, "/api/xiaohongshu/xhsjx.php?url="+url.QueryEscape("https://xhs.com/a/xhs_short1"), nil)
+	xhsRes1 := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/xiaohongshu?url="+url.QueryEscape("https://xhs.com/a/xhs_short1"), nil)
 	if xhsRes1.Code != contract.CodeOK || !strings.Contains(string(xhsRes1.Data), "https://sns-video-bd.xhscdn.com/e2e_xhs.mp4") {
 		t.Fatalf("xiaohongshu xhs.com E2E failed: code=%d data=%s", xhsRes1.Code, string(xhsRes1.Data))
 	}
 
 	// 4. Xiaohongshu xhslink.cn -> zero cookie -> www.xiaohongshu.com (carries XIAOHONGSHU_COOKIE)
-	xhsRes2 := doJSONRequest(t, h, http.MethodGet, "/api/xiaohongshu/xhsjx.php?url="+url.QueryEscape("https://xhslink.cn/a/xhs_short2"), nil)
+	xhsRes2 := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/xiaohongshu?url="+url.QueryEscape("https://xhslink.cn/a/xhs_short2"), nil)
 	if xhsRes2.Code != contract.CodeOK {
 		t.Fatalf("xiaohongshu xhslink.cn E2E failed: code=%d data=%s", xhsRes2.Code, string(xhsRes2.Data))
 	}
@@ -546,7 +565,7 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 		"https://b23.tv/e2e2",
 		"https://bili.im/e2e3",
 	} {
-		env := doJSONRequest(t, h, http.MethodGet, "/api/bilibili/bilibili.php?url="+url.QueryEscape(shortURL), nil)
+		env := doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/bilibili?url="+url.QueryEscape(shortURL), nil)
 		if env.Code != contract.CodeOK || !strings.Contains(string(env.Data), `"bvid":"BV1mqyAzSEcp"`) {
 			t.Fatalf("bilibili short link %q failed: code=%d data=%s", shortURL, env.Code, string(env.Data))
 		}
@@ -563,7 +582,7 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 		{"non-video bangumi path", "https://www.bilibili.com/bangumi/play/ep1"},
 	} {
 		assertFail400(t, "bilibili "+bad.name,
-			doJSONRequest(t, h, http.MethodGet, "/api/bilibili/bilibili.php?url="+url.QueryEscape(bad.u), nil))
+			doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/bilibili?url="+url.QueryEscape(bad.u), nil))
 	}
 	if evilHits.Load() != 0 || biliBangumiHits.Load() != 0 {
 		t.Fatalf("expected 0 evil/bangumi hits, got evil=%d bangumi=%d", evilHits.Load(), biliBangumiHits.Load())
@@ -571,13 +590,13 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 
 	// 3. Pipigx unencoded valid URL succeeds; evil URL with outer pid/mid fails with 400 and 0 upstream calls
 	ppgxOK := doJSONRequest(t, h, http.MethodGet,
-		"/api/pipigx.php?url=https://h5.ippzone.com/pp/post/123?pid=111111&mid=222222", nil)
+		"/api/v1/parse/pipigx?url=https://h5.ippzone.com/pp/post/123?pid=111111&mid=222222", nil)
 	if ppgxOK.Code != contract.CodeOK || pipigxPostHits.Load() != 1 || !strings.Contains(string(ppgxOK.Data), "https://file.ippzone.com/zyvd/e2e_111111.mp4") {
 		t.Fatalf("pipigx unencoded URL failed: code=%d hits=%d data=%s", ppgxOK.Code, pipigxPostHits.Load(), string(ppgxOK.Data))
 	}
 
 	ppgxBad := doJSONRequest(t, h, http.MethodGet,
-		"/api/pipigx.php?url=https://evil.com/?foo=1&pid=111111&mid=222222", nil)
+		"/api/v1/parse/pipigx?url=https://evil.com/?foo=1&pid=111111&mid=222222", nil)
 	assertFail400(t, "pipigx evil URL with outer pid/mid", ppgxBad)
 	if evilHits.Load() != 0 || pipigxPostHits.Load() != 1 {
 		t.Fatalf("expected 0 additional upstream hits for evil pipigx URL, got evil=%d pipigxHits=%d", evilHits.Load(), pipigxPostHits.Load())

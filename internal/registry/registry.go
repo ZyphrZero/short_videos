@@ -68,7 +68,7 @@ type ParseResult struct {
 	Media *contract.MediaData
 	// CustomData holds extended data payloads for batch/special endpoints when Media is nil.
 	CustomData any
-	// ExtraFields optionally adds top-level fields alongside code/msg/data for legacy compatibility routes.
+	// ExtraFields optionally adds top-level fields alongside code/msg/data (e.g. douyinhome pagination or doubao mode=duihua).
 	ExtraFields map[string]any
 }
 
@@ -114,8 +114,6 @@ type PlatformInfo struct {
 	Label string `json:"label"`
 	// Domains lists domain or host+path keywords used for automatic URL platform detection.
 	Domains []string `json:"domains"`
-	// LegacyPaths lists compatible legacy PHP/Python paths mounted for this platform.
-	LegacyPaths []string `json:"legacy_paths,omitempty"`
 	// RequiresCookie indicates whether login Cookie is required for normal operation.
 	RequiresCookie bool `json:"requires_cookie"`
 	// SupportedTypes lists supported 3.0 media types (e.g. ["video", "image", "live"]) or ["batch"].
@@ -227,7 +225,6 @@ func (reg *Registry) List() []PlatformInfo {
 		info := reg.parsers[name].Info()
 		info.Name = name
 		info.Domains = append([]string(nil), info.Domains...)
-		info.LegacyPaths = append([]string(nil), info.LegacyPaths...)
 		info.SupportedTypes = append([]string(nil), info.SupportedTypes...)
 		out = append(out, info)
 	}

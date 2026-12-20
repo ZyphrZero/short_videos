@@ -87,7 +87,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "douyinhome",
 		Label:          "抖音主页",
 		Domains:        []string{"douyin.com/user/", "iesdouyin.com/share/user/"},
-		LegacyPaths:    []string{"/api/douyin-home/home.php"},
 		RequiresCookie: true,
 		SupportedTypes: []string{
 			"batch",

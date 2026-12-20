@@ -69,7 +69,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "bilibili",
 		Label:          "哔哩哔哩",
 		Domains:        shareurl.PlatformHosts("bilibili"),
-		LegacyPaths:    []string{"/api/bilibili/bilibili.php", "/api/bilibili/index.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo},
 	}

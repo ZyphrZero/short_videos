@@ -1,6 +1,5 @@
 // Package server implements the HTTP service, middleware chain (panic recovery, structured slog,
-// CORS, IP token-bucket rate limiting, optional X-API-Key authentication), modern /api/v1/* routes,
-// and 100% compatible legacy PHP/Python routes.
+// CORS, IP token-bucket rate limiting, optional X-API-Key authentication), and modern /api/v1/* REST routes.
 package server
 
 import (

@@ -72,7 +72,6 @@ func (p *Parser) Info() registry.PlatformInfo {
 		Name:           "weibo",
 		Label:          "微博",
 		Domains:        shareurl.PlatformHosts("weibo"),
-		LegacyPaths:    []string{"/api/weibo.php", "/api/weibo_v.php"},
 		RequiresCookie: false,
 		SupportedTypes: []string{contract.MediaTypeVideo, contract.MediaTypeImage, contract.MediaTypeLive},
 	}
